@@ -66,6 +66,8 @@ type Entities is data = $Entities { count: U32, words: #[U64] }
 type Pool a is data = $Pool { extent: U32, flags: U32, meta: #[U32], values: #[a] }
 type PoolRead a is data = $PoolRead { extent: U32, flags: U32, meta: &[U32], values: &[a] }
 type PoolIter a is data = $PoolIter { pool: PoolRead a, index: U32 }
+type LiveRange = { first: U32, end: U32 }
+type LiveRanges = { count: U32, ranges: #[LiveRange] }
 
 func Entities.length (alive: Entities) : U32 => alive.count
 func Entities.at (alive: Entities) -> (id: U32) : Bool => live alive id
@@ -896,6 +898,57 @@ func indices (alive: Entities) -> pool : #[U32] =>
   for i in 0 .. order.length:
     @storage.push out selected[order[i]]
   return out
+
+// Like indices, intersect entity liveness with component presence. Coalesce
+// consecutive logical IDs into half-open ranges in ascending order. The
+// caller may reuse the selection until the next membership change.
+func live_ranges (alive: Entities) -> pool : LiveRanges =>
+  let ranges: #[LiveRange] = #[]
+  let limit = min alive.count pool.extent
+  if limit == 0:
+    return {count: 0, ranges}
+  let first: U32 = 0
+  let end: U32 = 0
+  if (pool.flags & 1) != 0:
+    let ids = indices alive pool
+    for id in ids:
+      if id != end:
+        if first != end:
+          @storage.push ranges {first, end}
+        first := id
+      end := id + 1
+    if first != end:
+      @storage.push ranges {first, end}
+    return {count: ids.length, ranges}
+  let count: U32 = 0
+  let words = ((limit - 1) >> 5) + 1
+  for wi in 0 .. words:
+    let base = wi << 5
+    let bits = min (limit - base) 32
+    let alive_word = alive.words[wi >> 1]
+    let word = U64.to_u32 (if (wi & 1) == 0 then alive_word else U64.shr alive_word 32u64)
+    let w = word & (all32 >> (32 - bits))
+    if pool.flags == 2:
+      w := self & pool.meta.at (1 + wi)
+    // At most sixteen runs of set bits can fit in one word.
+    for 0 .. 16:
+      if w == 0:
+        break
+      let start_bit = ctz32 w
+      let following = all32 ^ (w >> start_bit)
+      let width = if following == 0 then 32 else ctz32 following
+      let after = start_bit + width
+      let start = base + start_bit
+      if start != end:
+        if first != end:
+          @storage.push ranges {first, end}
+        first := start
+      end := base + after
+      count := self + width
+      w := if after == 32 then 0 else self & (all32 << after)
+  if first != end:
+    @storage.push ranges {first, end}
+  return {count, ranges}
 
 func reset (fresh_epoch: U32) -> (pool: own Pool a) -> (meta: own Metadata) : (Pool a, Metadata) =>
   if fresh_epoch == meta[0]:

@@ -38,9 +38,12 @@ separate revision metadata. Entity IDs increase monotonically within an epoch.
 A payload write changes its payload revision; adding or removing membership
 changes the structural revision. The application's static schema clears its
 registered columns on despawn and supplies previous-state copies when needed.
-Query keys, selected IDs and build metadata belong to the caller. Structural
-commands commit at explicit boundaries; no provider or observer runs hidden
-inside a write.
+Query keys, selections and build metadata belong to the caller.
+`ecs.indices` lists individual live component IDs. `ecs.live_ranges` returns the
+same selection as consecutive half-open ID ranges, with a total row count.
+Payload updates can reuse a selection. Entity or component membership changes
+require a fresh selection. Structural commands commit at explicit boundaries;
+no provider or observer runs hidden inside a write.
 
 Maps and sets use insertion-ordered flat rows plus independent hash buckets.
 Callers supply compile-known hash and equality policies. Edits mutate these
