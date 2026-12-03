@@ -13,7 +13,7 @@ const WORD_OPS = new Set(['and', 'or', 'not']);
 const BOOLEANS = new Set(['true', 'false']);
 const STAGING_MARKERS = new Set(['#run', '#do', '#for', '#if', '#else', '#fields', '#variants']);
 const HASH_MODIFIERS = new Set(['#kernel', '#process']);
-const PRIVATE_TARGETS = new Set(['io', 'func', 'const', 'let', 'type', 'data', 'effect', 'impl']);
+const PUB_TARGETS = new Set(['io', 'func', 'const', 'let', 'type', 'data', 'effect', 'impl']);
 const CONTRACT_TARGETS = new Set(['contract', 'trait', 'opaque']);
 
 export function escapeHtml(text) {
@@ -514,10 +514,12 @@ export function highlightSquid(source) {
       continue;
     }
 
-    // Contextual `private` modifier
-    if (t.raw === 'private') {
+    // Contextual `pub` modifier
+    if (t.raw === 'pub') {
       const n1 = nextSameLine(i);
-      if (n1 !== -1 && tokens[n1].kind === 'id' && PRIVATE_TARGETS.has(tokens[n1].raw)) {
+      if (n1 !== -1 && HASH_MODIFIERS.has(tokens[n1].raw)) {
+        cls[i] = 'tok-kw';
+      } else if (n1 !== -1 && tokens[n1].kind === 'id' && PUB_TARGETS.has(tokens[n1].raw)) {
         if (tokens[n1].raw === 'io') {
           const n2 = nextSameLine(n1);
           if ((n2 !== -1 && (tokens[n2].raw === 'const' || tokens[n2].raw === 'let')) || isIoFunctionHeader(n1)) {

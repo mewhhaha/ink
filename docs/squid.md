@@ -1,9 +1,11 @@
 # Library API
 
-Import modules as `ink/math`, `ink/ecs`, or `ink/pen/host`. The declarations in
-`lib/` define the API. Ordinary modules depend on Ink and the standard library;
-only the optional Pen adapter imports generated `pen/` bindings. Applications
-own state layout, loops, clocks, assets, policies and resource lifetime.
+Import modules as `ink/math`, `ink/ecs`, or `ink/pen/host`. `pub` declarations in
+`lib/` define the supported API and appear in generated docs and editor
+completions. Unmarked declarations can still be imported. Ordinary modules
+depend on Ink and the standard library. The optional Pen adapter imports
+generated `pen/` bindings. Applications own state layout, loops, clocks,
+assets, policies and resource lifetime.
 
 This guide describes current named-owner contracts. See
 [architecture](architecture.md) and [testing](testing.md) for boundaries,
@@ -107,12 +109,9 @@ binding exposes the positional tuple rather than named fields; and `case` arms
 are expressions (wrap statements or `return` inside `do:` or bind first).
 Multi-line boolean conditions in statement `if ...:` headers can trigger
 `LAYOUT_SUITE` when the closing line before `:` is indented to the same column
-as the body; bind long conditions in a `let cond = (...)` local first. A
-`private func` with unannotated generic parameters called directly from a public
-unannotated function can trigger `PRIVATE_IDENTITY_ESCAPE` if its inferred type
-constraint leaks into the public signature; annotate the helper's parameter
-concretely or make the generic helper public. Replacing an `own #[T]` binding
-with a freshly created array inside an `if` branch can trigger `RESULT_NOT_OWNED`
+as the body; bind long conditions in a `let cond = (...)` local first.
+Replacing an `own #[T]` binding with a freshly created array inside an `if`
+branch can trigger `RESULT_NOT_OWNED`
 when returned; route conditional replacement through a small `own` helper
 (`func adopt (dst: own #[T]) -> (src: own #[T]) : #[T]`). In hot polymorphic
 loops, prefer `for item in rows:` over `rows[i].field`, and call view methods
@@ -1268,7 +1267,7 @@ A `break` inside a loop that updates fields of an `own` record in place (`s.a[i]
 
 A `continue` placed right after rebinding an `own` local (`work := f work; continue`) loses that rebinding at the loop's back edge (`spent_value` at the next iteration's first use, or `own_argument`). Move the body into a helper that `return`s the successor, or set a flag and `continue` after the branch. A loop bound such as `for k in 0 .. work.order.length` holds `work` for the loop; copy the length into a local first. Reading a field of an `own` local in the result expression (`return (work, $R { cost: work.costs[g] })`) is `result_not_owned`: bind the scalar first. `import` lines must precede all declarations, and a type annotation is needed on empty `#[]` locals (`let a: #[~U32] = #[]`).
 
-A module's own `private func wrap` silently shadows the prelude's `wrap period value` when the shapes agree: a later `wrap w x` in the module calls the private one with no diagnostic (the subsurface kernel's `wrap` once turned `grid_height`'s addressing into garbage); name private helpers apart from prelude functions (`wrap`, `lerp`, `clamp`, `saturate`, ...). `min a b` is `if a < b then a else b` and `max` likewise, so a NaN first argument gives the second and a NaN second argument gives the NaN: `min nan 1.0` is 1 (`min (ratio * tint) 1.0` turns a NaN index of refraction into a perfect mirror's `f0`) while `clamp` and `saturate`, whose NaN is the second argument of both, pass it through. Test NaN only for inputs that must propagate (geometry), and write `if length <= eps: <fallback> else: <normalize>` so a NaN falls into the normalizing branch. `pen test-squid tests/x.sq` does not compile a module that has no `test_` entries; compile it through a Rust `Fixture` (`tools/native`) to see diagnostics, which carry byte offsets only. Closures passed as `F32 -> F32 -> F32` parameters, six-element tuple results, thirteen curried scalars and `:=` on names destructured from tuples inside `if`/`else` all compile.
+A module's own `func wrap` silently shadows the prelude's `wrap period value` when the shapes agree: a later `wrap w x` in the module calls the local one with no diagnostic (the subsurface kernel's `wrap` once turned `grid_height`'s addressing into garbage); give helpers names distinct from prelude functions (`wrap`, `lerp`, `clamp`, `saturate`, ...). `min a b` is `if a < b then a else b` and `max` likewise, so a NaN first argument gives the second and a NaN second argument gives the NaN: `min nan 1.0` is 1 (`min (ratio * tint) 1.0` turns a NaN index of refraction into a perfect mirror's `f0`) while `clamp` and `saturate`, whose NaN is the second argument of both, pass it through. Test NaN only for inputs that must propagate (geometry), and write `if length <= eps: <fallback> else: <normalize>` so a NaN falls into the normalizing branch. `pen test-squid tests/x.sq` does not compile a module that has no `test_` entries; compile it through a Rust `Fixture` (`tools/native`) to see diagnostics, which carry byte offsets only. Closures passed as `F32 -> F32 -> F32` parameters, six-element tuple results, thirteen curried scalars and `:=` on names destructured from tuples inside `if`/`else` all compile.
 
 `math.Vec3` is not a type (`Vec3` comes from `std/vector`); the diagnostic is the cryptic `unsupported_type: This annotation type is not implemented in the native compiler`. A module with an `io` cannot be imported by another test (`entry_module`): keep shared test helpers, such as `tests/shadow_support.sq`, free of entries.
 
