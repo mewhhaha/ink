@@ -30,10 +30,10 @@ Keep long-lived arrays owned by the caller and pass them with `own` into `_into`
 
 ```squid
 func collect_active (flags: &[Bool]) -> (dst: own #[U32]) : #[U32] =>
-  @storage.truncate dst 0
+  dst := @storage.truncate self 0
   for i in 0 .. flags.length:
     if flags[i]:
-      @storage.push dst i
+      dst := @storage.push self i
   return dst
 ```
 
@@ -65,11 +65,11 @@ func tick (world: own World) -> (dt: F32) : World =>
 
 ## 3. Borrowed Slices vs. Explicit Checkpoints
 
-Views (`&[T]`, `xs.view start end`) and access records alias live storage at zero cost; they never snapshot. Use `@storage.copy` (or a module's `copy_into`) only at explicit save/undo/rollback boundaries.
+Views (`&[T]`, `xs.view start end`) and access records alias live storage at zero cost; they never snapshot. Use `@copy` (or a module's `copy_into`) only at explicit save/undo/rollback boundaries.
 
 ```squid
 let live: #[U32] = #[10, 20, 30]
-let snapshot = @storage.copy live       // independent checkpoint
+let snapshot = @copy live       // independent checkpoint
 let window: &[U32] = &live[0..live.length] // zero-copy invocation borrow
 live[0] := 99                           // snapshot[0] is still 10
 ```
@@ -138,7 +138,7 @@ import * as numeric from "ink/numeric"
 type BodyState is data = $BodyState { id: U32, pos: Vec3, vel: Vec3, rot: math.Quat }
 
 if not (numeric.record_finite body):
-  let bad_field = numeric.first_non_finite_field body  // e.g. $Some "vel"
+  let bad_field = numeric.first_non_finite_field body  // e.g. $Just "vel"
   body := numeric.sanitize_record 0.0 body
 ```
 
@@ -203,7 +203,7 @@ Drive physics with `time.fixed` using an explicit catch-up cap and interpolate b
 import * as time from "ink/time"
 import * as transform from "ink/transform"
 
-let $Some step = time.fixed (1.0 / 60.0) 8 remainder delta else:
+let $Just step = time.fixed (1.0 / 60.0) 8 remainder delta else:
   return ()
 remainder := step.remainder
 for 0 .. step.steps:
@@ -382,7 +382,7 @@ test "unit vector length and expected trap":
   return ()
 
 test expect_trap "rejects invalid argument":
-  panic "out of range"
+  @panic "out of range"
 ```
 
 Document modules with top-of-file `//!` headers, verified intra-doc symbol links (`` [`Symbol`] ``), and runnable ```` ```squid ```` examples checked by `squid doc ink --check-links --test`. Run `squid test` standalone via `squid.json` or `pen test-squid` for Squid + Rust + headless GPU checks.

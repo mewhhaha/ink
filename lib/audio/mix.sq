@@ -38,9 +38,6 @@ func score_candidate (c: Candidate) : F32 =>
     return 0.0
   return max 0.0 c.priority * c.audible_gain / (1.0 + max 0.0 c.distance * 0.05)
 
-// Score = priority * audible_gain / (1 + max(0, distance) * 0.05).
-// Picks up to `max_voices` highest-scoring candidates as active hardware voices
-// (ties break by lower id) and marks the rest virtual.
 func mix_before (scores: #[F32]) -> (candidates: #[Candidate]) -> (a: U32) -> (b: U32) : Bool =>
   let sa = scores[a]
   let sb = scores[b]
@@ -48,46 +45,96 @@ func mix_before (scores: #[F32]) -> (candidates: #[Candidate]) -> (a: U32) -> (b
     return sa > sb
   return candidates[a].id < candidates[b].id
 
-pub func prioritize (candidates: #[Candidate]) -> (max_voices: U32) : Allocation =>
+// Keep a sorted prefix when only a few hardware voices are available.
+// An exact tie picks the later index, matching the merge order below.
+func best_small (candidates: #[Candidate]) -> (capacity: U32): (#[U32], U32) =>
   let n = candidates.length
-  if n == 0:
-    return $Allocation { active: #[], virtual_ids: #[] }
-  let scores = spark #[score_candidate c | c <- candidates]
-  let order = @array.generate n (func (i: U32) => i)
-  let work = @array.fill n 0
+  let scores = @array.fill capacity 0.0
+  let order = @array.fill capacity 0u32
+  let ranked = 0u32
+  for i in 0..n:
+    let candidate = candidates.at i
+    let score = score_candidate candidate
+    if not (score > 0.0):
+      continue
+    let j = min ranked (capacity - 1)
+    if ranked == capacity:
+      let incumbent = scores[j]
+      if score < incumbent or (score == incumbent and candidate.id > (candidates.at order[j]).id):
+        continue
+    for _ in 0..j:
+      let prev = j - 1
+      let incumbent = scores[prev]
+      if score < incumbent or (score == incumbent and candidate.id > (candidates.at order[prev]).id):
+        break
+      scores[j] := incumbent
+      order[j] := order[prev]
+      j := prev
+    scores[j] := score
+    order[j] := i
+    ranked := min capacity (self + 1)
+  return (order, ranked)
+
+func best_sorted (candidates: #[Candidate]) -> (capacity: U32): (#[U32], U32) =>
+  let n = candidates.length
+  let scores = @array.fill n 0.0
+  let order = @array.fill n 0u32
+  let work = @array.fill n 0u32
+  for i in 0..n:
+    scores[i] := score_candidate (candidates.at i)
+    order[i] := i
   let width: U32 = 1
-  for _ in 0 .. 31:
+  for _ in 0..31:
     if width >= n:
       break
     let steps = (n + width * 2 - 1) / (width * 2)
-    for b in 0 .. steps:
+    for b in 0..steps:
       let left = b * width * 2
       let mid = min (left + width) n
       let right = min (left + width * 2) n
       let i = left
       let j = mid
-      for k in left .. right:
+      for k in left..right:
         if i < mid and (j >= right or mix_before scores candidates order[i] order[j]):
           work[k] := order[i]
           i := self + 1
         else:
           work[k] := order[j]
           j := self + 1
-      for k in left .. right:
+      for k in left..right:
         order[k] := work[k]
     width := self * 2
+  let ranked: U32 = 0
+  for i in 0..capacity:
+    if scores[order[i]] <= 0.0:
+      break
+    ranked := self + 1
+  return (order, ranked)
+
+// Score = priority * audible_gain / (1 + max(0, distance) * 0.05).
+// Picks up to `max_voices` highest-scoring candidates as active hardware voices
+// (ties break by lower id) and marks the rest virtual.
+pub func prioritize (candidates: #[Candidate]) -> (max_voices: U32): Allocation =>
+  let n = candidates.length
+  let capacity = min n max_voices
+  if capacity == 0:
+    return $Allocation {
+      active: #[],
+      virtual_ids: @array.generate n (func i => (candidates.at i).id),
+    }
+  let (order, ranked) = if capacity <= 24 and capacity * 4 <= n
+    then best_small candidates capacity
+    else best_sorted candidates capacity
   let chosen = @array.fill n false
-  let active_cap = min n max_voices
   let active: #[U32] = #[]
-  for k in 0 .. active_cap:
+  for k in 0..ranked:
     let idx = order[k]
-    if scores[idx] > 0.0:
-      chosen[idx] := true
-      @storage.push active candidates[idx].id
+    chosen[idx] := true
+    active := @storage.push self (candidates.at idx).id
   let virt: #[U32] = #[]
-  for i in 0 .. n:
+  for i in 0..n:
     if not chosen[i]:
-      @storage.push virt candidates[i].id
+      virt := @storage.push self candidates[i].id
   return $Allocation { active: active, virtual_ids: virt }
 
 // Bus compressor / sidechain ducking parameters (linear threshold in (0, 1],
@@ -158,7 +205,7 @@ pub func reverb_weights (listener: Vec3) -> (zones: #[ReverbZone]) : (#[F32], F3
     return (raw, 0.0)
   if is_finite total and is_finite wet_sum and total > 0.0:
     let inv = 1.0 / total
-    let norm = spark #[raw[i] * inv | i <- 0 .. n]
+    let norm = @spark #[raw[i] * inv | i <- 0 .. n]
     return (norm, clamp 0.0 1.0 (wet_sum * inv))
   // Scale-safe fallback when raw priority sum overflows F32.
   let s_total = 0.0
@@ -171,5 +218,5 @@ pub func reverb_weights (listener: Vec3) -> (zones: #[ReverbZone]) : (#[F32], F3
   if not (is_finite s_total) or s_total <= 0.0:
     return (@array.fill n 0.0, 0.0)
   let s_inv = 1.0 / s_total
-  let norm = spark #[raw[i] * s_inv | i <- 0 .. n]
+  let norm = @spark #[raw[i] * s_inv | i <- 0 .. n]
   return (norm, clamp 0.0 1.0 (s_wet * s_inv))

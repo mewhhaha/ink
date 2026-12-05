@@ -3,7 +3,7 @@
 //!
 //! Key items: [`Ticket`], [`Outcome`], [`State`], [`Job`], [`empty`].
 
-import * as array from "std/array"
+import * as array from "./arrays"
 
 pub type Ticket is data = $Ticket { epoch: U32, sequence: U32 }
 pub type Outcome value is data = $Value value | $Failed U32 | $Cancelled U32
@@ -24,7 +24,7 @@ pub const history_limit: U32 = 256
 pub func empty () : Queue [request, value, local] => #[]
 pub func metadata epoch -> capacity -> trace : Metadata =>
   if epoch == 0 or capacity > 4096:
-    return panic "invalid task queue lifetime or capacity"
+    return @panic "invalid task queue lifetime or capacity"
   return #[epoch, 1, capacity, 1, 0, if trace then 1 else 0]
 pub func same (a: Ticket) -> (b: Ticket) => a.epoch == b.epoch and a.sequence == b.sequence
 pub func mark ticket -> tick -> event -> (history: own #[Mark]) -> (meta: Metadata) : #[Mark] =>
@@ -32,37 +32,37 @@ pub func mark ticket -> tick -> event -> (history: own #[Mark]) -> (meta: Metada
     if history.length == history_limit:
       for i in 1 .. history.length:
         history[i - 1] := history[i]
-      @storage.truncate history (history.length - 1)
-    @storage.push history ($Mark {ticket, tick, event})
+      history := @storage.truncate self (history.length - 1)
+    history := @storage.push self ($Mark {ticket, tick, event})
   return history
 pub func submit_many tick -> earliest -> (requests: #[request]) -> (locals: #[local]) -> (queue: own Queue [request, value, local]) -> (meta: own Metadata) -> (history: own #[Mark]) : (Maybe (#[Ticket]), Queue [request, value, local], Metadata, #[Mark]) =>
   let count = requests.length
   if count != locals.length:
     return ($Nothing, queue, meta, history)
   if count == 0:
-    return ($Some #[], queue, meta, history)
+    return ($Just #[], queue, meta, history)
   if meta[3] == 0 or meta[1] == 0 or queue.length >= meta[2] or count > meta[2] - queue.length or tick < meta[4] or earliest < tick or count - 1 > 0xFFFFFFFF - meta[1]:
     return ($Nothing, queue, meta, history)
   let tickets: #[Ticket] = array.generate count (func i => $Ticket {epoch: meta[0], sequence: meta[1] + i})
-  @storage.reserve queue count
+  queue := @storage.reserve self count
   for i in 0 .. count:
     let job: Job [request, value, local] = $Job {ticket: tickets[i], submitted: tick, earliest, request: requests[i], continuation: locals[i], state: $Pending}
-    @storage.push queue job
+    queue := @storage.push self job
     history := mark tickets[i] tick $Submitted history meta
   let last = meta[1] + count - 1
   meta[1] := if last == 0xFFFFFFFF then 0 else last + 1
   meta[4] := tick
-  return ($Some tickets, queue, meta, history)
+  return ($Just tickets, queue, meta, history)
 pub func submit tick -> earliest -> request -> continuation -> (queue: own Queue [request, value, local]) -> (meta: own Metadata) -> (history: own #[Mark]) : (Maybe Ticket, Queue [request, value, local], Metadata, #[Mark]) =>
   if meta[3] == 0 or meta[1] == 0 or queue.length >= meta[2] or tick < meta[4] or earliest < tick:
     return ($Nothing, queue, meta, history)
   let seq = meta[1]
   let ticket = $Ticket { epoch: meta[0], sequence: seq }
-  @storage.push queue ($Job { ticket, submitted: tick, earliest, request, continuation, state: $Pending })
+  queue := @storage.push self ($Job { ticket, submitted: tick, earliest, request, continuation, state: $Pending })
   history := mark ticket tick $Submitted history meta
   meta[1] := if seq == 0xFFFFFFFF then 0 else seq + 1
   meta[4] := tick
-  return ($Some ticket, queue, meta, history)
+  return ($Just ticket, queue, meta, history)
 pub func locate (ticket: Ticket) -> (queue: Queue [request, value, local]) -> (meta: Metadata) : Maybe U32 =>
   if ticket.epoch != meta[0]:
     return $Nothing
@@ -72,7 +72,7 @@ pub func locate (ticket: Ticket) -> (queue: Queue [request, value, local]) -> (m
   if ticket.sequence >= first:
     let offset = ticket.sequence - first
     if offset < queue.length and same ticket queue[offset].ticket:
-      return $Some offset
+      return $Just offset
   let low = 0
   let high = queue.length
   for 0 .. 32:
@@ -84,11 +84,11 @@ pub func locate (ticket: Ticket) -> (queue: Queue [request, value, local]) -> (m
     else:
       high := middle
   if low < queue.length and same ticket queue[low].ticket:
-    return $Some low
+    return $Just low
   return $Nothing
 pub func settle tick -> ticket -> outcome -> (queue: own Queue [request, value, local]) -> (own meta) -> (own history) =>
   if meta[3] != 0 and tick >= meta[4]:
-    if let $Some index = locate ticket queue meta:
+    if let $Just index = locate ticket queue meta:
       if tick >= queue[index].submitted:
         if let $Pending = queue[index].state:
           queue[index].state := $Ready {tick, outcome}
@@ -99,7 +99,7 @@ pub func settle tick -> ticket -> outcome -> (queue: own Queue [request, value, 
   return (false, queue, meta, history)
 pub func publish tick -> (queue: own Queue [request, value, local]) -> (own meta) -> (own history) : (#[Delivery [value, local]], Queue [request, value, local], Metadata, #[Mark]) =>
   if tick < meta[4]:
-    return panic "task delivery tick moved backwards"
+    return @panic "task delivery tick moved backwards"
   let count = 0
   for job in queue:
     let $Ready {tick: ready} = job.state else:
@@ -114,19 +114,19 @@ pub func publish tick -> (queue: own Queue [request, value, local]) -> (own meta
   let delivered: #[Delivery [value, local]] = @storage.with_capacity count
   for i in 0 .. count:
     let $Ready {outcome} = queue[i].state else:
-      return panic "ready prefix invariant"
-    @storage.push delivered ($Delivery {ticket: queue[i].ticket, continuation: queue[i].continuation, outcome})
+      return @panic "ready prefix invariant"
+    delivered := @storage.push self ($Delivery {ticket: queue[i].ticket, continuation: queue[i].continuation, outcome})
     history := mark queue[i].ticket tick $Published history meta
   for i in count .. queue.length:
     let job = queue[i]
     queue[i - count] := job
-  @storage.truncate queue (queue.length - count)
+  queue := @storage.truncate self (queue.length - count)
   meta[4] := tick
   return (delivered, queue, meta, history)
 pub func cancel tick -> ticket -> reason -> (queue: own Queue [request, value, local]) -> (own meta) -> (own history) =>
   if tick < meta[4]:
     return (false, queue, meta, history)
-  if let $Some index = locate ticket queue meta:
+  if let $Just index = locate ticket queue meta:
     if tick >= queue[index].submitted:
       if let $Ready {outcome: $Cancelled _} = queue[index].state:
         return (false, queue, meta, history)
@@ -140,7 +140,7 @@ pub func close tick -> reason -> (queue: own Queue [request, value, local]) -> (
   if meta[3] == 0:
     return (queue, meta, history)
   if tick < meta[4]:
-    return panic "task close tick moved backwards"
+    return @panic "task close tick moved backwards"
   for i in 0 .. queue.length:
     let (unused, cancelled, cancelled_meta, cancelled_history) = cancel tick queue[i].ticket reason queue meta history
     queue := cancelled
@@ -151,9 +151,9 @@ pub func close tick -> reason -> (queue: own Queue [request, value, local]) -> (
   return (queue, meta, history)
 pub func reissue epoch -> (queue: own Queue [request, value, local]) -> (meta: own Metadata) -> (history: own #[Mark]) =>
   if epoch == 0 or epoch == meta[0]:
-    return panic "task restore requires a fresh epoch"
+    return @panic "task restore requires a fresh epoch"
   meta[0] := epoch
-  @storage.truncate history 0
+  history := @storage.truncate self 0
   for i in 0 .. queue.length:
     queue[i].ticket.epoch := epoch
     if let $Pending = queue[i].state:
@@ -167,75 +167,38 @@ pub func pending (queue: Queue [request, value, local]) : #[Job [request, value,
 // Exact U32 framing. Callers validate the request/result/continuation domain
 // in their decoders. Trace history is transient; accepted results are saved.
 pub func append_words (words: #[U32]) -> (destination: own #[U32]) : #[U32] =>
-  @storage.extend destination words
+  destination := @storage.extend self words
   return destination
 pub func encode encode_request -> encode_value -> encode_local -> (q: Queue [request, value, local]) -> (meta: Metadata) =>
   let out: #[U32] = #[]
-  @storage.reserve out (7 + q.length * 11)
-  @storage.push out 1
-  @storage.push out meta[0]
-  @storage.push out meta[1]
-  @storage.push out meta[2]
-  @storage.push out meta[3]
-  @storage.push out meta[4]
-  @storage.push out q.length
+  out := @storage.reserve self (7 + q.length * 11)
+  out := @storage.push self 1
+  out := @storage.push self meta[0]
+  out := @storage.push self meta[1]
+  out := @storage.push self meta[2]
+  out := @storage.push self meta[3]
+  out := @storage.push self meta[4]
+  out := @storage.push self q.length
   for job in q:
     let request = encode_request job.request
     let local = encode_local job.continuation
-    @storage.push out job.ticket.sequence
-    @storage.push out job.submitted
-    @storage.push out job.earliest
-    case job.state of
-      $Pending => do:
-        @storage.push out 0
-        @storage.push out 0
-        @storage.push out request.length
-        @storage.push out local.length
-        @storage.push out 0
-        for word in request:
-          @storage.push out word
-        for word in local:
-          @storage.push out word
-        break ()
-      $Ready {tick: ready_tick, outcome} => case outcome of
-        $Value v => do:
-          let value = encode_value v
-          @storage.push out 1
-          @storage.push out ready_tick
-          @storage.push out request.length
-          @storage.push out local.length
-          @storage.push out value.length
-          for word in request:
-            @storage.push out word
-          for word in local:
-            @storage.push out word
-          for word in value:
-            @storage.push out word
-          break ()
-        $Failed reason => do:
-          @storage.push out 2
-          @storage.push out ready_tick
-          @storage.push out request.length
-          @storage.push out local.length
-          @storage.push out 1
-          for word in request:
-            @storage.push out word
-          for word in local:
-            @storage.push out word
-          @storage.push out reason
-          break ()
-        $Cancelled reason => do:
-          @storage.push out 3
-          @storage.push out ready_tick
-          @storage.push out request.length
-          @storage.push out local.length
-          @storage.push out 1
-          for word in request:
-            @storage.push out word
-          for word in local:
-            @storage.push out word
-          @storage.push out reason
-          break ()
+    out := @storage.push self job.ticket.sequence
+    out := @storage.push self job.submitted
+    out := @storage.push self job.earliest
+    let (tag, ready_tick, payload) = case job.state of
+      $Pending => (0, 0, #[])
+      $Ready {tick, outcome} => case outcome of
+        $Value value => (1, tick, encode_value value)
+        $Failed reason => (2, tick, #[reason])
+        $Cancelled reason => (3, tick, #[reason])
+    out := @storage.push self tag
+    out := @storage.push self ready_tick
+    out := @storage.push self request.length
+    out := @storage.push self local.length
+    out := @storage.push self payload.length
+    out := @storage.extend self request
+    out := @storage.extend self local
+    out := @storage.extend self payload
   return out
 pub func decode (maximum: U32) -> (trace: Bool) -> (decode_request: #[U32] -> Maybe request) -> (decode_value: #[U32] -> Maybe value) -> (decode_local: #[U32] -> Maybe local) -> (words: #[U32]) -> (queue: own Queue [request, value, local]) -> (meta: own Metadata) -> (history: own #[Mark]) : (Bool, Queue [request, value, local], Metadata, #[Mark]) =>
   if words.length < 7 or words[0] != 1 or words[1] == 0 or words[3] > min 4096 maximum or words[4] > 1 or words[6] > words[3]:
@@ -259,12 +222,12 @@ pub func decode (maximum: U32) -> (trace: Bool) -> (decode_request: #[U32] -> Ma
     offset := self + 8
     if requests > words.length - offset:
       return (false, queue, meta, history)
-    let $Some request = decode_request (array.slice offset requests words) else:
+    let $Just request = decode_request (array.slice offset requests words) else:
       return (false, queue, meta, history)
     offset := self + requests
     if locals > words.length - offset:
       return (false, queue, meta, history)
-    let $Some local = decode_local (array.slice offset locals words) else:
+    let $Just local = decode_local (array.slice offset locals words) else:
       return (false, queue, meta, history)
     offset := self + locals
     if values > words.length - offset:
@@ -280,7 +243,7 @@ pub func decode (maximum: U32) -> (trace: Bool) -> (decode_request: #[U32] -> Ma
         return (false, queue, meta, history)
       let outcome: Outcome value = $Failed 0
       if tag == 1:
-        let $Some value = decode_value (array.slice val_offset values words) else:
+        let $Just value = decode_value (array.slice val_offset values words) else:
           return (false, queue, meta, history)
         outcome := $Value value
       else:
@@ -288,17 +251,17 @@ pub func decode (maximum: U32) -> (trace: Bool) -> (decode_request: #[U32] -> Ma
           return (false, queue, meta, history)
         outcome := if tag == 2 then $Failed words[val_offset] else $Cancelled words[val_offset]
       state := $Ready { tick: ready, outcome }
-    out[index] := $Some ($Job { ticket: $Ticket { epoch: words[1], sequence }, submitted, earliest, request, continuation: local, state })
+    out[index] := $Just ($Job { ticket: $Ticket { epoch: words[1], sequence }, submitted, earliest, request, continuation: local, state })
     previous := sequence
   if offset != words.length:
     return (false, queue, meta, history)
-  @storage.truncate queue 0
-  @storage.truncate history 0
-  @storage.reserve queue out.length
+  queue := @storage.truncate self 0
+  history := @storage.truncate self 0
+  queue := @storage.reserve self out.length
   for item in out:
-    let $Some job = item else:
-      return panic "decoder count invariant"
-    @storage.push queue job
+    let $Just job = item else:
+      return @panic "decoder count invariant"
+    queue := @storage.push self job
   for i in 0 .. 5:
     meta[i] := words[i + 1]
   meta[5] := if trace then 1 else 0

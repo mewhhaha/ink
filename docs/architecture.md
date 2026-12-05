@@ -15,7 +15,7 @@ Use `#[...]` for all array literals and `#[T]` (`Array T`) for dynamic contiguou
 arrays or `#[N; T]` for fixed-length arrays. Unique ownership governs in-place
 writes and length changes (`@storage.push`, `@storage.pop`, `@storage.truncate`).
 Lists use `[...]` and have explicit copy operations. Pure data-parallel array maps
-use `spark #[expr | pat <- source]` (auto-vectorized to 4-wide Wasm SIMD where
+use `@spark #[expr | pat <- source]` (auto-vectorized to 4-wide Wasm SIMD where
 eligible), and multi-core batch offload uses `#kernel` over `ink/kernel_transport`
 and `ink/kernel_kits`.
 

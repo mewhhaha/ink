@@ -2,7 +2,7 @@
 //!
 //! Key items: [`Operation`], [`Node`], [`Program`], [`Frame`], [`locate`].
 
-import * as array from "std/array"
+import * as array from "./arrays"
 import * as sort from "./sort"
 import * as codec from "./codec"
 
@@ -37,7 +37,7 @@ pub func locate (id: U32) -> (program: Program [action, condition]) : Maybe (Nod
         high := middle
   if low < program.nodes.length:
     if program.nodes[low].id == id:
-      return $Some program.nodes[low]
+      return $Just program.nodes[low]
   return $Nothing
 
 pub func program (version: U32) -> (entry: U32) -> (nodes: own #[Node [action, condition]]) : Maybe (Program [action, condition]) =>
@@ -55,10 +55,10 @@ pub func program (version: U32) -> (entry: U32) -> (nodes: own #[Node [action, c
       $Choose { yes, no } => #[yes, no]
       $Repeat { body, next } => #[body, next]
       $Again target => do:
-        let $Some owner = locate target program else:
-          return $Nothing
+        let $Just owner = locate target program else:
+          break #[entry, entry, entry]
         let $Repeat {} = owner.operation else:
-          return $Nothing
+          break #[entry, entry, entry]
         break #[target]
       $Stop => #[]
     if targets.length == 3:
@@ -66,15 +66,15 @@ pub func program (version: U32) -> (entry: U32) -> (nodes: own #[Node [action, c
     for target in targets:
       if not (Maybe.is_some (locate target program)):
         return $Nothing
-  return $Some program
+  return $Just program
 
 // Sort authored nodes into the caller's named owner, then bind a program.
 pub func build_into (destination: own #[Node [action, condition]]) -> (version: U32) -> (entry: U32) -> (nodes: #[Node [action, condition]]) : Maybe (Program [action, condition]) =>
   let indices = sort.order_u32 (array.map (func node => node.id) nodes)
   let sorted = array.generate nodes.length (func i => nodes[indices[i]])
-  @storage.truncate destination 0
+  destination := @storage.truncate self 0
   for node in sorted:
-    @storage.push destination node
+    destination := @storage.push self node
   return program version entry destination
 
 pub func action (id: U32) => func value => func (next: U32) => $Node { id, operation: $Act { action: value, next } }
@@ -94,7 +94,7 @@ pub func interrupt (reason: U32) -> cleanup -> (state: State local) -> (frames: 
   if terminal state.status:
     return (state, frames)
   state.local := cleanup reason self
-  @storage.truncate frames 0
+  frames := @storage.truncate self 0
   state.status := $Interrupted reason
   return (state, frames)
 
@@ -105,27 +105,27 @@ pub func repeat_next (owner: U32) -> program -> (frames: own #[Frame]) : (Maybe 
   let frame = frames[at]
   if frame.owner != owner:
     return ($Nothing, frames)
-  let $Some repeated = locate owner program else:
+  let $Just repeated = locate owner program else:
     return ($Nothing, frames)
   let $Repeat {body, next} = repeated.operation else:
     return ($Nothing, frames)
   if frame.remaining > 1:
     frame.remaining := self - 1
     frames[at] := frame
-    return ($Some body, frames)
-  @storage.truncate frames at
-  return ($Some next, frames)
+    return ($Just body, frames)
+  frames := @storage.truncate self at
+  return ($Just next, frames)
 
 // Publish only successful advances. Invalid input/action results leave both
 // retained frame state and the caller's previous trace unchanged.
 pub func publish (destination_frames: own #[Frame]) -> (destination_visited: own #[U32]) -> (state: State local) -> (remaining: F32) -> (transitions: U32) -> (frames: #[Frame]) -> (visited: #[U32]) : (Maybe (Advanced local), #[Frame]) =>
-  @storage.truncate destination_frames 0
+  destination_frames := @storage.truncate self 0
   for frame in frames:
-    @storage.push destination_frames frame
-  @storage.truncate destination_visited 0
+    destination_frames := @storage.push self frame
+  destination_visited := @storage.truncate self 0
   for id in visited:
-    @storage.push destination_visited id
-  return ($Some ($Advanced {state, remaining, transitions, visited: destination_visited}), destination_frames)
+    destination_visited := @storage.push self id
+  return ($Just ($Advanced {state, remaining, transitions, visited: destination_visited}), destination_frames)
 
 // Time is consumed once as it crosses immediate steps. Budget exhaustion
 // returns remaining seconds; callers choose whether to carry or drop them.
@@ -138,7 +138,7 @@ pub func advance (program: Program [action, condition]) => func (state: State lo
     let step = state.step
     let age = state.elapsed
     let local_value = state.local
-    let frames: #[Frame] = copy destination_frames
+    let frames: #[Frame] = @copy destination_frames
     let status = state.status
     if state.version != program.version or not (is_finite seconds) or seconds < 0.0:
       return ($Nothing, destination_frames)
@@ -155,9 +155,9 @@ pub func advance (program: Program [action, condition]) => func (state: State lo
       if waiting or terminal status:
         break
       if not waiting and not (terminal status):
-        let $Some node = locate step program else:
+        let $Just node = locate step program else:
           return ($Nothing, destination_frames)
-        @storage.push visited node.id
+        visited := @storage.push self node.id
         let next = $Nothing
         let invalid = false
         let elapsed = age + remaining
@@ -171,17 +171,17 @@ pub func advance (program: Program [action, condition]) => func (state: State lo
           $Waiting { local } => local
           $Abort { local } => local
         let abort = case outcome of
-          $Abort { reason } => $Some reason
+          $Abort { reason } => $Just reason
           _ => $Nothing
-        if let $Some reason = abort:
+        if let $Just reason = abort:
           local_value := cleanup reason self
-          @storage.truncate frames 0
+          frames := @storage.truncate self 0
           status := $Interrupted reason
         else:
           let blocked = case outcome of
-            $Waiting { reason } => $Some reason
+            $Waiting { reason } => $Just reason
             _ => $Nothing
-          if let $Some reason = blocked:
+          if let $Just reason = blocked:
             status := $Action reason
             age := elapsed
             remaining := 0.0
@@ -193,11 +193,11 @@ pub func advance (program: Program [action, condition]) => func (state: State lo
               return ($Nothing, destination_frames)
             remaining := rest
             next := case node.operation of
-              $Act { next } => $Some next
-              $Delay { seconds, next } => if elapsed >= seconds then $Some next else $Nothing
-              $Until { condition, next } => if ready condition local_value then $Some next else $Nothing
-              $Choose { condition, yes, no } => $Some (if ready condition local_value then yes else no)
-              $Repeat { count, next } => if count == 0 then $Some next else $Nothing
+              $Act { next } => $Just next
+              $Delay { seconds, next } => if elapsed >= seconds then $Just next else $Nothing
+              $Until { condition, next } => if ready condition local_value then $Just next else $Nothing
+              $Choose { condition, yes, no } => $Just (if ready condition local_value then yes else no)
+              $Repeat { count, next } => if count == 0 then $Just next else $Nothing
               _ => $Nothing
             case node.operation of
               $Delay { seconds } => do:
@@ -218,23 +218,23 @@ pub func advance (program: Program [action, condition]) => func (state: State lo
                     status := $StackFull
                     waiting := true
                   else:
-                    @storage.push frames {owner: node.id, remaining: count}
-                    next := $Some body
+                    frames := @storage.push self {owner: node.id, remaining: count}
+                    next := $Just body
               $Again owner => do:
                 let (repeated_next, next_frames) = repeat_next owner program frames
                 frames := next_frames
                 case repeated_next of
                   $Nothing => do:
                     invalid := true
-                  $Some id => do:
-                    next := $Some id
+                  $Just id => do:
+                    next := $Just id
               $Stop => do:
                 status := $Finished
-                @storage.truncate frames 0
+                frames := @storage.truncate self 0
               _ => ()
             if invalid:
               return ($Nothing, destination_frames)
-            if let $Some id = next:
+            if let $Just id = next:
               step := id
               age := 0.0
               transitions := self + 1
@@ -257,10 +257,10 @@ pub func encode encode_local -> (state: State local) -> (frames: #[Frame]) =>
   let status = status_words state.status
   let out: #[U32] = #[1, state.version, state.step, age[0], status[0], status[1], frames.length, local.length]
   for frame in frames:
-    @storage.push out frame.owner
-    @storage.push out frame.remaining
+    out := @storage.push self frame.owner
+    out := @storage.push self frame.remaining
   for word in local:
-    @storage.push out word
+    out := @storage.push self word
   return out
 
 pub func restore_into (destination: own #[Frame]) -> (program: Program [action, condition]) -> (max_frames: U32) => return
@@ -271,17 +271,17 @@ pub func restore_into (destination: own #[Frame]) -> (program: Program [action, 
     let offset = 8 + count * 2
     if words[7] != words.length - offset or words[4] > 7 or (words[4] != 3 and words[4] != 5 and words[5] != 0):
       return ($Nothing, destination)
-    let $Some node = locate words[2] program else:
+    let $Just node = locate words[2] program else:
       return ($Nothing, destination)
-    let $Some elapsed = codec.float_decode #[words[3]] else:
+    let $Just elapsed = codec.float_decode #[words[3]] else:
       return ($Nothing, destination)
     if elapsed < 0.0:
       return ($Nothing, destination)
-    let $Some local = decode_local (array.slice offset words[7] words) else:
+    let $Just local = decode_local (array.slice offset words[7] words) else:
       return ($Nothing, destination)
     let frames = array.generate count (func i => { owner: words[8 + i * 2], remaining: words[9 + i * 2] })
     for frame in frames:
-      let $Some owner = locate frame.owner program else:
+      let $Just owner = locate frame.owner program else:
         return ($Nothing, destination)
       let $Repeat { count } = owner.operation else:
         return ($Nothing, destination)
@@ -317,7 +317,7 @@ pub func restore_into (destination: own #[Frame]) -> (program: Program [action, 
       return ($Nothing, destination)
     if terminal status and count != 0:
       return ($Nothing, destination)
-    @storage.truncate destination 0
+    destination := @storage.truncate self 0
     for frame in frames:
-      @storage.push destination frame
-    return ($Some ($State {version: program.version, step: node.id, elapsed, local, status}), destination)
+      destination := @storage.push self frame
+    return ($Just ($State {version: program.version, step: node.id, elapsed, local, status}), destination)

@@ -27,14 +27,14 @@ Arrays use `#[...]`; `[...]` denotes Lists.
 io doubled (count: U32) : Array U32 => return do:
   let values: Array U32 = #[]
   for index in 0 .. count:
-    @storage.push values (index * 2)
+    values := @storage.push self (index * 2)
   return values
 ```
 
 `Array T` (`#[T]`) is a dynamic contiguous array permitting indexed writes,
 `@storage.push`, `@storage.pop`, and `@storage.truncate` when uniquely owned;
 `#[N; T]` fixes the length statically. Declare every owner independently.
-`@freeze` produces an O(1) read-only `*T` handle; `@storage.copy` makes
+`@freeze` produces an O(1) read-only `*T` handle; `@copy` makes
 independent outer storage; copy nested payloads under an explicit policy when
 rows contain spans, links or views.
 
@@ -53,8 +53,8 @@ owning arrays.
 ```squid
 io checkpoint () : Array U32 => return do:
   let live: Array U32 = #[3, 5]
-  let saved = @storage.copy live
-  @storage.push live 7
+  let saved = @copy live
+  live := @storage.push self 7
   live[0] := 11
   return saved
 ```
@@ -74,16 +74,15 @@ Quirks met while writing physics: a union variant and the constructor of a
 record it wraps may share a name (`Shape.$Mesh` and `mesh.Mesh`): qualify the
 record's as `$mesh.Mesh {...}`. `x.field := v` on a record read out of an array
 element is `aliased_update`; write `values[i] := f self` through a helper that
-takes and returns the record. Calling `pool.truncate 0` inside a `for` loop
+takes and returns the record. Using `pool := self.truncate 0` inside a `for` loop
 whose body also takes a borrowed slice `&pool[..]` can trigger `aliased_update`
 on the back-edge; move the iteration body into a helper function returning only
 scalar values so the borrow ends before the next iteration. A closure-captured
 array cannot go to an `own` parameter: declare it inside the closure. A `func`
 value defined inside another function may `return` early from its own body, so
 BVH visitors written as local closures (`mesh.ray_hit`) can use ordinary
-control flow. `spark` is a reserved keyword (`kw_spark`), so field accesses and
-catalog asset stems (e.g., `materials.spark`) cannot use the identifier `spark`;
-and `else if` is only valid in expression position — in indented statement blocks
+control flow. `@spark` marks an array comprehension for SIMD vectorization.
+`else if` is only valid in expression position — in indented statement blocks
 nest `if` inside an `else:` block. In `for ever:` loops (such as `pen/program.run`),
 a boxed loop-carried `Access` record (> 16 words) only releases per-frame temporary
 allocations when every 4-byte word in the carried record stays unchanged (or below
@@ -173,7 +172,19 @@ to avoid allocating a partial closure per iteration. In tight scalar loops with
 known final length, pre-sized `@array.fill` + indexed `arr[k] := v` +
 `@storage.truncate` avoids per-iteration capacity checks from `@storage.push`.
 Top-level `let` bindings that build mutable arrays re-evaluate on every
-reference; keep reusable fixtures local to the caller when measuring.
+reference; keep reusable fixtures local to the caller when measuring. Bare
+`return` inside a nested `do:` block (such as a `case` arm `=> do:`) exits that
+`do:` block lexically rather than the enclosing function; use `break` or a
+sentinel/flag when exiting from an enclosing function with an owning result
+(named `return[fn]` currently requires a non-owning result in the direct
+backend). An unannotated polymorphic helper that contains an untyped numeric
+literal interacting with a parameter field or length (`0` in `access.control[0]
+:= 0`, `0 .. proxies.length`, or `!= 0`) defers generalization until module end,
+which can unify distinct same-module call sites; annotate those literals
+(`0u32`, `0.0f32`) or the local/helper parameter so it generalizes immediately.
+Core Ink modules import lightweight array helpers from `ink/arrays` rather than
+`std/array`, because `std/array` transitively imports `std/map` and `std/set`
+(~358k associated-type normalization steps).
 
 ## Math, transforms and time
 
@@ -273,7 +284,7 @@ type Item is data = $Item
 io item () : U32 => return do:
   let values: handles.Store [Item, U32] = handles.empty $Item 7 1 8
   let (found, values) = handles.insert $Item 42 values
-  let $Some target = found else:
+  let $Just target = found else:
     return 0
   return Maybe.unwrap_or 0 (handles.get target values)
 ```
@@ -807,7 +818,7 @@ capture, position, centre, extent, blend, parallax_centre, parallax_extent,
 far}` names a box of the world (`centre`, half size `extent`) whose glossy
 surfaces reflect a cube the host draws from `position` with the frame's own
 opaque draws, sun, shadows and lights over the sky. Publish them as
-`settings.reflection_probes := $Some ($render.ReflectionProbes {list})` over an
+`settings.reflection_probes := $Just ($render.ReflectionProbes {list})` over an
 owner the game keeps (at most 64; the host keeps 8 cubes, `reflections.choose`
 says which). The host draws a cube when its probe has none, when `revision`
 changes (bump it when the room changes) or when `capture` rises, at most
@@ -849,7 +860,7 @@ is the share of light scattered, `anisotropy` the Henyey-Greenstein g (-0.95
 to 0.95: positive gives shafts toward the sun), `sun` and `ambient` scale those
 lights' in-scattering and `sky` blends the ambient toward the sky's own colour
 (1 fades distant objects into the sky). Publish up to 32 local volumes as
-`settings.fog_volumes := $Some ($render.FogVolumes {list})` over an owner the
+`settings.fog_volumes := $Just ($render.FogVolumes {list})` over an owner the
 game keeps: `FogVolume {shape, centre, extent, density, albedo, emission,
 falloff}` is a box (shape 0) or ellipsoid (1) of half sizes `extent` whose
 medium adds to the mist's inside it, rising over `falloff` of the half size in
@@ -1294,17 +1305,17 @@ other fields of `access` (`let control: Control = access.control`) is
 `aliased_update`, in a function that goes on to use `access`: read what you need
 as a scalar (`let seconds = if app.paused access.control then 0.0 else
 access.wall[0].seconds`) and write after, or the later field writes see the earlier
-borrows. A `$Some x` argument of a curried call needs its own parentheses
-(`color.grade g ($Some first) other ...`). `case` on a `Maybe` is a fine way to
+borrows. A `$Just x` argument of a curried call needs its own parentheses
+(`color.grade g ($Just first) other ...`). `case` on a `Maybe` is a fine way to
 return a computed value but not to mutate `let` locals in its arms; pull the
 arm's work into a helper that returns the successor (`color.grade_tables`) or
-`let $Some first = a else:` and return early.
+`let $Just first = a else:` and return early.
 
 Squid has no `else if`: nest an `if` inside `else:` (the checker reports the
 whole declaration as a grammar error). Vector methods are qualified through the
 imported module, `vector.Vec3.dot`, not `Vec3.dot`. Rebinding a fresh array from
-a callback result or another name needs `@storage.copy`; an `own` argument is
-spent by the call, so pass `(@storage.copy x)` to keep reading it.
+a callback result or another name needs `@copy`; an `own` argument is
+spent by the call, so pass `(@copy x)` to keep reading it.
 Parenthesize negative argument literals and bitwise-or array elements; use do
 for statement-bearing case arms and nest block if inside else. Compare record
 fields explicitly. Recursive functions combining `own` array parameters with

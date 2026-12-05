@@ -4,7 +4,7 @@
 //!
 //! ```squid
 //! import * as motion from "ink/motion"
-//! let $Some prep = prepare 10.0 1.0 (1.0 / 60.0) else:
+//! let $Just prep = prepare 10.0 1.0 (1.0 / 60.0) else:
 //!   return false
 //! let next = step prep ($motion.Spring { value: 0.0, velocity: 0.0 }) 10.0
 //! next.value > 0.0 and next.value < 10.0 // => true
@@ -25,26 +25,26 @@ pub func prepare (frequency: F32) -> (damping: F32) -> (dt: F32) =>
   if frequency < 0.0 or damping < 0.0 or dt < 0.0 or frequency * dt > 8192.0:
     return $Nothing
   if dt == 0.0:
-    return $Some $Still
+    return $Just $Still
   let w = max 0.0 frequency
   let z = max 0.0 damping
   if w == 0.0:
-    return $Some ($Free dt)
+    return $Just ($Free dt)
   if abs (z - 1.0) < 0.00001:
-    return $Some ($Critical { w, dt, e: motion.decay (w * dt) })
+    return $Just ($Critical { w, dt, e: motion.decay (w * dt) })
   if z < 1.0:
     let a = z * w
     let b = w * sqrt (1.0 - z * z)
     if b == 0.0 or not (is_finite (w * w) and is_finite a and is_finite b):
       return $Nothing
     let (sn, cs) = sin_cos (b * dt)
-    return $Some ($Under { w, a, b, sn, cs, e: motion.decay (a * dt) })
+    return $Just ($Under { w, a, b, sn, cs, e: motion.decay (a * dt) })
   let root = sqrt (z * z - 1.0)
   let r1 = (F32.neg w) / (z + root)
   let r2 = (F32.neg w) * (z + root)
   if not (is_finite r1 and is_finite r2 and is_finite (r1 - r2)) or r1 == r2:
     return $Nothing
-  return $Some ($Over { r1, r2, e1: motion.decay ((F32.neg r1) * dt), e2: motion.decay ((F32.neg r2) * dt) })
+  return $Just ($Over { r1, r2, e1: motion.decay ((F32.neg r1) * dt), e2: motion.decay ((F32.neg r2) * dt) })
 
 // Finite input values and representable results, as for motion.spring. Keep
 // each expression's scalar operation order; do not fuse or reassociate it.
@@ -108,25 +108,25 @@ pub func step4 (prepared: Prepared) -> (values: simd.F32x4) -> (velocities: simd
 // with independent output owners. Targets have one value per row.
 pub func columns_into (prepared: Prepared) -> (values: #[F32]) -> (velocities: #[F32]) -> (targets: #[F32]) -> (p: own #[F32]) -> (v: own #[F32]) : (#[F32], #[F32]) =>
   if values.length != velocities.length or values.length != targets.length:
-    return panic "spring columns must have equal lengths"
+    return @panic "spring columns must have equal lengths"
   if p.length != values.length or v.length != values.length:
-    return panic "spring outputs must match input length"
+    return @panic "spring outputs must match input length"
   let groups = values.length / 4
   if let $Still = prepared:
     for group in 0 .. groups:
       let i = group * 4
       let value = @simd.load values i
       let speed = @simd.load velocities i
-      @simd.store p i value
-      @simd.store v i speed
+      p := @simd.store self i value
+      v := @simd.store self i speed
   if let $Free dt = prepared:
     let dt4 = simd.f32_splat dt
     for group in 0 .. groups:
       let i = group * 4
       let value = @simd.load values i
       let speed = @simd.load velocities i
-      @simd.store p i (@simd.f32x4.add value (@simd.f32x4.mul speed dt4))
-      @simd.store v i speed
+      p := @simd.store self i (@simd.f32x4.add value (@simd.f32x4.mul speed dt4))
+      v := @simd.store self i speed
   if let $Critical {w, dt, e} = prepared:
     let w4 = simd.f32_splat w
     let dt4 = simd.f32_splat dt
@@ -138,8 +138,8 @@ pub func columns_into (prepared: Prepared) -> (values: #[F32]) -> (velocities: #
       let target = @simd.load targets i
       let x = @simd.f32x4.sub value target
       let b = @simd.f32x4.add speed (@simd.f32x4.mul w4 x)
-      @simd.store p i (@simd.f32x4.add target (@simd.f32x4.mul (@simd.f32x4.add x (@simd.f32x4.mul b dt4)) e4))
-      @simd.store v i (@simd.f32x4.mul (@simd.f32x4.sub speed (@simd.f32x4.mul (@simd.f32x4.mul w4 b) dt4)) e4)
+      p := @simd.store self i (@simd.f32x4.add target (@simd.f32x4.mul (@simd.f32x4.add x (@simd.f32x4.mul b dt4)) e4))
+      v := @simd.store self i (@simd.f32x4.mul (@simd.f32x4.sub speed (@simd.f32x4.mul (@simd.f32x4.mul w4 b) dt4)) e4)
   if let $Under {w, a, b, sn, cs, e} = prepared:
     let a4 = simd.f32_splat a
     let b4 = simd.f32_splat b
@@ -155,8 +155,8 @@ pub func columns_into (prepared: Prepared) -> (values: #[F32]) -> (velocities: #
       let x = @simd.f32x4.sub value target
       let drift = @simd.f32x4.div (@simd.f32x4.mul (@simd.f32x4.add speed (@simd.f32x4.mul a4 x)) sn4) b4
       let force = @simd.f32x4.add (@simd.f32x4.mul a4 speed) (@simd.f32x4.mul ww4 x)
-      @simd.store p i (@simd.f32x4.add target (@simd.f32x4.mul e4 (@simd.f32x4.add (@simd.f32x4.mul x cs4) drift)))
-      @simd.store v i (@simd.f32x4.mul e4 (@simd.f32x4.sub (@simd.f32x4.mul speed cs4) (@simd.f32x4.div (@simd.f32x4.mul force sn4) b4)))
+      p := @simd.store self i (@simd.f32x4.add target (@simd.f32x4.mul e4 (@simd.f32x4.add (@simd.f32x4.mul x cs4) drift)))
+      v := @simd.store self i (@simd.f32x4.mul e4 (@simd.f32x4.sub (@simd.f32x4.mul speed cs4) (@simd.f32x4.div (@simd.f32x4.mul force sn4) b4)))
   if let $Over {r1, r2, e1, e2} = prepared:
     let r14 = simd.f32_splat r1
     let r24 = simd.f32_splat r2
@@ -171,8 +171,8 @@ pub func columns_into (prepared: Prepared) -> (values: #[F32]) -> (velocities: #
       let x = @simd.f32x4.sub value target
       let c1 = @simd.f32x4.div (@simd.f32x4.sub speed (@simd.f32x4.mul r24 x)) difference4
       let c2 = @simd.f32x4.sub x c1
-      @simd.store p i (@simd.f32x4.add (@simd.f32x4.add target (@simd.f32x4.mul c1 e14)) (@simd.f32x4.mul c2 e24))
-      @simd.store v i (@simd.f32x4.add (@simd.f32x4.mul (@simd.f32x4.mul r14 c1) e14) (@simd.f32x4.mul (@simd.f32x4.mul r24 c2) e24))
+      p := @simd.store self i (@simd.f32x4.add (@simd.f32x4.add target (@simd.f32x4.mul c1 e14)) (@simd.f32x4.mul c2 e24))
+      v := @simd.store self i (@simd.f32x4.add (@simd.f32x4.mul (@simd.f32x4.mul r14 c1) e14) (@simd.f32x4.mul (@simd.f32x4.mul r24 c2) e24))
   for i in values.length / 4 * 4 .. values.length:
     let next = step_parts prepared values[i] velocities[i] targets[i]
     p[i] := next.value

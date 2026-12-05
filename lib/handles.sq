@@ -7,12 +7,12 @@
 //! type Tag is data = $Tag
 //! let store: Store [Tag, U32] = empty $Tag 1 1 8
 //! let (found, store) = insert $Tag 42 store
-//! let $Some h = found else:
+//! let $Just h = found else:
 //!   return 0
 //! Maybe.unwrap_or 0 (get h store) // => 42
 //! ```
 
-import * as array from "std/array"
+import * as array from "./arrays"
 
 pub type Handle kind is opaque = { kind: kind, region: U32, origin: U32, slot: U32, generation: U32 }
 pub type Slot = { dense: U32, origin: U32, generation: U32, live: Bool }
@@ -37,16 +37,16 @@ pub func index (handle: Handle kind) -> (store: Store [kind, value]) : Maybe U32
   let slot = store.slots[handle.slot]
   if not slot.live or slot.origin != handle.origin or slot.generation != handle.generation:
     return $Nothing
-  return $Some slot.dense
+  return $Just slot.dense
 pub func get (handle: Handle kind) -> (store: Store [kind, value]) => case index handle store of
-  $Some at => $Some store.values[at]
+  $Just at => $Just store.values[at]
   $Nothing => $Nothing
 pub func handle_at (dense: U32) -> (store: Store [kind, value]) =>
   if dense >= store.owners.length:
     return $Nothing
   let slot = store.owners[dense]
   let row = store.slots[slot]
-  return $Some ($Handle {kind: store.kind, region: store.meta[0], origin: row.origin, slot, generation: row.generation})
+  return $Just ($Handle {kind: store.kind, region: store.meta[0], origin: row.origin, slot, generation: row.generation})
 pub func insert (kind: kind) -> (value: value) -> (store: own Store [kind, value]) : (Maybe (Handle kind), Store [kind, value]) =>
   let slot = store.slots.length
   let generation = 0
@@ -58,34 +58,34 @@ pub func insert (kind: kind) -> (value: value) -> (store: own Store [kind, value
       return ($Nothing, store)
   let row = {dense: store.values.length, origin: store.meta[1], generation, live: true}
   if store.free.length > 0:
-    @storage.truncate store.free (store.free.length - 1)
+    store.free := @storage.truncate self (store.free.length - 1)
   if slot == store.slots.length:
-    @storage.push store.slots row
+    store.slots := @storage.push self row
   else:
     store.slots[slot] := row
-  @storage.push store.owners slot
-  @storage.push store.values value
-  return ($Some ($Handle {kind, region: store.meta[0], origin: store.meta[1], slot, generation}), store)
+  store.owners := @storage.push self slot
+  store.values := @storage.push self value
+  return ($Just ($Handle {kind, region: store.meta[0], origin: store.meta[1], slot, generation}), store)
 pub func set (handle: Handle kind) -> (value: value) -> (store: own Store [kind, value]) : (Bool, Store [kind, value]) =>
-  if let $Some at = index handle store:
+  if let $Just at = index handle store:
     store.values[at] := value
     return (true, store)
   return (false, store)
 pub func remove (handle: Handle kind) -> (store: own Store [kind, value]) : (Bool, Store [kind, value]) =>
-  let $Some at = index handle store else:
+  let $Just at = index handle store else:
     return (false, store)
   let last = store.values.length - 1
   let owner = store.owners[last]
   store.slots[owner].dense := at
   store.values[at] := store.values[last]
   store.owners[at] := owner
-  @storage.truncate store.values last
-  @storage.truncate store.owners last
+  store.values := @storage.truncate self last
+  store.owners := @storage.truncate self last
   store.slots[handle.slot].live := false
   if store.slots[handle.slot].generation < 0xFFFFFFFF:
     store.slots[handle.slot].generation := store.slots[handle.slot].generation + 1
     if store.slots[handle.slot].generation < 0xFFFFFFFF:
-      @storage.push store.free handle.slot
+      store.free := @storage.push self handle.slot
   return (true, store)
 pub func values (store: Store [kind, value]) => &store.values[0..store.values.length]
 pub func count (store: Store [kind, value]) => store.values.length
@@ -95,30 +95,30 @@ pub func encode_handle (handle: Handle kind) => #[handle.region, handle.origin, 
 pub func decode_handle kind => func (words: #[U32]) =>
   if words.length != 4:
     return $Nothing
-  return $Some ($Handle { kind, region: words[0], origin: words[1], slot: words[2], generation: words[3] })
+  return $Just ($Handle { kind, region: words[0], origin: words[1], slot: words[2], generation: words[3] })
 
 // Version 1: header, slot metadata, dense owners, free stack, framed values.
 // Serializing slots and the free stack preserves future allocation order.
 pub func append_words (words: #[U32]) -> (destination: own #[U32]) : #[U32] =>
   for word in words:
-    @storage.push destination word
+    destination := @storage.push self word
   return destination
 pub func encode encode_value -> (store: Store [kind, value]) =>
   let out: #[U32] = #[]
   out := append_words #[1, store.meta[0], store.meta[1], store.meta[2], store.slots.length, store.values.length, store.free.length] self
   for slot in store.slots:
-    @storage.push out slot.dense
-    @storage.push out slot.origin
-    @storage.push out slot.generation
-    @storage.push out (if slot.live then 1 else 0)
+    out := @storage.push self slot.dense
+    out := @storage.push self slot.origin
+    out := @storage.push self slot.generation
+    out := @storage.push self (if slot.live then 1 else 0)
   for owner in store.owners:
-    @storage.push out owner
+    out := @storage.push self owner
   for available in store.free:
-    @storage.push out available
+    out := @storage.push self available
   // Encode once per payload without constructing an array of owning arrays.
   for value in store.values:
     let words = encode_value value
-    @storage.push out words.length
+    out := @storage.push self words.length
     out := append_words words self
   return out
 
@@ -167,25 +167,25 @@ pub func decode (kind: kind) => func (decode_value: #[U32] -> Maybe value) => fu
     cursor := self + 1
     if width > words.length - cursor:
       return (false, destination)
-    let $Some value = decode_value (array.slice cursor width words) else:
+    let $Just value = decode_value (array.slice cursor width words) else:
       return (false, destination)
-    @storage.push values value
+    values := @storage.push self value
     cursor := self + width
   if cursor != words.length:
     return (false, destination)
   // Publish only after validating the complete existing version-1 image.
-  @storage.truncate destination.values 0
-  @storage.truncate destination.owners 0
-  @storage.truncate destination.slots 0
-  @storage.truncate destination.free 0
+  destination.values := @storage.truncate self 0
+  destination.owners := @storage.truncate self 0
+  destination.slots := @storage.truncate self 0
+  destination.free := @storage.truncate self 0
   for value in values:
-    @storage.push destination.values value
+    destination.values := @storage.push self value
   for value in owners:
-    @storage.push destination.owners value
+    destination.owners := @storage.push self value
   for value in slots:
-    @storage.push destination.slots value
+    destination.slots := @storage.push self value
   for value in available:
-    @storage.push destination.free value
+    destination.free := @storage.push self value
   for i in 0 .. 3:
     destination.meta[i] := words[i + 1]
   return (true, destination)

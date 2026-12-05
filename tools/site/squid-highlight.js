@@ -4,8 +4,8 @@
 const KEYWORDS = new Set([
   'import', 'from', 'as', 'data', 'type', 'is', 'effect', 'const', 'let', 'use',
   'func', 'rec', 'own', 'if', 'then', 'else', 'case', 'of', 'for', 'in',
-  'continue', 'return', 'break', 'yield', 'panic', 'do', 'fork', 'with',
-  'freeze', 'seal', 'copy', 'spark', 'expect_trap',
+  'continue', 'return', 'break', 'yield', 'do', 'fork', 'with', 'handler',
+  'seal', 'expect_trap',
   'infixl', 'infixr', 'infix', 'prefix',
 ]);
 
@@ -411,7 +411,7 @@ export function highlightSquid(source) {
       continue;
     }
 
-    // Constructors: `$Some`, `$events.PointerMove`, `$d2.Circle`
+    // Constructors: `$Just`, `$events.PointerMove`, `$d2.Circle`
     if (t.kind === 'op' && t.raw === '$') {
       const p = prevSig(i);
       // Forward break `break $ ...`

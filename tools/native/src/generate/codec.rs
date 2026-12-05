@@ -223,7 +223,7 @@ pub fn emit(s: &Shape, p: &Plan, specialize: bool) -> Result<String> {
                 push(
                     &mut decode,
                     &format!(
-                        "      if words[{offset}] != {id} or words[{}] != 1:\n        return $Nothing\n      let $Some value{i} = {} words[{}] else:\n        return $Nothing",
+                        "      if words[{offset}] != {id} or words[{}] != 1:\n        return $Nothing\n      let $Just value{i} = {} words[{}] else:\n        return $Nothing",
                         offset + 1,
                         scalar(&f.ty).unwrap().1,
                         offset + 2
@@ -240,7 +240,7 @@ pub fn emit(s: &Shape, p: &Plan, specialize: bool) -> Result<String> {
             push(
                 &mut decode,
                 &format!(
-                    "      let decoded{i}: Maybe {} = _derive_codec.Codec.decode payload{pos}\n      let $Some value{i} = decoded{i} else:\n        return $Nothing",
+                    "      let decoded{i}: Maybe {} = _derive_codec.Codec.decode payload{pos}\n      let $Just value{i} = decoded{i} else:\n        return $Nothing",
                     argument(&f.ty)
                 ),
             );
@@ -251,7 +251,7 @@ pub fn emit(s: &Shape, p: &Plan, specialize: bool) -> Result<String> {
                 "      if cursor != words.length:\n        return $Nothing",
             );
         }
-        decode.push(format!("      return $Some ({})", pattern(v, "value")));
+        decode.push(format!("      return $Just ({})", pattern(v, "value")));
     }
     let name = format!("_derive_{}_encode", snake(&s.name));
     let req = requirements(s);

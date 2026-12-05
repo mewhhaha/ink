@@ -6,12 +6,12 @@
 //! type Header is data = $Header { tick: U32, seed: U32 }
 //! let words = encode_record 1 7 ($Header { tick: 12, seed: 99 })
 //! let dec: Maybe Header = decode_record 1 7 words
-//! let $Some h = dec else:
+//! let $Just h = dec else:
 //!   return #[]
 //! #[h.tick, h.seed] // => #[12, 99]
 //! ```
 
-import * as array from "std/array"
+import * as array from "./arrays"
 import * as words from "std/codec"
 import * as simd from "std/simd"
 import { Vec2, Vec3 } from "std/vector"
@@ -27,16 +27,16 @@ pub type Codec a is trait = {
 }
 pub func encode (value: a): #[U32] where { Codec a } => Codec.encode value
 pub func unsigned_word (value: U32) => value
-pub func unsigned_from_word (word: U32) => $Some word
+pub func unsigned_from_word (word: U32) => $Just word
 pub func boolean_word (value: Bool) : U32 => if value then 1 else 0
-pub func boolean_from_word (word: U32) : Maybe Bool => if word <= 1 then $Some (word == 1) else $Nothing
+pub func boolean_from_word (word: U32) : Maybe Bool => if word <= 1 then $Just (word == 1) else $Nothing
 pub const U32.Codec: Codec U32 = {
   encode: func value => #[value],
-  decode: func values => if values.length == 1 then $Some values[0] else $Nothing,
+  decode: func values => if values.length == 1 then $Just values[0] else $Nothing,
 }
 pub const Bool.Codec: Codec Bool = {
   encode: func value => #[if value then 1 else 0],
-  decode: func values => if values.length == 1 and values[0] <= 1 then $Some (values[0] == 1) else $Nothing,
+  decode: func values => if values.length == 1 and values[0] <= 1 then $Just (values[0] == 1) else $Nothing,
 }
 pub func frame id => func payload => words.frame id payload
 pub func take_field id => func payload => words.take_field id payload
@@ -51,7 +51,7 @@ pub func float_from_word (word: U32) : Maybe F32 =>
   let (value, _, _, _) = simd.f32_from_bits (word, 0, 0, 0)
   if not (is_finite value):
     return $Nothing
-  return $Some value
+  return $Just value
 pub func float_decode (payload: #[U32]) : Maybe F32 =>
   if payload.length != 1:
     return $Nothing
@@ -63,11 +63,11 @@ pub const F32.Codec: Codec F32 = {
 
 pub func sequence_encode (values: #[a]): #[U32] where { Codec a } =>
   let out: #[U32] = Array.with_capacity (1 + values.length * 2)
-  @storage.push out values.length
+  out := @storage.push self values.length
   for value in values:
     let payload = encode value
-    @storage.push out payload.length
-    @storage.extend out payload
+    out := @storage.push self payload.length
+    out := @storage.extend self payload
   return out
 pub func sequence_decode (words: #[U32]): Maybe #[a] where { Codec a } =>
   if words.length == 0 or words[0] > words.length - 1:
@@ -83,13 +83,13 @@ pub func sequence_decode (words: #[U32]): Maybe #[a] where { Codec a } =>
     if width > words.length - cursor:
       return $Nothing
     let decoded: Maybe a = Codec.decode (@array.slice words cursor width)
-    let $Some value = decoded else:
+    let $Just value = decoded else:
       return $Nothing
-    @storage.push output value
+    output := @storage.push self value
     cursor := self + width
   if cursor != words.length:
     return $Nothing
-  return $Some output
+  return $Just output
 pub const Array.Codec: Codec #[a] where { Codec a } = {
   encode: func values => sequence_encode values,
   decode: func words => sequence_decode words,
@@ -109,8 +109,8 @@ pub func pack (capacity: U32) => func (payload: #[U32]) =>
     let words = @simd.load payload i
     let low = @simd.u32x4.to_f32 (@simd.u32x4.bit_and words low_mask)
     let high = @simd.u32x4.to_f32 (@simd.u32x4.shr words 16)
-    @simd.store result (2 + i * 2) (@simd.f32x4.shuffle (0, 4, 1, 5) (low, high))
-    @simd.store result (6 + i * 2) (@simd.f32x4.shuffle (2, 6, 3, 7) (low, high))
+    result := @simd.store self (2 + i * 2) (@simd.f32x4.shuffle (0, 4, 1, 5) (low, high))
+    result := @simd.store self (6 + i * 2) (@simd.f32x4.shuffle (2, 6, 3, 7) (low, high))
   for i in payload.length / 4 * 4 .. payload.length:
     let word = payload[i]
     result[2 + i * 2] := U32.to_f32 (word & 65535)
@@ -154,7 +154,7 @@ pub func unpack_range (capacity: U32) -> (payload: &[F32]) : Maybe (#[U32]) =>
       return $Nothing
     let lo = @simd.f32x4.to_u32 (@simd.f32x4.shuffle (0, 2, 4, 6) (a, b))
     let hi = @simd.f32x4.to_u32 (@simd.f32x4.shuffle (1, 3, 5, 7) (a, b))
-    @simd.store result i (@simd.u32x4.bit_or lo (@simd.u32x4.shl hi 16))
+    result := @simd.store self i (@simd.u32x4.bit_or lo (@simd.u32x4.shl hi 16))
   for i in count / 4 * 4 .. count:
     let at = 2 + i * 2
     let lo = payload[at]
@@ -162,21 +162,21 @@ pub func unpack_range (capacity: U32) -> (payload: &[F32]) : Maybe (#[U32]) =>
     if not (lo >= 0.0 and lo <= 65535.0 and floor lo == lo and hi >= 0.0 and hi <= 65535.0 and floor hi == hi):
       return $Nothing
     result[i] := F32.to_u32 lo | (F32.to_u32 hi << 16)
-  return $Some result
+  return $Just result
 
 // Append directly to a packet owner. Fixed capacity uses the same zero padding as pack.
 pub func append_packed (capacity: U32) -> (words: #[U32]) -> (out: own #[F32]) : #[F32] =>
   let count = words.length
   let size = if capacity == 0 then count else capacity
   lanes.require (count <= size and size <= (lanes.max_integer - 2) / 2)
-  @storage.reserve out (2 + size * 2)
-  @storage.push out (U32.to_f32 (count & 65535))
-  @storage.push out (U32.to_f32 (count >> 16))
+  out := @storage.reserve self (2 + size * 2)
+  out := @storage.push self (U32.to_f32 (count & 65535))
+  out := @storage.push self (U32.to_f32 (count >> 16))
   for word in words:
-    @storage.push out (U32.to_f32 (word & 65535))
-    @storage.push out (U32.to_f32 (word >> 16))
+    out := @storage.push self (U32.to_f32 (word & 65535))
+    out := @storage.push self (U32.to_f32 (word >> 16))
   for 0 .. (size - count) * 2:
-    @storage.push out 0.0
+    out := @storage.push self 0.0
   return out
 
 pub func no_migration (version: U32) -> (values: #[U32]) : Maybe (#[U32]) => $Nothing
@@ -197,19 +197,19 @@ pub func saved key => func version => func encode => func decode => func migrate
 pub func bridge (key: U32) => func (version: U32) => func (capacity: U32) => return
   func (encode: value -> #[U32]) => func (decode: #[U32] -> Maybe value) => func migrate =>
     let read = func payload =>
-      let $Some payload = unpack capacity payload else:
-        return panic "invalid Ink word framing"
-      let $Some value = decode payload else:
-        return panic "invalid derived Ink value"
+      let $Just payload = unpack capacity payload else:
+        return @panic "invalid Ink word framing"
+      let $Just value = decode payload else:
+        return @panic "invalid derived Ink value"
       return value
     let migration = func saved -> payload =>
       if payload.length < 2:
-        return panic "invalid migrated word framing"
-      let $Some old = unpack ((payload.length - 2) / 2) payload else:
-        return panic "invalid migrated word framing"
+        return @panic "invalid migrated word framing"
+      let $Just old = unpack ((payload.length - 2) / 2) payload else:
+        return @panic "invalid migrated word framing"
       return case migrate saved old of
         $Nothing => $Nothing
-        $Some converted => $Some (pack capacity converted)
+        $Just converted => $Just (pack capacity converted)
     return $lanes.Codec { key, version, encode: func value => pack capacity (encode value), decode: read, migrate: migration }
 
 pub type Kind is data = $Unsigned | $Float | $Boolean | $Encoded
@@ -230,23 +230,23 @@ pub type FieldView is data = $FieldView { field: Field, value: Value, words: &[U
 pub type View is data = $View { tag: U32, label: &[U32], fields: #[FieldView] }
 
 pub func field_value (kind: Kind) -> (payload: &[U32]) : Maybe Value => case kind of
-  $Unsigned => if payload.length == 1 then $Some ($UnsignedValue payload[0]) else $Nothing
+  $Unsigned => if payload.length == 1 then $Just ($UnsignedValue payload[0]) else $Nothing
   $Float => if payload.length == 1 then Maybe.map (func value => $FloatValue value) (float_from_word payload[0]) else $Nothing
-  $Boolean => if payload.length == 1 and payload[0] <= 1 then $Some ($BooleanValue (payload[0] == 1)) else $Nothing
-  $Encoded => $Some ($EncodedValue (&payload[0..payload.length]))
+  $Boolean => if payload.length == 1 and payload[0] <= 1 then $Just ($BooleanValue (payload[0] == 1)) else $Nothing
+  $Encoded => $Just ($EncodedValue (&payload[0..payload.length]))
 // Metadata and payload owners belong to the caller. Output FieldView rows are
 // flat borrowed descriptors, never owners hidden inside a collection element.
 pub func inspect (descriptor: Descriptor) -> decode -> payload -> (fields: own #[FieldView]) =>
   let encoded = array.generate payload.length (func i => payload[i])
-  let $Some decoded = decode encoded else:
+  let $Just decoded = decode encoded else:
     return $Nothing
   if payload.length < 3 or payload[0] != descriptor.version:
     return $Nothing
   let found = $Nothing
   for variant in descriptor.variants:
     if variant.tag == payload[1]:
-      found := $Some variant
-  let $Some variant = found else:
+      found := $Just variant
+  let $Just variant = found else:
     return $Nothing
   if variant.fields.start > descriptor.fields.length or variant.fields.count > descriptor.fields.length - variant.fields.start:
     return $Nothing
@@ -255,7 +255,7 @@ pub func inspect (descriptor: Descriptor) -> decode -> payload -> (fields: own #
   let selected_fields = variant_fields descriptor variant
   if payload[2] != selected_fields.length:
     return $Nothing
-  @storage.truncate fields 0
+  fields := @storage.truncate self 0
   let cursor = 3
   for field in selected_fields:
     if cursor > payload.length or payload.length - cursor < 2:
@@ -264,13 +264,13 @@ pub func inspect (descriptor: Descriptor) -> decode -> payload -> (fields: own #
     if payload[cursor] != field.id or width > payload.length - cursor - 2:
       return $Nothing
     let words = &payload[cursor + 2..cursor + 2 + width]
-    let $Some value = field_value field.kind words else:
+    let $Just value = field_value field.kind words else:
       return $Nothing
-    @storage.push fields ($FieldView {field, value, words})
+    fields := @storage.push self ($FieldView {field, value, words})
     cursor := cursor + 2 + width
   if cursor != payload.length:
     return $Nothing
-  return $Some (decoded, $View {tag: variant.tag, label: descriptor_text descriptor variant.label, fields})
+  return $Just (decoded, $View {tag: variant.tag, label: descriptor_text descriptor variant.label, fields})
 
 pub func same_words a => func b =>
   if a.length != b.length:
@@ -291,7 +291,7 @@ pub func changed (before: View) => func (after: View) =>
         if old.field.id == current.field.id:
           equal := same_words old.words current.words
     if not equal:
-      @storage.push ids current.field.id
+      ids := @storage.push self current.field.id
   return ids
 
 pub func Persistence.words (c: Persistence a) => {
@@ -357,7 +357,7 @@ pub func finite_lanes (values: #[F32]) -> (at: U32) -> (width: U32) =>
 pub func read_lane_f32 (values: #[F32]) -> (at: U32): Maybe (F32, U32) =>
   if not (finite_lanes values at 1):
     return $Nothing
-  return $Some (values[at], at + 1)
+  return $Just (values[at], at + 1)
 
 pub const F32.LaneDecode: LaneDecode F32 = {
   lane_width: func _ => 1,
@@ -372,7 +372,7 @@ pub func read_lane_u32 (values: #[F32]) -> (at: U32): Maybe (U32, U32) =>
   let value = values[at]
   if not (value >= 0.0 and value < 4294967296.0 and floor value == value):
     return $Nothing
-  return $Some (F32.to_u32 value, at + 1)
+  return $Just (F32.to_u32 value, at + 1)
 
 pub const U32.LaneDecode: LaneDecode U32 = {
   lane_width: func _ => 1,
@@ -385,7 +385,7 @@ pub func read_lane_bool (values: #[F32]) -> (at: U32): Maybe (Bool, U32) =>
   let value = values[at]
   if value != 0.0 and value != 1.0:
     return $Nothing
-  return $Some (value == 1.0, at + 1)
+  return $Just (value == 1.0, at + 1)
 
 pub const Bool.LaneDecode: LaneDecode Bool = {
   lane_width: func _ => 1,
@@ -395,7 +395,7 @@ pub const Bool.LaneDecode: LaneDecode Bool = {
 pub func read_lane_vec2 (values: #[F32]) -> (at: U32): Maybe (Vec2, U32) =>
   if not (finite_lanes values at 2):
     return $Nothing
-  return $Some ($Vec2 { x: values[at], y: values[at + 1] }, at + 2)
+  return $Just ($Vec2 { x: values[at], y: values[at + 1] }, at + 2)
 
 pub const Vec2.LaneDecode: LaneDecode Vec2 = {
   lane_width: func _ => 2,
@@ -405,7 +405,7 @@ pub const Vec2.LaneDecode: LaneDecode Vec2 = {
 pub func read_lane_vec3 (values: #[F32]) -> (at: U32): Maybe (Vec3, U32) =>
   if not (finite_lanes values at 3):
     return $Nothing
-  return $Some ($Vec3 { x: values[at], y: values[at + 1], z: values[at + 2] }, at + 3)
+  return $Just ($Vec3 { x: values[at], y: values[at + 1], z: values[at + 2] }, at + 3)
 
 pub const Vec3.LaneDecode: LaneDecode Vec3 = {
   lane_width: func _ => 3,
@@ -415,7 +415,7 @@ pub const Vec3.LaneDecode: LaneDecode Vec3 = {
 pub func read_lane_vec4 (values: #[F32]) -> (at: U32): Maybe (math.Vec4, U32) =>
   if not (finite_lanes values at 4):
     return $Nothing
-  return $Some ($math.Vec4 { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
+  return $Just ($math.Vec4 { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
 
 pub const Vec4.LaneDecode: LaneDecode math.Vec4 = {
   lane_width: func _ => 4,
@@ -426,7 +426,7 @@ pub const Vec4.LaneDecode: LaneDecode math.Vec4 = {
 pub func read_lane_quat (values: #[F32]) -> (at: U32): Maybe (math.Quat, U32) =>
   if not (finite_lanes values at 4):
     return $Nothing
-  return $Some ($math.Quat { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
+  return $Just ($math.Quat { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
 
 pub const Quat.LaneDecode: LaneDecode math.Quat = {
   lane_width: func _ => 4,
@@ -436,7 +436,7 @@ pub const Quat.LaneDecode: LaneDecode math.Quat = {
 pub func read_lane_color (values: #[F32]) -> (at: U32): Maybe (math.Color, U32) =>
   if not (finite_lanes values at 4):
     return $Nothing
-  return $Some ($math.Color { r: values[at], g: values[at + 1], b: values[at + 2], a: values[at + 3] }, at + 4)
+  return $Just ($math.Color { r: values[at], g: values[at + 1], b: values[at + 2], a: values[at + 3] }, at + 4)
 
 pub const Color.LaneDecode: LaneDecode math.Color = {
   lane_width: func _ => 4,
@@ -452,7 +452,7 @@ pub func encode_lanes (value: t): #[F32] =>
     #if not (field.has_tag $Skip):
       let part = LaneEncode.to_lanes value.(field)
       for lane in part:
-        @storage.push out lane
+        out := @storage.push self lane
   return out
 
 // The value supplies field types for trait resolution. Widths are fixed by
@@ -473,19 +473,19 @@ pub func decode_lanes (values: #[F32]): Maybe t =>
     #if field.has_tag $Skip:
       break field.default
     #else:
-      let $Some (value, next) = LaneDecode.from_lanes values at else:
+      let $Just (value, next) = LaneDecode.from_lanes values at else:
         return $Nothing
       at := next
       break value
   if at != values.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 // Strict wrapper over `decode_lanes` matching `lanes.Codec`'s trap contract.
 pub func require_lanes (values: #[F32]): t =>
   let decoded: Maybe t = decode_lanes values
-  let $Some built = decoded else:
-    return panic "invalid Ink numeric lanes"
+  let $Just built = decoded else:
+    return @panic "invalid Ink numeric lanes"
   return built
 
 // Zero-copy `&[F32]` slice flat-lane readers paired with `decode_lanes`.
@@ -510,7 +510,7 @@ pub func slice_finite (values: &[F32]) -> (at: U32) -> (width: U32): Bool =>
 pub func read_lane_slice_f32 (values: &[F32]) -> (at: U32): Maybe (F32, U32) =>
   if not (slice_finite values at 1):
     return $Nothing
-  return $Some (values[at], at + 1)
+  return $Just (values[at], at + 1)
 
 pub const F32.LaneSliceDecode: LaneSliceDecode F32 = {
   from_lane_slice: read_lane_slice_f32,
@@ -522,7 +522,7 @@ pub func read_lane_slice_u32 (values: &[F32]) -> (at: U32): Maybe (U32, U32) =>
   let value = values[at]
   if not (value >= 0.0 and value < 4294967296.0 and floor value == value):
     return $Nothing
-  return $Some (F32.to_u32 value, at + 1)
+  return $Just (F32.to_u32 value, at + 1)
 
 pub const U32.LaneSliceDecode: LaneSliceDecode U32 = {
   from_lane_slice: read_lane_slice_u32,
@@ -534,7 +534,7 @@ pub func read_lane_slice_bool (values: &[F32]) -> (at: U32): Maybe (Bool, U32) =
   let value = values[at]
   if value != 0.0 and value != 1.0:
     return $Nothing
-  return $Some (value == 1.0, at + 1)
+  return $Just (value == 1.0, at + 1)
 
 pub const Bool.LaneSliceDecode: LaneSliceDecode Bool = {
   from_lane_slice: read_lane_slice_bool,
@@ -543,7 +543,7 @@ pub const Bool.LaneSliceDecode: LaneSliceDecode Bool = {
 pub func read_lane_slice_vec2 (values: &[F32]) -> (at: U32): Maybe (Vec2, U32) =>
   if not (slice_finite values at 2):
     return $Nothing
-  return $Some ($Vec2 { x: values[at], y: values[at + 1] }, at + 2)
+  return $Just ($Vec2 { x: values[at], y: values[at + 1] }, at + 2)
 
 pub const Vec2.LaneSliceDecode: LaneSliceDecode Vec2 = {
   from_lane_slice: read_lane_slice_vec2,
@@ -552,7 +552,7 @@ pub const Vec2.LaneSliceDecode: LaneSliceDecode Vec2 = {
 pub func read_lane_slice_vec3 (values: &[F32]) -> (at: U32): Maybe (Vec3, U32) =>
   if not (slice_finite values at 3):
     return $Nothing
-  return $Some ($Vec3 { x: values[at], y: values[at + 1], z: values[at + 2] }, at + 3)
+  return $Just ($Vec3 { x: values[at], y: values[at + 1], z: values[at + 2] }, at + 3)
 
 pub const Vec3.LaneSliceDecode: LaneSliceDecode Vec3 = {
   from_lane_slice: read_lane_slice_vec3,
@@ -561,7 +561,7 @@ pub const Vec3.LaneSliceDecode: LaneSliceDecode Vec3 = {
 pub func read_lane_slice_vec4 (values: &[F32]) -> (at: U32): Maybe (math.Vec4, U32) =>
   if not (slice_finite values at 4):
     return $Nothing
-  return $Some ($math.Vec4 { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
+  return $Just ($math.Vec4 { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
 
 pub const Vec4.LaneSliceDecode: LaneSliceDecode math.Vec4 = {
   from_lane_slice: read_lane_slice_vec4,
@@ -570,7 +570,7 @@ pub const Vec4.LaneSliceDecode: LaneSliceDecode math.Vec4 = {
 pub func read_lane_slice_quat (values: &[F32]) -> (at: U32): Maybe (math.Quat, U32) =>
   if not (slice_finite values at 4):
     return $Nothing
-  return $Some ($math.Quat { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
+  return $Just ($math.Quat { x: values[at], y: values[at + 1], z: values[at + 2], w: values[at + 3] }, at + 4)
 
 pub const Quat.LaneSliceDecode: LaneSliceDecode math.Quat = {
   from_lane_slice: read_lane_slice_quat,
@@ -579,7 +579,7 @@ pub const Quat.LaneSliceDecode: LaneSliceDecode math.Quat = {
 pub func read_lane_slice_color (values: &[F32]) -> (at: U32): Maybe (math.Color, U32) =>
   if not (slice_finite values at 4):
     return $Nothing
-  return $Some ($math.Color { r: values[at], g: values[at + 1], b: values[at + 2], a: values[at + 3] }, at + 4)
+  return $Just ($math.Color { r: values[at], g: values[at + 1], b: values[at + 2], a: values[at + 3] }, at + 4)
 
 pub const Color.LaneSliceDecode: LaneSliceDecode math.Color = {
   from_lane_slice: read_lane_slice_color,
@@ -591,13 +591,13 @@ pub func decode_lanes_slice (values: &[F32]): Maybe t =>
     #if field.has_tag $Skip:
       break field.default
     #else:
-      let $Some (value, next) = LaneSliceDecode.from_lane_slice values at else:
+      let $Just (value, next) = LaneSliceDecode.from_lane_slice values at else:
         return $Nothing
       at := next
       break value
   if at != values.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 // Flat little-endian `#[U8]` byte-lane codecs for compact binary wire formats.
 // IEEE-754 F32/F64 lanes preserve exact finite bit patterns (signed zero,
@@ -616,10 +616,10 @@ pub type ByteSliceDecode a is trait = {
 }
 
 pub func push_le_u32 (word: U32) -> (out: own #[U8]): #[U8] =>
-  @storage.push out (U32.to_u8 (word & 0xFF))
-  @storage.push out (U32.to_u8 ((word >> 8) & 0xFF))
-  @storage.push out (U32.to_u8 ((word >> 16) & 0xFF))
-  @storage.push out (U32.to_u8 ((word >> 24) & 0xFF))
+  out := @storage.push self (U32.to_u8 (word & 0xFF))
+  out := @storage.push self (U32.to_u8 ((word >> 8) & 0xFF))
+  out := @storage.push self (U32.to_u8 ((word >> 16) & 0xFF))
+  out := @storage.push self (U32.to_u8 ((word >> 24) & 0xFF))
   return out
 
 pub func push_le_u64 (word: U64) -> (out: own #[U8]): #[U8] =>
@@ -645,32 +645,32 @@ pub func read_le_u64_slice (values: &[U8]) -> (at: U32): U64 =>
   U32.to_u64 (read_le_u32_slice values at) | (U32.to_u64 (read_le_u32_slice values (at + 4)) << 32)
 
 pub func push_byte_u8 (v: U8) -> (out: own #[U8]): #[U8] =>
-  @storage.push out v
+  out := @storage.push self v
   return out
 pub func read_byte_u8 (values: #[U8]) -> (at: U32): Maybe (U8, U32) =>
   if not (bytes_available values at 1):
     return $Nothing
-  return $Some (values[at], at + 1)
+  return $Just (values[at], at + 1)
 pub func read_byte_slice_u8 (values: &[U8]) -> (at: U32): Maybe (U8, U32) =>
   if not (byte_slice_available values at 1):
     return $Nothing
-  return $Some (values[at], at + 1)
+  return $Just (values[at], at + 1)
 pub const U8.ByteEncode: ByteEncode U8 = { byte_width: func _ => 1, push_bytes: push_byte_u8 }
 pub const U8.ByteDecode: ByteDecode U8 = { from_bytes: read_byte_u8 }
 pub const U8.ByteSliceDecode: ByteSliceDecode U8 = { from_byte_slice: read_byte_slice_u8 }
 
 pub func push_byte_bool (v: Bool) -> (out: own #[U8]): #[U8] =>
   let b: U8 = if v then 1 else 0
-  @storage.push out b
+  out := @storage.push self b
   return out
 pub func read_byte_bool (values: #[U8]) -> (at: U32): Maybe (Bool, U32) =>
   if not (bytes_available values at 1) or values[at] > 1:
     return $Nothing
-  return $Some (values[at] == 1, at + 1)
+  return $Just (values[at] == 1, at + 1)
 pub func read_byte_slice_bool (values: &[U8]) -> (at: U32): Maybe (Bool, U32) =>
   if not (byte_slice_available values at 1) or values[at] > 1:
     return $Nothing
-  return $Some (values[at] == 1, at + 1)
+  return $Just (values[at] == 1, at + 1)
 pub const Bool.ByteEncode: ByteEncode Bool = { byte_width: func _ => 1, push_bytes: push_byte_bool }
 pub const Bool.ByteDecode: ByteDecode Bool = { from_bytes: read_byte_bool }
 pub const Bool.ByteSliceDecode: ByteSliceDecode Bool = { from_byte_slice: read_byte_slice_bool }
@@ -678,11 +678,11 @@ pub const Bool.ByteSliceDecode: ByteSliceDecode Bool = { from_byte_slice: read_b
 pub func read_byte_u32 (values: #[U8]) -> (at: U32): Maybe (U32, U32) =>
   if not (bytes_available values at 4):
     return $Nothing
-  return $Some (read_le_u32 values at, at + 4)
+  return $Just (read_le_u32 values at, at + 4)
 pub func read_byte_slice_u32 (values: &[U8]) -> (at: U32): Maybe (U32, U32) =>
   if not (byte_slice_available values at 4):
     return $Nothing
-  return $Some (read_le_u32_slice values at, at + 4)
+  return $Just (read_le_u32_slice values at, at + 4)
 pub const U32.ByteEncode: ByteEncode U32 = { byte_width: func _ => 4, push_bytes: push_le_u32 }
 pub const U32.ByteDecode: ByteDecode U32 = { from_bytes: read_byte_u32 }
 pub const U32.ByteSliceDecode: ByteSliceDecode U32 = { from_byte_slice: read_byte_slice_u32 }
@@ -691,11 +691,11 @@ pub func push_byte_i32 (v: I32) -> (out: own #[U8]): #[U8] => push_le_u32 (I32.t
 pub func read_byte_i32 (values: #[U8]) -> (at: U32): Maybe (I32, U32) =>
   if not (bytes_available values at 4):
     return $Nothing
-  return $Some (U32.to_i32 (read_le_u32 values at), at + 4)
+  return $Just (U32.to_i32 (read_le_u32 values at), at + 4)
 pub func read_byte_slice_i32 (values: &[U8]) -> (at: U32): Maybe (I32, U32) =>
   if not (byte_slice_available values at 4):
     return $Nothing
-  return $Some (U32.to_i32 (read_le_u32_slice values at), at + 4)
+  return $Just (U32.to_i32 (read_le_u32_slice values at), at + 4)
 pub const I32.ByteEncode: ByteEncode I32 = { byte_width: func _ => 4, push_bytes: push_byte_i32 }
 pub const I32.ByteDecode: ByteDecode I32 = { from_bytes: read_byte_i32 }
 pub const I32.ByteSliceDecode: ByteSliceDecode I32 = { from_byte_slice: read_byte_slice_i32 }
@@ -703,11 +703,11 @@ pub const I32.ByteSliceDecode: ByteSliceDecode I32 = { from_byte_slice: read_byt
 pub func read_byte_u64 (values: #[U8]) -> (at: U32): Maybe (U64, U32) =>
   if not (bytes_available values at 8):
     return $Nothing
-  return $Some (read_le_u64 values at, at + 8)
+  return $Just (read_le_u64 values at, at + 8)
 pub func read_byte_slice_u64 (values: &[U8]) -> (at: U32): Maybe (U64, U32) =>
   if not (byte_slice_available values at 8):
     return $Nothing
-  return $Some (read_le_u64_slice values at, at + 8)
+  return $Just (read_le_u64_slice values at, at + 8)
 pub const U64.ByteEncode: ByteEncode U64 = { byte_width: func _ => 8, push_bytes: push_le_u64 }
 pub const U64.ByteDecode: ByteDecode U64 = { from_bytes: read_byte_u64 }
 pub const U64.ByteSliceDecode: ByteSliceDecode U64 = { from_byte_slice: read_byte_slice_u64 }
@@ -716,11 +716,11 @@ pub func push_byte_i64 (v: I64) -> (out: own #[U8]): #[U8] => push_le_u64 (I64.t
 pub func read_byte_i64 (values: #[U8]) -> (at: U32): Maybe (I64, U32) =>
   if not (bytes_available values at 8):
     return $Nothing
-  return $Some (U64.to_i64 (read_le_u64 values at), at + 8)
+  return $Just (U64.to_i64 (read_le_u64 values at), at + 8)
 pub func read_byte_slice_i64 (values: &[U8]) -> (at: U32): Maybe (I64, U32) =>
   if not (byte_slice_available values at 8):
     return $Nothing
-  return $Some (U64.to_i64 (read_le_u64_slice values at), at + 8)
+  return $Just (U64.to_i64 (read_le_u64_slice values at), at + 8)
 pub const I64.ByteEncode: ByteEncode I64 = { byte_width: func _ => 8, push_bytes: push_byte_i64 }
 pub const I64.ByteDecode: ByteDecode I64 = { from_bytes: read_byte_i64 }
 pub const I64.ByteSliceDecode: ByteSliceDecode I64 = { from_byte_slice: read_byte_slice_i64 }
@@ -734,14 +734,14 @@ pub func read_byte_f32 (values: #[U8]) -> (at: U32): Maybe (F32, U32) =>
   let v = F32.from_bits (read_le_u32 values at)
   if not (is_finite v):
     return $Nothing
-  return $Some (v, at + 4)
+  return $Just (v, at + 4)
 pub func read_byte_slice_f32 (values: &[U8]) -> (at: U32): Maybe (F32, U32) =>
   if not (byte_slice_available values at 4):
     return $Nothing
   let v = F32.from_bits (read_le_u32_slice values at)
   if not (is_finite v):
     return $Nothing
-  return $Some (v, at + 4)
+  return $Just (v, at + 4)
 pub const F32.ByteEncode: ByteEncode F32 = { byte_width: func _ => 4, push_bytes: push_le_f32 }
 pub const F32.ByteDecode: ByteDecode F32 = { from_bytes: read_byte_f32 }
 pub const F32.ByteSliceDecode: ByteSliceDecode F32 = { from_byte_slice: read_byte_slice_f32 }
@@ -755,14 +755,14 @@ pub func read_byte_f64 (values: #[U8]) -> (at: U32): Maybe (F64, U32) =>
   let v = F64.from_bits (read_le_u64 values at)
   if not (F64.is_finite v):
     return $Nothing
-  return $Some (v, at + 8)
+  return $Just (v, at + 8)
 pub func read_byte_slice_f64 (values: &[U8]) -> (at: U32): Maybe (F64, U32) =>
   if not (byte_slice_available values at 8):
     return $Nothing
   let v = F64.from_bits (read_le_u64_slice values at)
   if not (F64.is_finite v):
     return $Nothing
-  return $Some (v, at + 8)
+  return $Just (v, at + 8)
 pub const F64.ByteEncode: ByteEncode F64 = { byte_width: func _ => 8, push_bytes: push_le_f64 }
 pub const F64.ByteDecode: ByteDecode F64 = { from_bytes: read_byte_f64 }
 pub const F64.ByteSliceDecode: ByteSliceDecode F64 = { from_byte_slice: read_byte_slice_f64 }
@@ -771,17 +771,17 @@ pub func push_byte_vec2 (v: Vec2) -> (out: own #[U8]): #[U8] =>
   out := push_le_f32 v.x self
   return push_le_f32 v.y out
 pub func read_byte_vec2 (values: #[U8]) -> (at: U32): Maybe (Vec2, U32) =>
-  let $Some (x, at) = read_byte_f32 values at else:
+  let $Just (x, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_f32 values at else:
+  let $Just (y, at) = read_byte_f32 values at else:
     return $Nothing
-  return $Some ($Vec2 { x, y }, at)
+  return $Just ($Vec2 { x, y }, at)
 pub func read_byte_slice_vec2 (values: &[U8]) -> (at: U32): Maybe (Vec2, U32) =>
-  let $Some (x, at) = read_byte_slice_f32 values at else:
+  let $Just (x, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_slice_f32 values at else:
+  let $Just (y, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  return $Some ($Vec2 { x, y }, at)
+  return $Just ($Vec2 { x, y }, at)
 pub const Vec2.ByteEncode: ByteEncode Vec2 = { byte_width: func _ => 8, push_bytes: push_byte_vec2 }
 pub const Vec2.ByteDecode: ByteDecode Vec2 = { from_bytes: read_byte_vec2 }
 pub const Vec2.ByteSliceDecode: ByteSliceDecode Vec2 = { from_byte_slice: read_byte_slice_vec2 }
@@ -791,21 +791,21 @@ pub func push_byte_vec3 (v: Vec3) -> (out: own #[U8]): #[U8] =>
   out := push_le_f32 v.y self
   return push_le_f32 v.z out
 pub func read_byte_vec3 (values: #[U8]) -> (at: U32): Maybe (Vec3, U32) =>
-  let $Some (x, at) = read_byte_f32 values at else:
+  let $Just (x, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_f32 values at else:
+  let $Just (y, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_f32 values at else:
+  let $Just (z, at) = read_byte_f32 values at else:
     return $Nothing
-  return $Some ($Vec3 { x, y, z }, at)
+  return $Just ($Vec3 { x, y, z }, at)
 pub func read_byte_slice_vec3 (values: &[U8]) -> (at: U32): Maybe (Vec3, U32) =>
-  let $Some (x, at) = read_byte_slice_f32 values at else:
+  let $Just (x, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_slice_f32 values at else:
+  let $Just (y, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_slice_f32 values at else:
+  let $Just (z, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  return $Some ($Vec3 { x, y, z }, at)
+  return $Just ($Vec3 { x, y, z }, at)
 pub const Vec3.ByteEncode: ByteEncode Vec3 = { byte_width: func _ => 12, push_bytes: push_byte_vec3 }
 pub const Vec3.ByteDecode: ByteDecode Vec3 = { from_bytes: read_byte_vec3 }
 pub const Vec3.ByteSliceDecode: ByteSliceDecode Vec3 = { from_byte_slice: read_byte_slice_vec3 }
@@ -816,25 +816,25 @@ pub func push_byte_vec4 (v: math.Vec4) -> (out: own #[U8]): #[U8] =>
   out := push_le_f32 v.z self
   return push_le_f32 v.w out
 pub func read_byte_vec4 (values: #[U8]) -> (at: U32): Maybe (math.Vec4, U32) =>
-  let $Some (x, at) = read_byte_f32 values at else:
+  let $Just (x, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_f32 values at else:
+  let $Just (y, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_f32 values at else:
+  let $Just (z, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (w, at) = read_byte_f32 values at else:
+  let $Just (w, at) = read_byte_f32 values at else:
     return $Nothing
-  return $Some ($math.Vec4 { x, y, z, w }, at)
+  return $Just ($math.Vec4 { x, y, z, w }, at)
 pub func read_byte_slice_vec4 (values: &[U8]) -> (at: U32): Maybe (math.Vec4, U32) =>
-  let $Some (x, at) = read_byte_slice_f32 values at else:
+  let $Just (x, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_slice_f32 values at else:
+  let $Just (y, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_slice_f32 values at else:
+  let $Just (z, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (w, at) = read_byte_slice_f32 values at else:
+  let $Just (w, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  return $Some ($math.Vec4 { x, y, z, w }, at)
+  return $Just ($math.Vec4 { x, y, z, w }, at)
 pub const Vec4.ByteEncode: ByteEncode math.Vec4 = { byte_width: func _ => 16, push_bytes: push_byte_vec4 }
 pub const Vec4.ByteDecode: ByteDecode math.Vec4 = { from_bytes: read_byte_vec4 }
 pub const Vec4.ByteSliceDecode: ByteSliceDecode math.Vec4 = { from_byte_slice: read_byte_slice_vec4 }
@@ -845,25 +845,25 @@ pub func push_byte_quat (q: math.Quat) -> (out: own #[U8]): #[U8] =>
   out := push_le_f32 q.z self
   return push_le_f32 q.w out
 pub func read_byte_quat (values: #[U8]) -> (at: U32): Maybe (math.Quat, U32) =>
-  let $Some (x, at) = read_byte_f32 values at else:
+  let $Just (x, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_f32 values at else:
+  let $Just (y, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_f32 values at else:
+  let $Just (z, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (w, at) = read_byte_f32 values at else:
+  let $Just (w, at) = read_byte_f32 values at else:
     return $Nothing
-  return $Some ($math.Quat { x, y, z, w }, at)
+  return $Just ($math.Quat { x, y, z, w }, at)
 pub func read_byte_slice_quat (values: &[U8]) -> (at: U32): Maybe (math.Quat, U32) =>
-  let $Some (x, at) = read_byte_slice_f32 values at else:
+  let $Just (x, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (y, at) = read_byte_slice_f32 values at else:
+  let $Just (y, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (z, at) = read_byte_slice_f32 values at else:
+  let $Just (z, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (w, at) = read_byte_slice_f32 values at else:
+  let $Just (w, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  return $Some ($math.Quat { x, y, z, w }, at)
+  return $Just ($math.Quat { x, y, z, w }, at)
 pub const Quat.ByteEncode: ByteEncode math.Quat = { byte_width: func _ => 16, push_bytes: push_byte_quat }
 pub const Quat.ByteDecode: ByteDecode math.Quat = { from_bytes: read_byte_quat }
 pub const Quat.ByteSliceDecode: ByteSliceDecode math.Quat = { from_byte_slice: read_byte_slice_quat }
@@ -874,25 +874,25 @@ pub func push_byte_color (c: math.Color) -> (out: own #[U8]): #[U8] =>
   out := push_le_f32 c.b self
   return push_le_f32 c.a out
 pub func read_byte_color (values: #[U8]) -> (at: U32): Maybe (math.Color, U32) =>
-  let $Some (r, at) = read_byte_f32 values at else:
+  let $Just (r, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (g, at) = read_byte_f32 values at else:
+  let $Just (g, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (b, at) = read_byte_f32 values at else:
+  let $Just (b, at) = read_byte_f32 values at else:
     return $Nothing
-  let $Some (a, at) = read_byte_f32 values at else:
+  let $Just (a, at) = read_byte_f32 values at else:
     return $Nothing
-  return $Some ($math.Color { r, g, b, a }, at)
+  return $Just ($math.Color { r, g, b, a }, at)
 pub func read_byte_slice_color (values: &[U8]) -> (at: U32): Maybe (math.Color, U32) =>
-  let $Some (r, at) = read_byte_slice_f32 values at else:
+  let $Just (r, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (g, at) = read_byte_slice_f32 values at else:
+  let $Just (g, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (b, at) = read_byte_slice_f32 values at else:
+  let $Just (b, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  let $Some (a, at) = read_byte_slice_f32 values at else:
+  let $Just (a, at) = read_byte_slice_f32 values at else:
     return $Nothing
-  return $Some ($math.Color { r, g, b, a }, at)
+  return $Just ($math.Color { r, g, b, a }, at)
 pub const Color.ByteEncode: ByteEncode math.Color = { byte_width: func _ => 16, push_bytes: push_byte_color }
 pub const Color.ByteDecode: ByteDecode math.Color = { from_bytes: read_byte_color }
 pub const Color.ByteSliceDecode: ByteSliceDecode math.Color = { from_byte_slice: read_byte_slice_color }
@@ -917,13 +917,13 @@ pub func decode_bytes (values: #[U8]): Maybe t =>
     #if field.has_tag $Skip:
       break field.default
     #else:
-      let $Some (value, next) = ByteDecode.from_bytes values at else:
+      let $Just (value, next) = ByteDecode.from_bytes values at else:
         return $Nothing
       at := next
       break value
   if at != values.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 pub func decode_bytes_slice (values: &[U8]): Maybe t =>
   let at: U32 = 0
@@ -931,13 +931,13 @@ pub func decode_bytes_slice (values: &[U8]): Maybe t =>
     #if field.has_tag $Skip:
       break field.default
     #else:
-      let $Some (value, next) = ByteSliceDecode.from_byte_slice values at else:
+      let $Just (value, next) = ByteSliceDecode.from_byte_slice values at else:
         return $Nothing
       at := next
       break value
   if at != values.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 // Count non-Skip fields of a record type at compile time.
 pub func record_field_count (value: t): U32 =>
@@ -963,10 +963,10 @@ pub func encode_record (version: U32) -> (tag: U32) -> (value: t): #[U32] =>
       #else:
         id := ordinal
       let payload = Codec.encode value.(field)
-      @storage.push out id
-      @storage.push out payload.length
+      out := @storage.push self id
+      out := @storage.push self payload.length
       for word in payload:
-        @storage.push out word
+        out := @storage.push self word
       count := self + 1
     ordinal := self + 1
   out[2] := count
@@ -986,9 +986,9 @@ pub func read_field (words: #[U32]) -> (cursor: U32) -> (expected_id: U32): Mayb
   if width > words.length - start:
     return $Nothing
   let decoded: Maybe a = Codec.decode (@array.slice words start width)
-  let $Some value = decoded else:
+  let $Just value = decoded else:
     return $Nothing
-  return $Some (value, start + width)
+  return $Just (value, start + width)
 
 // Generic comptime word-framed decoder paired with `encode_record`. Checks the
 // header, reads non-Skip fields in declared order by `@[$FieldId n]` (or
@@ -1013,13 +1013,13 @@ pub func decode_record (version: U32) -> (tag: U32) -> (words: #[U32]): Maybe t 
         id := field.tag $FieldId
       #else:
         id := this_ordinal
-      let $Some (value, next) = read_field words cursor id else:
+      let $Just (value, next) = read_field words cursor id else:
         return $Nothing
       cursor := next
       break value
   if cursor != words.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 // Zero-copy slice header check + cursor reader paired with `encode_record`.
 pub func check_header_slice (version: U32) -> (tag: U32) -> (expected_fields: U32) -> (words: &[U32]): Bool =>
@@ -1036,9 +1036,9 @@ pub func read_field_slice (words: &[U32]) -> (cursor: U32) -> (expected_id: U32)
     return $Nothing
   let field_words = array.generate width (func i => words[start + i])
   let decoded: Maybe a = Codec.decode field_words
-  let $Some value = decoded else:
+  let $Just value = decoded else:
     return $Nothing
-  return $Some (value, start + width)
+  return $Just (value, start + width)
 
 pub func decode_record_slice (version: U32) -> (tag: U32) -> (words: &[U32]): Maybe t =>
   let expected: U32 = 0
@@ -1060,13 +1060,13 @@ pub func decode_record_slice (version: U32) -> (tag: U32) -> (words: &[U32]): Ma
         id := field.tag $FieldId
       #else:
         id := this_ordinal
-      let $Some (value, next) = read_field_slice words cursor id else:
+      let $Just (value, next) = read_field_slice words cursor id else:
         return $Nothing
       cursor := next
       break value
   if cursor != words.length:
     return $Nothing
-  return $Some built
+  return $Just built
 
 // Comptime field-id and variant-tag metadata builders using `#for #fields` / `#for #variants`.
 pub func record_field_ids (value: t): #[U32] =>
@@ -1075,9 +1075,9 @@ pub func record_field_ids (value: t): #[U32] =>
   #for field in #fields t:
     #if not (field.has_tag $Skip):
       #if field.has_tag $FieldId:
-        @storage.push ids (field.tag $FieldId)
+        ids := @storage.push self (field.tag $FieldId)
       #else:
-        @storage.push ids ordinal
+        ids := @storage.push self ordinal
     ordinal := self + 1
   return ids
 
@@ -1086,9 +1086,9 @@ pub func variant_tags (value: t): #[U32] =>
   #for variant in #variants t:
     #if not (variant.has_tag $Skip):
       #if variant.has_tag $VariantTag:
-        @storage.push tags (variant.tag $VariantTag)
+        tags := @storage.push self (variant.tag $VariantTag)
       #else:
-        @storage.push tags (variant.index + 1)
+        tags := @storage.push self (variant.index + 1)
   return tags
 
 pub func variant_count (value: t): U32 =>
@@ -1102,7 +1102,7 @@ pub func describe_record_parts (tag: U32) -> (type_name: #[U32]) -> (value: t): 
   let text: #[U32] = #[]
   let label_start = text.length
   for ch in type_name:
-    @storage.push text ch
+    text := @storage.push self ch
   let type_label = $Span { start: label_start, count: type_name.length }
   let fields: #[Field] = #[]
   let ordinal: U32 = 1
@@ -1116,8 +1116,8 @@ pub func describe_record_parts (tag: U32) -> (type_name: #[U32]) -> (value: t): 
       let fname = field.name
       let fstart = text.length
       for ch in fname:
-        @storage.push text ch
-      @storage.push fields ($Field {
+        text := @storage.push self ch
+      fields := @storage.push self ($Field {
         id,
         label: $Span { start: fstart, count: fname.length },
         type_name: $Span { start: 0, count: 0 },

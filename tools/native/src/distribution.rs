@@ -50,8 +50,11 @@ fn source_distribution_is_complete_and_compiles_in_isolation() {
         assert_eq!(original, copy);
         assert_eq!(files[path], format!("{:x}", Sha256::digest(&copy)));
     }
-    let settings =
-        json!({"std":root().join("../squid-lang/std"),"imports":{"kit/":package_root.join("lib")}});
+    let settings = json!({
+        "std": root().join("../squid-lang/std"),
+        "runtimeIndexChecks": true,
+        "imports": {"kit/": package_root.join("lib")}
+    });
     let examples: Vec<_> = expected
         .iter()
         .filter(|relative| {

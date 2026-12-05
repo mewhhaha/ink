@@ -11,17 +11,17 @@ import * as map from "ink/map"
 const history_limit = 256
 func metadata (epoch:U32) -> (capacity:U32) -> (trace:Bool) =>
   if epoch==0 or capacity>4096:
-    return panic "invalid task queue lifetime or capacity"
+    return @panic "invalid task queue lifetime or capacity"
   return #[epoch,1,capacity,1,0,if trace then 1 else 0]
 func same (a: jobs.Ticket) -> (b: jobs.Ticket) => a.epoch == b.epoch and a.sequence == b.sequence
 func mark (ticket:jobs.Ticket) -> (tick:U32) -> (event:jobs.Event) -> (history: own #[jobs.Mark]) -> (meta:jobs.Metadata) : #[jobs.Mark] =>
   if meta[5]!=0:
-    @storage.push history ($jobs.Mark {ticket,tick,event})
+    history := @storage.push self ($jobs.Mark {ticket,tick,event})
     if history.length>history_limit:
-      let before=array.slice (history.length-history_limit) history_limit (copy history)
-      @storage.truncate history 0
+      let before=array.slice (history.length-history_limit) history_limit (@copy history)
+      history := @storage.truncate self 0
       for entry in before:
-        @storage.push history entry
+        history := @storage.push self entry
   return history
 func submit (tick:U32) -> (earliest:U32) -> (request:request) -> (continuation:local) -> (queue: own jobs.Queue [request,value,local]) -> (meta:own jobs.Metadata) -> (history: own #[jobs.Mark]) =>
   if meta[3]==0 or meta[1]==0 or queue.length>=meta[2] or tick<meta[4] or earliest<tick:
@@ -30,9 +30,9 @@ func submit (tick:U32) -> (earliest:U32) -> (request:request) -> (continuation:l
   meta[1] := if meta[1]==0xFFFFFFFF then 0 else meta[1]+1
   meta[4] := tick
   let job:jobs.Job [request,value,local]= $jobs.Job {ticket,submitted:tick,earliest,request,continuation,state:$jobs.Pending}
-  @storage.push queue job
+  queue := @storage.push self job
   history := mark ticket tick $jobs.Submitted self meta
-  return ($Some ticket, queue, meta, history)
+  return ($Just ticket, queue, meta, history)
 // Tickets are monotonic even after earlier rows have been published. Binary
 // lookup also handles validated sparse saved sequences without a linear scan.
 func locate (ticket: jobs.Ticket) -> (queue: jobs.Queue [request, value, local]) -> (meta:jobs.Metadata) -> (history:#[jobs.Mark]) =>
@@ -49,12 +49,12 @@ func locate (ticket: jobs.Ticket) -> (queue: jobs.Queue [request, value, local])
     else:
       high := middle
   if low < queue.length and same ticket queue[low].ticket:
-    return $Some low
+    return $Just low
   return $Nothing
 // Unknown, duplicate and previous-world answers cannot complete another job.
 func settle (tick: U32) -> (ticket: jobs.Ticket) -> (outcome: jobs.Outcome value) -> (queue: own jobs.Queue [request, value, local]) -> (meta:own jobs.Metadata) -> (history: own #[jobs.Mark]) =>
   if (meta[3]!=0) and tick >= meta[4]:
-    if let $Some index = locate ticket queue meta history:
+    if let $Just index = locate ticket queue meta history:
       if tick >= queue[index].submitted:
         if let $jobs.Pending = queue[index].state:
           queue[index].state := $jobs.Ready { tick, outcome }
@@ -68,7 +68,7 @@ func settle (tick: U32) -> (ticket: jobs.Ticket) -> (outcome: jobs.Outcome value
 // later answers, even if they finished first on another CPU.
 func publish (tick:U32) -> (queue:own jobs.Queue [request,value,local]) -> (meta:own jobs.Metadata) -> (history:own #[jobs.Mark]) : (#[jobs.Delivery [value,local]],jobs.Queue [request,value,local],jobs.Metadata,#[jobs.Mark]) =>
   if tick<meta[4]:
-    return panic "task delivery tick moved backwards"
+    return @panic "task delivery tick moved backwards"
   let delivered:#[jobs.Delivery [value,local]]=#[]
   let count=0
   for job in queue:
@@ -76,22 +76,22 @@ func publish (tick:U32) -> (queue:own jobs.Queue [request,value,local]) -> (meta
       break
     if tick<ready or tick<job.earliest:
       break
-    @storage.push delivered ($jobs.Delivery {ticket:job.ticket,continuation:job.continuation,outcome})
+    delivered := @storage.push self ($jobs.Delivery {ticket:job.ticket,continuation:job.continuation,outcome})
     history := mark job.ticket tick $jobs.Published self meta
     count := self+1
   // The reference copies the entire suffix; production compacts in place.
   let suffix:#[jobs.Job [request,value,local]]=#[]
   for index in count .. queue.length:
-    @storage.push suffix ($jobs.Job {ticket:queue[index].ticket,submitted:queue[index].submitted,earliest:queue[index].earliest,request:queue[index].request,continuation:queue[index].continuation,state:queue[index].state})
-  @storage.truncate queue 0
+    suffix := @storage.push self ($jobs.Job {ticket:queue[index].ticket,submitted:queue[index].submitted,earliest:queue[index].earliest,request:queue[index].request,continuation:queue[index].continuation,state:queue[index].state})
+  queue := @storage.truncate self 0
   for job in suffix:
-    @storage.push queue job
+    queue := @storage.push self job
   meta[4] := tick
   return (delivered,queue,meta,history)
 func cancel (tick: U32) -> (ticket: jobs.Ticket) -> (reason: U32) -> (queue: own jobs.Queue [request, value, local]) -> (meta:own jobs.Metadata) -> (history: own #[jobs.Mark]) =>
   if tick < meta[4]:
     return (false,queue,meta,history)
-  if let $Some index = locate ticket queue meta history:
+  if let $Just index = locate ticket queue meta history:
     if tick >= queue[index].submitted:
       if let $jobs.Ready { outcome: $jobs.Cancelled _ } = queue[index].state:
         return (false,queue,meta,history)
@@ -105,7 +105,7 @@ func close (tick: U32) -> (reason: U32) -> (queue: own jobs.Queue [request, valu
   if not (meta[3]!=0):
     return (queue,meta,history)
   if tick < meta[4]:
-    return panic "task close tick moved backwards"
+    return @panic "task close tick moved backwards"
   for index in 0 .. queue.length:
     let ticket = queue[index].ticket
     let (unused,cancelled,cancelled_meta,cancelled_history)=cancel tick ticket reason queue meta history
@@ -120,9 +120,9 @@ func close (tick: U32) -> (reason: U32) -> (queue: own jobs.Queue [request, valu
 // effects must use an application idempotency key, not this lifetime's ticket.
 func reissue (epoch: U32) -> (queue: own jobs.Queue [request, value, local]) -> (meta:own jobs.Metadata) -> (history: own #[jobs.Mark]) =>
   if epoch == 0 or epoch == meta[0]:
-    return panic "task restore requires a fresh epoch"
+    return @panic "task restore requires a fresh epoch"
   meta[0] := epoch
-  @storage.truncate history 0
+  history := @storage.truncate self 0
   for index in 0 .. queue.length:
     queue[index].ticket.epoch := epoch
     if let $jobs.Pending = queue[index].state:
@@ -137,7 +137,7 @@ func pending (queue: jobs.Queue [request, value, local]) => return #[job | job <
 // in their decoders. Trace history is transient; accepted results are saved.
 func append words -> (output: own #[U32]) : #[U32] =>
   for word in words:
-    @storage.push output word
+    output := @storage.push self word
   return output
 func encode encode_request -> encode_value -> encode_local -> (q:jobs.Queue [request,value,local]) -> (meta:jobs.Metadata) =>
   // Build all independent row chunks first, then concatenate their spans.
@@ -159,15 +159,15 @@ func encode encode_request -> encode_value -> encode_local -> (q:jobs.Queue [req
             payload := append (encode_value value) self
           $jobs.Failed reason => do:
             tag := 2
-            @storage.push payload reason
+            payload := @storage.push self reason
           $jobs.Cancelled reason => do:
             tag := 3
-            @storage.push payload reason
+            payload := @storage.push self reason
     chunks := append #[job.ticket.sequence,job.submitted,job.earliest,tag,tick,request.length,local.length,payload.length] self
     chunks := append request self
     chunks := append local self
     chunks := append payload self
-    @storage.push starts chunks.length
+    starts := @storage.push self chunks.length
   let output:#[U32]=#[]
   output := append #[1,meta[0],meta[1],meta[2],meta[3],meta[4],q.length] self
   for row in 0 .. q.length:
@@ -176,8 +176,8 @@ func encode encode_request -> encode_value -> encode_local -> (q:jobs.Queue [req
 func decode (maximum: U32) -> (trace: Bool) -> decode_request -> decode_value -> decode_local -> (words: #[U32]) -> (queue: own jobs.Queue [request,value,local]) -> (meta:own jobs.Metadata) -> (history: own #[jobs.Mark]) : (Bool, jobs.Queue [request,value,local], jobs.Metadata, #[jobs.Mark]) =>
   if words.length < 7 or words[0] != 1 or words[1] == 0 or words[3] > min 4096 maximum or words[4] > 1 or words[6] > words[3]:
     return (false,queue,meta,history)
-  @storage.truncate queue 0
-  @storage.truncate history 0
+  queue := @storage.truncate self 0
+  history := @storage.truncate self 0
   meta[0] := words[1]
   meta[2] := words[3]
   meta[5] := if trace then 1 else 0
@@ -202,12 +202,12 @@ func decode (maximum: U32) -> (trace: Bool) -> decode_request -> decode_value ->
     offset := self + 8
     if requests > words.length - offset:
       return (false,queue,meta,history)
-    let $Some request = decode_request (array.slice offset requests words) else:
+    let $Just request = decode_request (array.slice offset requests words) else:
       return (false,queue,meta,history)
     offset := self + requests
     if locals > words.length - offset:
       return (false,queue,meta,history)
-    let $Some local = decode_local (array.slice offset locals words) else:
+    let $Just local = decode_local (array.slice offset locals words) else:
       return (false,queue,meta,history)
     offset := self + locals
     if values > words.length - offset:
@@ -223,7 +223,7 @@ func decode (maximum: U32) -> (trace: Bool) -> decode_request -> decode_value ->
         return (false,queue,meta,history)
       let outcome:jobs.Outcome value = $jobs.Failed 0
       if tag == 1:
-        let $Some value = decode_value payload else:
+        let $Just value = decode_value payload else:
           return (false,queue,meta,history)
         outcome := $jobs.Value value
       else:
@@ -232,7 +232,7 @@ func decode (maximum: U32) -> (trace: Bool) -> decode_request -> decode_value ->
         outcome := if tag == 2 then $jobs.Failed payload[0] else $jobs.Cancelled payload[0]
       state := $jobs.Ready { tick: ready, outcome }
     let job:jobs.Job [request,value,local]= $jobs.Job {ticket:$jobs.Ticket {epoch:meta[0],sequence},submitted,earliest,request,continuation:local,state}
-    @storage.push queue job
+    queue := @storage.push self job
     previous := sequence
   if offset != words.length:
     return (false,queue,meta,history)
@@ -246,10 +246,10 @@ func changed_column (before_meta:ecs.Metadata) -> (before:#[Bool]) -> (next:#[Bo
     let now=id<next.length and next[id]
     structural := structural or (was and not now) or (now and not was)
     if now:
-      @storage.push entries (if was then $journal.Updated id else $journal.Added id)
+      entries := @storage.push self (if was then $journal.Updated id else $journal.Added id)
     else:
       if was:
-        @storage.push entries ($journal.Removed id)
+        entries := @storage.push self ($journal.Removed id)
   let (log, log_meta) = journal.record_many entries log log_meta
   return (ecs.bumped_revision before_meta[1],if structural then ecs.bumped_revision before_meta[2] else before_meta[2], log, log_meta)
 
@@ -260,7 +260,7 @@ func update_pages (count:U32) -> (dirty:#[U32]) -> (value:U32->U32) -> (before:o
   if old_count==0:
     let generated:#[U32]=array.generate count value
     for item in generated:
-      @storage.push before item
+      before := @storage.push self item
     return before
   let selected:#[U32]=changes.unique dirty
   let blocks:#[U32]=array.map (func (index:U32) : U32 => index>>6) selected
@@ -281,9 +281,9 @@ func update_pages (count:U32) -> (dirty:#[U32]) -> (value:U32->U32) -> (before:o
         if start+slot<before.length:
           before[start+slot] := next[slot]
         else:
-          @storage.push before next[slot]
+          before := @storage.push self next[slot]
   if count<before.length:
-    @storage.truncate before count
+    before := @storage.truncate self count
   return before
 
 func validate (plan:schedule.Plan) -> (order: own #[U32]) : (Bool, #[U32]) =>
@@ -292,7 +292,7 @@ func validate (plan:schedule.Plan) -> (order: own #[U32]) : (Bool, #[U32]) =>
   if count>1024 or waves>count:
     return (false, order)
   let done=array.fill count false
-  @storage.truncate order 0
+  order := @storage.truncate self 0
   let visited=0
   for wave in 0 .. waves:
     let start=plan.waves.starts[wave]
@@ -310,7 +310,7 @@ func validate (plan:schedule.Plan) -> (order: own #[U32]) : (Bool, #[U32]) =>
           return (false, order)
     for index in sorted:
       done[index] := true
-      @storage.push order index
+      order := @storage.push self index
     visited := self+sorted.length
   return (visited==count, order)
 
@@ -326,7 +326,7 @@ func execute_plan_with (plan:schedule.Plan) -> (own access) -> dispatch -> commi
     let selected= &order[start..end]
     use deltas <- dispatch access selected
     if deltas.length!=selected.length:
-      return panic "scheduler result count differs from its wave"
+      return @panic "scheduler result count differs from its wave"
     for slot in 0 .. selected.length:
       access := commit (own self) selected[slot] deltas[slot]
   return (true, access)
@@ -334,7 +334,7 @@ func edit_map policy -> edits -> (before: own map.Map [k, v]) : map.Map [k, v] =
   for pair in edits:
     let (key,value)=pair
     before := case value of
-      $Some value => map.set policy key value before
+      $Just value => map.set policy key value before
       $Nothing => map.remove policy key before
   return before
 func from_map policy -> entries -> (result: own map.Map [k, v]) : map.Map [k, v] =>
@@ -343,5 +343,5 @@ func from_map policy -> entries -> (result: own map.Map [k, v]) : map.Map [k, v]
     result := map.set policy key value result
   return result
 func alter_map policy -> key -> change -> (values: own map.Map [k, v]) : map.Map [k, v] => case change (map.get policy key values) of
-  $Some value => map.set policy key value values
+  $Just value => map.set policy key value values
   $Nothing => map.remove policy key values
