@@ -18,25 +18,6 @@
 import * as journal from "./journal"
 import * as sort from "./sort"
 
-// De Bruijn tables for 64-bit and 32-bit count-trailing-zeros.
-const debruijn64: #[U32] = #[
-  0, 1, 48, 2, 57, 49, 28, 3,
-  61, 58, 50, 42, 38, 29, 17, 4,
-  62, 55, 59, 36, 53, 51, 43, 22,
-  45, 39, 33, 30, 24, 18, 12, 5,
-  63, 47, 56, 27, 60, 41, 37, 16,
-  54, 35, 52, 21, 44, 32, 23, 11,
-  46, 26, 40, 15, 34, 20, 31, 10,
-  25, 14, 19, 9, 13, 8, 7, 6,
-]
-const debruijn64_mul: U64 = 0x03f79d71b4cb0a89u64
-const debruijn32: #[U32] = #[
-  0, 1, 28, 2, 29, 14, 24, 3,
-  30, 22, 20, 15, 25, 17, 4, 8,
-  31, 27, 13, 23, 21, 19, 16, 7,
-  26, 12, 18, 6, 11, 5, 10, 9,
-]
-const debruijn32_mul: U32 = 0x077CB531
 const zero64: U64 = 0u64
 const one64: U64 = 1u64
 const all64: U64 = 0xFFFFFFFFFFFFFFFFu64
@@ -45,14 +26,10 @@ const tombstone: U32 = 0xFFFFFFFF
 pub const no_entity: U32 = 4294967295
 
 // Lowest set bit index in a nonzero U64 word.
-pub func ctz64 (word: U64) : U32 =>
-  let low_bit = U64.bit_and word (U64.sub zero64 word)
-  return debruijn64[U64.to_u32 (U64.shr (U64.mul low_bit debruijn64_mul) 58u64)]
+pub func ctz64 (word: U64) : U32 => U64.trailing_zeros word
 
 // Lowest set bit index in a nonzero U32 word.
-pub func ctz32 (word: U32) : U32 =>
-  let low_bit = word & (0 - word)
-  return debruijn32[(low_bit * debruijn32_mul) >> 27]
+pub func ctz32 (word: U32) : U32 => U32.trailing_zeros word
 
 pub type Metadata = #[U32]
 pub type Entities is data = $Entities { count: U32, words: #[U64] }
@@ -147,12 +124,11 @@ pub func live (alive: Entities) -> (id: U32) : Bool =>
 func hash_id (id: U32) : U32 => (id * 2654435761) ^ (id >> 16)
 
 func next_bucket_cap (wanted: U32) : U32 =>
-  let cap: U32 = 8
-  for 0 .. 28:
-    if cap >= wanted:
-      break
-    cap := self * 2
-  return cap
+  if wanted <= 8:
+    return 8
+  if wanted > 0x40000000:
+    return 0x80000000
+  return 1 << (32 - U32.leading_zeros (wanted - 1))
 
 // Polymorphic over #[U32] and &[U32] so `contains` and `read` stay tiny and
 // inline their dense fast path without any loop in the caller.
@@ -713,10 +689,22 @@ pub func replace_components (alive: Entities) -> (pool: own Pool a) -> (meta: ow
       struct_bumps := self + tail
     else:
       if flags == 2:
-        for id in common_live .. p_extent:
-          if ((pool.meta[1 + (id >> 5)] >> (id & 31)) & 1) != 0:
-            payload_bumps := self + 1
-            struct_bumps := self + 1
+        let start_w = common_live >> 5
+        let start_b = common_live & 31
+        let end_w = (p_extent - 1) >> 5
+        let end_b = (p_extent - 1) & 31
+        let head_mask = all32 << start_b
+        let tail_mask = if end_b == 31 then all32 else (1 << (end_b + 1)) - 1
+        let tail: U32 = 0
+        if start_w == end_w:
+          tail := U32.count_ones (pool.meta[1 + start_w] & head_mask & tail_mask)
+        else:
+          tail := U32.count_ones (pool.meta[1 + start_w] & head_mask)
+          for wi in start_w + 1 .. end_w:
+            tail := self + U32.count_ones pool.meta[1 + wi]
+          tail := self + U32.count_ones (pool.meta[1 + end_w] & tail_mask)
+        payload_bumps := self + tail
+        struct_bumps := self + tail
       else:
         let id_base = 3 + pool.meta[1]
         let live_n = pool.meta[0]
@@ -853,7 +841,9 @@ pub func indices (alive: Entities) -> pool : #[U32] =>
     let empty: #[U32] = #[]
     return empty
   if flags == 2:
-    let selected: #[U32] = @storage.with_capacity (min limit p_live)
+    let max_out = min limit p_live
+    let selected = @array.fill max_out 0
+    let out: U32 = 0
     let full = limit >> 5
     for wi in 0 .. full:
       let aw64 = a_words[wi >> 1]
@@ -864,12 +854,14 @@ pub func indices (alive: Entities) -> pool : #[U32] =>
       let base = wi << 5
       if w == all32:
         for b in 0 .. 32:
-          selected := @storage.push self (base + b)
+          selected[out + b] := base + b
+        out := self + 32
       else:
         for 0 .. 32:
           if w == 0:
             break
-          selected := @storage.push self (base + ctz32 w)
+          selected[out] := base + U32.trailing_zeros w
+          out := self + 1
           w := self & (self - 1)
     let rem = limit & 31
     if rem > 0:
@@ -880,8 +872,11 @@ pub func indices (alive: Entities) -> pool : #[U32] =>
       for 0 .. 32:
         if w == 0:
           break
-        selected := @storage.push self (base + ctz32 w)
+        selected[out] := base + U32.trailing_zeros w
+        out := self + 1
         w := self & (self - 1)
+    if out < max_out:
+      selected := @storage.truncate self out
     return selected
   let cap = pool.meta.at 1
   let id_base = 3 + cap
@@ -921,31 +916,74 @@ pub func live_ranges (alive: Entities) -> pool : LiveRanges =>
       ranges := @storage.push self {first, end}
     return {count: ids.length, ranges}
   let count: U32 = 0
+  if pool.flags == 0:
+    let words64 = ((limit - 1) >> 6) + 1
+    for wi in 0 .. words64:
+      let base = wi << 6
+      let bits = min (limit - base) 64
+      let w = alive.words[wi]
+      if bits < 64:
+        w := U64.bit_and self (U64.sub (U64.shl one64 (U32.to_u64 bits)) one64)
+      if U64.ne w zero64:
+        if U64.eq w all64:
+          if base != end:
+            if first != end:
+              ranges := @storage.push self {first, end}
+            first := base
+          end := base + 64
+          count := self + 64
+        else:
+          // At most 32 runs of set bits can fit in one 64-bit word.
+          for 0 .. 32:
+            if U64.eq w zero64:
+              break
+            let start_bit = U64.trailing_zeros w
+            let following = U64.bit_xor all64 (U64.shr w (U32.to_u64 start_bit))
+            let width = if U64.eq following zero64 then 64 else U64.trailing_zeros following
+            let after = start_bit + width
+            let start = base + start_bit
+            if start != end:
+              if first != end:
+                ranges := @storage.push self {first, end}
+              first := start
+            end := base + after
+            count := self + width
+            w := if after == 64 then zero64 else U64.bit_and self (U64.shl all64 (U32.to_u64 after))
+    if first != end:
+      ranges := @storage.push self {first, end}
+    return {count, ranges}
   let words = ((limit - 1) >> 5) + 1
   for wi in 0 .. words:
     let base = wi << 5
     let bits = min (limit - base) 32
     let alive_word = alive.words[wi >> 1]
     let word = U64.to_u32 (if (wi & 1) == 0 then alive_word else U64.shr alive_word 32u64)
-    let w = word & (all32 >> (32 - bits))
-    if pool.flags == 2:
-      w := self & pool.meta.at (1 + wi)
-    // At most sixteen runs of set bits can fit in one word.
-    for 0 .. 16:
-      if w == 0:
-        break
-      let start_bit = ctz32 w
-      let following = all32 ^ (w >> start_bit)
-      let width = if following == 0 then 32 else ctz32 following
-      let after = start_bit + width
-      let start = base + start_bit
-      if start != end:
-        if first != end:
-          ranges := @storage.push self {first, end}
-        first := start
-      end := base + after
-      count := self + width
-      w := if after == 32 then 0 else self & (all32 << after)
+    let w = word & (all32 >> (32 - bits)) & pool.meta.at (1 + wi)
+    if w != 0:
+      if w == all32:
+        if base != end:
+          if first != end:
+            ranges := @storage.push self {first, end}
+          first := base
+        end := base + 32
+        count := self + 32
+      else:
+        // At most sixteen runs of set bits can fit in one word.
+        for 0 .. 16:
+          if w == 0:
+            break
+          let start_bit = U32.trailing_zeros w
+          let following = all32 ^ (w >> start_bit)
+          let width = if following == 0 then 32 else U32.trailing_zeros following
+          let after = start_bit + width
+          let start = base + start_bit
+          if start != end:
+            if first != end:
+              ranges := @storage.push self {first, end}
+            first := start
+          end := base + after
+          count := self + width
+          w := if after == 32 then 0 else self & (all32 << after)
   if first != end:
     ranges := @storage.push self {first, end}
   return {count, ranges}

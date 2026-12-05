@@ -66,12 +66,25 @@ pub func locate policy -> key -> (table: Map [k, v]): Maybe U32 =>
             return $Just at
     at := (at + 1) & mask
   return $Nothing
-pub func get policy -> key -> (table: Map [k, v]) => case locate policy key table of
-  $Just at => do:
-    let $Just (_, value) = table.rows[table.buckets[at + header_slots] - 1].item else:
-      return @panic "map bucket points at removed row"
-    return $Just value
-  $Nothing => $Nothing
+pub func get policy -> key -> (table: Map [k, v]) : Maybe v =>
+  let hashed = policy.hash key
+  let buckets = table.buckets
+  let rows = table.rows
+  let capacity = buckets.length - header_slots
+  let mask = capacity - 1
+  let at = hashed & mask
+  for 0 .. capacity:
+    let selected = buckets[at + header_slots]
+    if selected == 0:
+      return $Nothing
+    if selected != tombstone:
+      let row = rows[selected - 1]
+      if row.hash == hashed:
+        if let $Just (stored, value) = row.item:
+          if policy.equal key stored:
+            return $Just value
+    at := (at + 1) & mask
+  return $Nothing
 pub func contains policy -> key -> (table: Map [k, v]) => Maybe.is_some (locate policy key table)
 pub func rehash (capacity: U32) -> (table: own Map [k, v]) : Map [k, v] =>
   if capacity < 16 or capacity & (capacity - 1) != 0:
@@ -116,11 +129,7 @@ pub func reserve_batch (count: U32) -> (table: own Map [k, v]) : Map [k, v] =>
     rows := @storage.reserve self wanted
   if rows.length > 0 or count <= (buckets.length - header_slots) / 2:
     return $Map { rows, buckets }
-  let capacity = buckets.length - header_slots
-  for 0 .. 32:
-    if capacity / 2 >= wanted:
-      break
-    capacity := self * 2
+  let capacity = max (buckets.length - header_slots) (copy_capacity wanted)
   return grow_index capacity ($Map { rows, buckets })
 
 pub func probe_set_raw policy -> key -> (hashed: U32) -> (table: Map [k, v]) : (U32, U32, U32) =>
@@ -278,12 +287,11 @@ pub func clear (table: own Map [k, v]) : Map [k, v] =>
     table.buckets[i] := 0
   return table
 func copy_capacity (kept: U32) : U32 =>
-  let capacity: U32 = 16
-  for 0 .. 28:
-    if kept <= capacity / 2:
-      break
-    capacity := self * 2
-  return capacity
+  if kept <= 8:
+    return 16
+  if kept >= 0x40000000:
+    return 0x80000000
+  return 1 << (33 - U32.leading_zeros (kept - 1))
 pub func copy_into policy -> copy_key -> copy_value -> (destination: own Map [k, v]) -> (source: Map [k, v]) : Map [k, v] =>
   let $Map { rows, buckets } = destination
   let src_rows = source.rows
@@ -325,8 +333,4 @@ pub func copy_into policy -> copy_key -> copy_value -> (destination: own Map [k,
         break
       at := (at + 1) & mask
   return $Map { rows, buckets }
-pub func popcount (word: U32) =>
-  let bits = word - ((word >> 1) & 0x55555555)
-  bits := (self & 0x33333333) + ((self >> 2) & 0x33333333)
-  bits := (self + (self >> 4)) & 0x0F0F0F0F
-  return (bits * 0x01010101) >> 24
+pub func popcount (word: U32) => U32.count_ones word
