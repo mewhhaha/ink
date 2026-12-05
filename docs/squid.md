@@ -34,7 +34,7 @@ io doubled (count: U32) : Array U32 => return do:
 `Array T` (`#[T]`) is a dynamic contiguous array permitting indexed writes,
 `@storage.push`, `@storage.pop`, and `@storage.truncate` when uniquely owned;
 `#[N; T]` fixes the length statically. Declare every owner independently.
-`freeze` produces an O(1) read-only `*T` handle; `@storage.copy` makes
+`@freeze` produces an O(1) read-only `*T` handle; `@storage.copy` makes
 independent outer storage; copy nested payloads under an explicit policy when
 rows contain spans, links or views.
 
