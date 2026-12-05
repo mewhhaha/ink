@@ -57,16 +57,6 @@ pub func gradient (h: U32) => func (x: F32) => func (y: F32) => func (z: F32): F
   let b = if (k & 2) == 0 then v else 0.0 - v
   return a + b
 
-// The top two bits of (h >> 2) times the inverse of 3 encode the
-// three gradient bands as 0, 2, 1. The low bits of h still select signs.
-func corner_gradient (h: U32) -> (x: F32) -> (y: F32) -> (z: F32) : F32 =>
-  let band = ((h >> 2) * 0xAAAAAAAB) >> 30
-  let u = if band != 1 then x else y
-  let v = if band == 0 then y else z
-  let a = if (h & 1) == 0 then u else 0.0 - u
-  let b = if (h & 2) == 0 then v else 0.0 - v
-  return a + b
-
 // Keep SIMD corner values local to each kernel. Passing these tuples through
 // ordinary calls materializes their lanes in guest memory.
 // Gradient noise in 3D. The eight corners are written out: a closure over the
@@ -76,23 +66,18 @@ func perlin3_mixed (s: U32) => func (x: F32) => func (y: F32) => func (z: F32): 
   let signed_cells = abs x < 2147483648.0 and abs y < 2147483648.0 and abs z < 2147483648.0
   if not signed_cells and not (is_finite x and is_finite y and is_finite z):
     return 0.0
-  let fx = floor x
-  let fy = floor y
-  let fz = floor z
-  let (xi, yi, zi, _) = simd.to_u32_signed (fx, fy, fz, 0.0)
+  let p = (x, y, z, 0.0)
+  let fp = simd.f32_floor p
+  let (xi, yi, zi, _) = simd.to_u32_signed fp
   if not signed_cells:
+    let (fx, fy, fz, _) = fp
     xi := cell_floor fx
     yi := cell_floor fy
     zi := cell_floor fz
-  let xf = x - fx
-  let yf = y - fy
-  let zf = z - fz
-  let xg = xf - 1.0
-  let yg = yf - 1.0
-  let zg = zf - 1.0
-  let u = xf * xf * xf * (xf * (xf * 6.0 - 15.0) + 10.0)
-  let v = yf * yf * yf * (yf * (yf * 6.0 - 15.0) + 10.0)
-  let w = zf * zf * zf * (zf * (zf * 6.0 - 15.0) + 10.0)
+  let frac = simd.f32_sub p fp
+  let (xf, yf, zf, _) = frac
+  let (xg, yg, zg, _) = simd.f32_sub frac (simd.f32_splat 1.0)
+  let (u, v, w, _) = simd.f32_mul (simd.f32_mul (simd.f32_mul frac frac) frac) (simd.f32_add (simd.f32_mul frac (simd.f32_sub (simd.f32_mul frac (simd.f32_splat 6.0)) (simd.f32_splat 15.0))) (simd.f32_splat 10.0))
   // Corner hashes share hash3's lattice products. Each blend is F32.lerp,
   // a + (b - a) t, written out.
   let xa = xi * 2747636419
@@ -116,20 +101,28 @@ func perlin3_mixed (s: U32) => func (x: F32) => func (y: F32) => func (z: F32): 
   far := simd.u32_mul self (simd.u32_splat 3266489909)
   near := simd.u32_xor self (simd.u32_shr 16 self)
   far := simd.u32_xor self (simd.u32_shr 16 self)
-  let (h000, h010, h001, h011) = near
-  let (h100, h110, h101, h111) = far
-  let a = corner_gradient h000 xf yf zf
-  let b = corner_gradient h100 xg yf zf
-  let x00 = a + (b - a) * u
-  let a = corner_gradient h010 xf yg zf
-  let b = corner_gradient h110 xg yg zf
-  let x10 = a + (b - a) * u
-  let a = corner_gradient h001 xf yf zg
-  let b = corner_gradient h101 xg yf zg
-  let x01 = a + (b - a) * u
-  let a = corner_gradient h011 xf yg zg
-  let b = corner_gradient h111 xg yg zg
-  let x11 = a + (b - a) * u
+  let inv3 = simd.u32_splat 0xAAAAAAAB
+  let uzero = simd.u32_splat 0
+  let uone = simd.u32_splat 1
+  let sign = simd.u32_splat 0x80000000
+  let zero = simd.f32_splat 0.0
+  let x_near = simd.f32_splat xf
+  let x_far = simd.f32_splat xg
+  let y_vec = (yf, yg, yf, yg)
+  let z_vec = (zf, zf, zg, zg)
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 near) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_near y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 near))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 near) sign))
+  let g_near = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 far) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_far y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 far))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 far) sign))
+  let g_far = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let (x00, x10, x01, x11) = simd.f32_add g_near (simd.f32_mul (simd.f32_sub g_far g_near) (simd.f32_splat u))
   let y0 = x00 + (x10 - x00) * v
   let y1 = x01 + (x11 - x01) * v
   return y0 + (y1 - y0) * w
@@ -137,18 +130,17 @@ func perlin2_mixed (s: U32) => func (x: F32) => func (y: F32): F32 =>
   let signed_cells = abs x < 2147483648.0 and abs y < 2147483648.0
   if not signed_cells and not (is_finite x and is_finite y):
     return 0.0
-  let fx = floor x
-  let fy = floor y
-  let (xi, yi, _, _) = simd.to_u32_signed (fx, fy, 0.0, 0.0)
+  let p = (x, y, 0.0, 0.0)
+  let fp = simd.f32_floor p
+  let (xi, yi, _, _) = simd.to_u32_signed fp
   if not signed_cells:
+    let (fx, fy, _, _) = fp
     xi := cell_floor fx
     yi := cell_floor fy
-  let xf = x - fx
-  let yf = y - fy
-  let xg = xf - 1.0
-  let yg = yf - 1.0
-  let u = xf * xf * xf * (xf * (xf * 6.0 - 15.0) + 10.0)
-  let v = yf * yf * yf * (yf * (yf * 6.0 - 15.0) + 10.0)
+  let frac = simd.f32_sub p fp
+  let (xf, yf, _, _) = frac
+  let (xg, yg, _, _) = simd.f32_sub frac (simd.f32_splat 1.0)
+  let (u, v, _, _) = simd.f32_mul (simd.f32_mul (simd.f32_mul frac frac) frac) (simd.f32_add (simd.f32_mul frac (simd.f32_sub (simd.f32_mul frac (simd.f32_splat 6.0)) (simd.f32_splat 15.0))) (simd.f32_splat 10.0))
   let xa = xi * 2747636419
   let xb = xa + 2747636419
   let ya = yi * 2654435769
@@ -166,20 +158,28 @@ func perlin2_mixed (s: U32) => func (x: F32) => func (y: F32): F32 =>
   far := simd.u32_mul self (simd.u32_splat 3266489909)
   near := simd.u32_xor self (simd.u32_shr 16 self)
   far := simd.u32_xor self (simd.u32_shr 16 self)
-  let (h000, h010, h001, h011) = near
-  let (h100, h110, h101, h111) = far
-  let a = corner_gradient h000 xf yf 0.5
-  let b = corner_gradient h100 xg yf 0.5
-  let x00 = a + (b - a) * u
-  let a = corner_gradient h010 xf yg 0.5
-  let b = corner_gradient h110 xg yg 0.5
-  let x10 = a + (b - a) * u
-  let a = corner_gradient h001 xf yf (-0.5)
-  let b = corner_gradient h101 xg yf (-0.5)
-  let x01 = a + (b - a) * u
-  let a = corner_gradient h011 xf yg (-0.5)
-  let b = corner_gradient h111 xg yg (-0.5)
-  let x11 = a + (b - a) * u
+  let inv3 = simd.u32_splat 0xAAAAAAAB
+  let uzero = simd.u32_splat 0
+  let uone = simd.u32_splat 1
+  let sign = simd.u32_splat 0x80000000
+  let zero = simd.f32_splat 0.0
+  let x_near = simd.f32_splat xf
+  let x_far = simd.f32_splat xg
+  let y_vec = (yf, yg, yf, yg)
+  let z_vec = (0.5, 0.5, -0.5, -0.5)
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 near) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_near y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 near))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 near) sign))
+  let g_near = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 far) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_far y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 far))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 far) sign))
+  let g_far = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let (x00, x10, x01, x11) = simd.f32_add g_near (simd.f32_mul (simd.f32_sub g_far g_near) (simd.f32_splat u))
   let y0 = x00 + (x10 - x00) * v
   let y1 = x01 + (x11 - x01) * v
   return y0 + (y1 - y0) * 0.5
@@ -213,43 +213,61 @@ pub func perlin1 (seed: U32) -> (t: F32) : F32 =>
   far := simd.u32_mul self (simd.u32_splat 3266489909)
   near := simd.u32_xor self (simd.u32_shr 16 self)
   far := simd.u32_xor self (simd.u32_shr 16 self)
-  let (h000, h010, h001, h011) = near
-  let (h100, h110, h101, h111) = far
-  let a = corner_gradient h000 xf 0.5 0.5
-  let b = corner_gradient h100 xg 0.5 0.5
-  let x00 = a + (b - a) * u
-  let a = corner_gradient h010 xf (-0.5) 0.5
-  let b = corner_gradient h110 xg (-0.5) 0.5
-  let x10 = a + (b - a) * u
-  let a = corner_gradient h001 xf 0.5 (-0.5)
-  let b = corner_gradient h101 xg 0.5 (-0.5)
-  let x01 = a + (b - a) * u
-  let a = corner_gradient h011 xf (-0.5) (-0.5)
-  let b = corner_gradient h111 xg (-0.5) (-0.5)
-  let x11 = a + (b - a) * u
+  let inv3 = simd.u32_splat 0xAAAAAAAB
+  let uzero = simd.u32_splat 0
+  let uone = simd.u32_splat 1
+  let sign = simd.u32_splat 0x80000000
+  let zero = simd.f32_splat 0.0
+  let x_near = simd.f32_splat xf
+  let x_far = simd.f32_splat xg
+  let y_vec = (0.5, -0.5, 0.5, -0.5)
+  let z_vec = (0.5, 0.5, -0.5, -0.5)
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 near) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_near y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 near))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 near) sign))
+  let g_near = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let band = simd.u32_shr 30 (simd.u32_mul (simd.u32_shr 2 far) inv3)
+  let u_axis = simd.f32_select (simd.u32_ne band uone) x_far y_vec
+  let v_axis = simd.f32_select (simd.u32_eq band uzero) y_vec z_vec
+  let signed_u = simd.f32_from_bits (simd.u32_xor (simd.f32_bits u_axis) (simd.u32_shl 31 far))
+  let signed_v = simd.f32_from_bits (simd.u32_xor (simd.f32_bits v_axis) (simd.u32_and (simd.u32_shl 30 far) sign))
+  let g_far = simd.f32_add (simd.f32_add signed_u signed_v) zero
+  let (x00, x10, x01, x11) = simd.f32_add g_near (simd.f32_mul (simd.f32_sub g_far g_near) (simd.f32_splat u))
   let y0 = x00 + (x10 - x00) * 0.5
   let y1 = x01 + (x11 - x01) * 0.5
   return y0 + (y1 - y0) * 0.5
 
 // Value noise in 2D: blockier, cheaper.
 pub func value2 (seed: U32) -> (p: Vec2) : F32 =>
-  if not (is_finite p.x and is_finite p.y):
+  let x = p.x
+  let y = p.y
+  let signed_cells = abs x < 2147483648.0 and abs y < 2147483648.0
+  if not signed_cells and not (is_finite x and is_finite y):
     return 0.0
-  let fx = floor p.x
-  let fy = floor p.y
-  let xi = cell_floor fx
-  let yi = cell_floor fy
+  let fx = floor x
+  let fy = floor y
+  let (xi, yi, _, _) = simd.to_u32_signed (fx, fy, 0.0, 0.0)
+  if not signed_cells:
+    xi := cell_floor fx
+    yi := cell_floor fy
   let s = seed * 3266489917
   let xa = xi * 2747636419
   let xb = xa + 2747636419
   let ya = yi * 2654435769
   let yb = ya + 2654435769
-  let a = U32.to_f32 (mixed (xa ^ ya ^ s) >> 8) * (1.0 / 8388608.0) - 1.0
-  let b = U32.to_f32 (mixed (xb ^ ya ^ s) >> 8) * (1.0 / 8388608.0) - 1.0
-  let c = U32.to_f32 (mixed (xa ^ yb ^ s) >> 8) * (1.0 / 8388608.0) - 1.0
-  let d = U32.to_f32 (mixed (xb ^ yb ^ s) >> 8) * (1.0 / 8388608.0) - 1.0
-  let u = fade (p.x - fx)
-  let v = fade (p.y - fy)
+  let h = (xa ^ ya ^ s, xb ^ ya ^ s, xa ^ yb ^ s, xb ^ yb ^ s)
+  h := simd.u32_xor self (simd.u32_shr 15 self)
+  h := simd.u32_mul self (simd.u32_splat 2246822507)
+  h := simd.u32_xor self (simd.u32_shr 13 self)
+  h := simd.u32_mul self (simd.u32_splat 3266489909)
+  h := simd.u32_xor self (simd.u32_shr 16 self)
+  let scale = simd.f32_splat (1.0 / 8388608.0)
+  let one = simd.f32_splat 1.0
+  let (a, b, c, d) = simd.f32_sub (simd.f32_mul (simd.to_f32 (simd.u32_shr 8 h)) scale) one
+  let u = fade (x - fx)
+  let v = fade (y - fy)
   return lerp (lerp a b u) (lerp c d u) v
 
 // Value noise in 3D: the 2D noise's lattice, hashed with the z cell too, and
@@ -259,20 +277,16 @@ func value3_mixed (s: U32) => func (x: F32) => func (y: F32) => func (z: F32) : 
   let signed_cells = abs x < 2147483648.0 and abs y < 2147483648.0 and abs z < 2147483648.0
   if not signed_cells and not (is_finite x and is_finite y and is_finite z):
     return 0.0
-  let fx = floor x
-  let fy = floor y
-  let fz = floor z
-  let (xi, yi, zi, _) = simd.to_u32_signed (fx, fy, fz, 0.0)
+  let p = (x, y, z, 0.0)
+  let fp = simd.f32_floor p
+  let (xi, yi, zi, _) = simd.to_u32_signed fp
   if not signed_cells:
+    let (fx, fy, fz, _) = fp
     xi := cell_floor fx
     yi := cell_floor fy
     zi := cell_floor fz
-  let xf = x - fx
-  let yf = y - fy
-  let zf = z - fz
-  let u = xf * xf * xf * (xf * (xf * 6.0 - 15.0) + 10.0)
-  let v = yf * yf * yf * (yf * (yf * 6.0 - 15.0) + 10.0)
-  let w = zf * zf * zf * (zf * (zf * 6.0 - 15.0) + 10.0)
+  let frac = simd.f32_sub p fp
+  let (u, v, w, _) = simd.f32_mul (simd.f32_mul (simd.f32_mul frac frac) frac) (simd.f32_add (simd.f32_mul frac (simd.f32_sub (simd.f32_mul frac (simd.f32_splat 6.0)) (simd.f32_splat 15.0))) (simd.f32_splat 10.0))
   let xa = xi * 2747636419
   let xb = xa + 2747636419
   let ya = yi * 2654435769

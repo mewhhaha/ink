@@ -24,59 +24,6 @@ pub func axis4 a -> b -> c -> d -> x -> y -> z => return
     (simd.f32_mul (simd.f32_splat a) x) (simd.f32_mul (simd.f32_splat b) y))
     (simd.f32_mul (simd.f32_splat c) z)) (simd.f32_splat d)
 
-// Keep temporary depths, masks and diameters within 48 KiB per tile.
-func classify_tile (seen: render.Sight) -> (pixel_height: F32) -> (bounds: Spheres) -> (first: U32) -> (end: U32) -> (visible: own #[U32]) -> (pixels: own #[F32]) : (#[U32], #[F32]) =>
-  let count = end - first
-  let view = seen.view
-  let xs = &bounds.x[first..end]
-  let ys = &bounds.y[first..end]
-  let zs = &bounds.z[first..end]
-  let radii = &bounds.radius[first..end]
-  let xx = view.xx
-  let yx = view.yx
-  let zx = view.zx
-  let wx = view.wx
-  let xy = view.xy
-  let yy = view.yy
-  let zy = view.zy
-  let wy = view.wy
-  let xz = view.xz
-  let yz = view.yz
-  let zz = view.zz
-  let wz = view.wz
-  let fx = seen.fx
-  let fy = seen.fy
-  let near = seen.near
-  let far = seen.far
-  let horizontal = seen.horizontal
-  let vertical = seen.vertical
-  let scale = pixel_height * fy
-  let depths = @spark #[-(xz * xs[i] + yz * ys[i] + zz * zs[i] + wz) | i <- 0 .. count]
-  let flags = @spark #[
-    if not (depths[i] + radii[i] < near or depths[i] - radii[i] > far
-      or abs ((xx * xs[i] + yx * ys[i] + zx * zs[i] + wx) * fx) > depths[i] + radii[i] * horizontal)
-      and abs ((xy * xs[i] + yy * ys[i] + zy * zs[i] + wy) * fy) <= depths[i] + radii[i] * vertical
-    then 1 else 0
-    | i <- 0 .. count
-  ]
-  let diameters = @spark #[scale * (2.0 * radii[i]) / (2.0 * max near (depths[i] - radii[i])) | i <- 0 .. count]
-  if count == pixels.length:
-    visible := @storage.truncate self 0
-    for flag in flags:
-      visible := @storage.push self flag
-    pixels := @storage.truncate self 0
-    for diameter in diameters:
-      pixels := @storage.push self diameter
-  else:
-    for group in 0 .. count / 4:
-      let i = group * 4
-      visible := @simd.store self (first + i) (@simd.load flags i)
-      pixels := @simd.store self (first + i) (@simd.load diameters i)
-    for i in count / 4 * 4 .. count:
-      visible[first + i] := flags[i]
-      pixels[first + i] := diameters[i]
-  return (visible, pixels)
-
 // Output visibility is 0/1, suitable for numeric packets and stable selection.
 // Pixels measure the full projected diameter, including culled spheres. Camera
 // near/focal and pixel height obey render/lod.projected's finite-input contract.
@@ -85,14 +32,6 @@ pub func classify_into (seen: render.Sight) -> (pixel_height: F32) -> (bounds: S
   if bounds.y.length != count or bounds.z.length != count or bounds.radius.length != count or visible.length != count or pixels.length != count:
     return @panic "sphere outputs must match input length"
   let view = seen.view
-  if count >= 32:
-    for tile in 0 .. (count - 1) / 4096 + 1:
-      let first = tile * 4096
-      let end = first + min 4096 (count - first)
-      let (next_visible, next_pixels) = classify_tile seen pixel_height bounds first end visible pixels
-      visible := next_visible
-      pixels := next_pixels
-    return (visible, pixels)
   let near = simd.f32_splat seen.near
   let far = simd.f32_splat seen.far
   let fx = simd.f32_splat seen.fx
@@ -113,7 +52,7 @@ pub func classify_into (seen: render.Sight) -> (pixel_height: F32) -> (bounds: S
   let zz = simd.f32_splat view.zz
   let wz = simd.f32_splat view.wz
   let scale = simd.f32_splat (pixel_height * seen.fy)
-  let one = (1, 1, 1, 1)
+  let one = simd.u32_splat 1
   let xs = bounds.x
   let ys = bounds.y
   let zs = bounds.z

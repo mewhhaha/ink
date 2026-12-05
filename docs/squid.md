@@ -119,10 +119,10 @@ which prevents specialization and forces indirect calls (~3x slower). Note that
 iterating an array field of an `own` record via `for x in rec.arr:` keeps the
 hidden `for` borrow alive across subsequent statements and can trigger
 `OWN_ARGUMENT` if `rec` is later moved to an `own` parameter; use indexed
-`for k in 0 .. rec.arr.length:` in that case. Similarly, an `else: break` branch
-inside a `for` loop that contains a nested loop mutating an `own` record can
-trigger `ALIASED_UPDATE`; prefer an early `return` (when the loop ends the
-function) or guard the branch without `break`. Inside an effectful `use` call such as `use test.eq "label" expected actual`,
+`for k in 0 .. rec.arr.length:` in that case. Similarly, an `else: break` branch or `continue`
+inside a `for` loop that contains a nested loop mutating an `own` record or
+array can trigger `ALIASED_UPDATE`; prefer an early `return` (when the loop ends
+the function) or guard the body with `if / else` without `break` or `continue`. Inside an effectful `use` call such as `use test.eq "label" expected actual`,
 bind any pure function call, array `.length`, or dotted method projection into a
 plain `let` local first — Squid typechecks the entire argument expression tree of
 a `use` statement under the enclosing effect row and reports `effect_mismatch`
@@ -130,10 +130,10 @@ otherwise. When testing CPS helpers that pass `own` storage into a callback
 (such as `with_access` or `with_columns`), return observed plain values/tuples
 from the callback and assert them inside `@[test.suite] test "..." :` instead of
 wrapping `own`-mutating code in `test.run`, which triggers `OWN_ARGUMENT` on
-captured owners. Passing or returning `simd.F32x4` / `simd.U32x4` across helper
+captured owners. Passing or returning `simd.F32x4` / `simd.U32x4` across non-inlined helper
 function boundaries boxes/spills vector tuples and can cause 2–3x slowdowns;
-inline SIMD arithmetic and hoist `simd.*_splat` constants directly inside hot
-loops. `@storage.push` returns `#[a]` rather than `Unit`, so do not pair
+inline SIMD arithmetic directly inside hot loops (`simd.*_splat`, branch joins,
+and SIMD loop carries stay zero-spill in Wasm `v128` locals). `@storage.push` returns `#[a]` rather than `Unit`, so do not pair
 `@storage.push` with `()` in opposite arms of a `case` expression (use `if let`
 or an explicit trailing `()`). Finally, `@array.fill` allocates against Squid's
 bounded invocation stack (`rt.stack_live_bytes`): replacing large long-lived
@@ -184,7 +184,17 @@ which can unify distinct same-module call sites; annotate those literals
 (`0u32`, `0.0f32`) or the local/helper parameter so it generalizes immediately.
 Core Ink modules import lightweight array helpers from `ink/arrays` rather than
 `std/array`, because `std/array` transitively imports `std/map` and `std/set`
-(~358k associated-type normalization steps).
+(~358k associated-type normalization steps), and `std/vector` imports `std/text`
+and `std/char` (multi-module graphs like `tests/hardening.sq` need a higher
+`inferenceBudget` in `pen.json`). Top-level literal scalar arrays (`const t:
+#[U32] = #[...]`) and `#run` scalar arrays (`const t: #[F32] = #run (...)`) go
+into Wasm `.rodata` only when referenced directly at the read or extend site
+(`t[i]`, `t.length`, `@simd.load t i`, or `@storage.extend dst t`); binding a
+local alias (`let a = t`), slicing (`&t[0..n]`), or storing tuples/records in a
+constant array (`#[(U32, ...)]`) materializes the array on the heap on every
+evaluation. `@storage.extend dst src` also constrains an unannotated
+polymorphic `src` parameter to `#[T]`, so pass concrete `&[T]` views directly
+at the call site rather than through an unannotated forwarding helper.
 
 ## Math, transforms and time
 
