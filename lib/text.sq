@@ -143,16 +143,11 @@ pub func joined (separator: #[U32]) => func (parts: #[&[U32]]) =>
     if next < count:
       return @panic "joined text length overflow"
     count := next
-  let out: #[U32] = @array.fill count 0
-  let at = 0
+  let out: #[U32] = @storage.with_capacity count
   for index in 0 .. parts.length:
     if index > 0:
-      for code in separator:
-        out[at] := code
-        at := self + 1
-    for code in parts[index]:
-      out[at] := code
-      at := self + 1
+      out := @storage.extend self separator
+    out := @storage.extend self parts[index]
   return out
 
 pub func digit (code: U32) => code >= 48 and code <= 57
@@ -162,72 +157,90 @@ pub func count text : Maybe U32 =>
   let text_length: U32 = text.length
   if text_length == 0 or text_length > 9:
     return $Nothing
-  let value = 0
-  for code in text:
+  let value: U32 = 0
+  for i in 0 .. text_length:
+    let code = text.at i
     if not (digit code):
       return $Nothing
     value := self * 10 + (code - 48)
   return $Just value
 
-// Ten to the power of `exponent`, with at most 39 multiplications. Exponents
-// from 39 onward overflow F32 to positive infinity.
-pub func power (exponent: U32) =>
+func build_powers10 () : #[F32] =>
+  let table = @array.fill 40 1.0
   let value = 1.0
-  for 0 .. min exponent 39:
+  for i in 1 .. 40:
     value := self * 10.0
-  return value
+    table[i] := value
+  return table
+
+const powers10: #[F32] = #run (build_powers10 ())
+
+// Ten to the power of `exponent`, matching up to 39 multiplications by 10.0.
+// Exponents from 39 onward overflow F32 to positive infinity.
+pub func power (exponent: U32) : F32 => powers10[min exponent 39]
 
 // A finite number as JavaScript's Number reads one (2.5, -3, .5, 4., 1e3),
 // to within a float's precision: its first nine digits count.
 pub func number text : Maybe F32 =>
   let text_length: U32 = text.length
-  let at = 0
+  let at: U32 = 0
   let negative = false
-  if text_length > 0 and ((array.at (0) text) == minus or (array.at (0) text) == 43):
-    negative := (array.at (0) text) == minus
-    at := 1
+  if text_length > 0:
+    let first = text.at 0
+    if first == minus or first == 43:
+      negative := first == minus
+      at := 1
   // The digits kept, how many, those of them after the point, the whole
   // digits dropped, and where an exponent starts.
-  let mantissa = 0
-  let kept = 0
-  let decimals = 0
-  let dropped = 0
+  let mantissa: U32 = 0
+  let kept: U32 = 0
+  let decimals: U32 = 0
+  let dropped: U32 = 0
   let seen = false
   let fraction = false
   let exponent_at = text_length
   for index in at .. text_length:
-    let code = (array.at (index) text)
-    if index < exponent_at:
-      if digit code:
-        seen := true
-        if kept < 9:
-          mantissa := self * 10 + (code - 48)
-          kept := self + 1
-          if fraction:
-            decimals := self + 1
-        else:
-          if not fraction:
-            dropped := self + 1
+    let code = text.at index
+    if digit code:
+      seen := true
+      if kept < 9:
+        mantissa := self * 10 + (code - 48)
+        kept := self + 1
+        if fraction:
+          decimals := self + 1
       else:
-        if code == dot and not fraction:
-          fraction := true
-        else:
-          exponent_at := index
+        if not fraction:
+          dropped := self + 1
+    else:
+      if code == dot and not fraction:
+        fraction := true
+      else:
+        exponent_at := index
+        break
   if not seen:
     return $Nothing
   let shift = 0.0
   if exponent_at < text_length:
-    let marker = (array.at (exponent_at) text)
+    let marker = text.at exponent_at
     if marker != 101 and marker != 69:
       return $Nothing
     let sign_at = exponent_at + 1
-    let below = sign_at < text_length and (array.at (sign_at) text) == minus
-    let signed = sign_at < text_length and ((array.at (sign_at) text) == minus or (array.at (sign_at) text) == 43)
+    let below = false
     let digits_at = sign_at
-    if signed:
-      digits_at := self + 1
-    let $Just written = count (rest digits_at text) else:
+    if sign_at < text_length:
+      let sign_code = text.at sign_at
+      if sign_code == minus or sign_code == 43:
+        below := sign_code == minus
+        digits_at := sign_at + 1
+    let exp_len = text_length - digits_at
+    if exp_len == 0 or exp_len > 9:
       return $Nothing
+    let written: U32 = 0
+    for i in digits_at .. text_length:
+      let code = text.at i
+      if not (digit code):
+        return $Nothing
+      written := self * 10 + (code - 48)
     shift := U32.to_f32 written
     if below:
       shift := 0.0 - self

@@ -164,7 +164,12 @@ Updating a scalar field directly on an `own` nominal wrapper that also holds
 when returning the wrapper; destructure the wrapper, update the local, and
 reconstruct it on return. Mutating fields on a local copy of a boxed (>16-word)
 struct allocates a fresh boxed copy, whereas mutating `output[i].field := v`
-writes directly into the array slot. `KnownClosure` currently specializes bare
+writes directly into the array slot; likewise, avoid binding >16-word view
+elements into locals (`let entry = nodes[i]`) or copying them with per-element
+`@storage.push` when `@storage.extend` plus direct `output[i].field` reads and
+in-place field patches can be used instead. Keep `#for` unrolling for small,
+straight-line bodies — unrolling large multi-branch loops (such as a full radix
+scatter pass) inflates Wasm locals and can cause host register spills. `KnownClosure` currently specializes bare
 top-level function references passed directly to a callee, not record-field
 functions (such as `map.u32.equal`) or function parameters forwarded through
 intermediate helpers; hoist curried calls (`let eq = equal a`) out of hot loops

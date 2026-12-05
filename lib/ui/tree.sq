@@ -418,24 +418,23 @@ func settlement_visibility (nodes: &[StoredNode]) : (U32, U32, #[U32]) =>
     if nodes[index].modal:
       let at = index
       for depth in 0 .. 64:
-        let ancestor = nodes[at]
-        if ancestor.hidden or ancestor.disabled:
+        if nodes[at].hidden or nodes[at].disabled:
           break
-        if ancestor.parent == 0:
+        let anc_parent = nodes[at].parent
+        if anc_parent == 0:
           modal := index + 1
           modal_depth := depth
           break
-        at := ancestor.parent - 1
+        at := anc_parent - 1
       if modal != 0:
         break
   let flags = @array.fill count 256
   let first = if modal > 0 then modal - 1 else 0
   for i in first .. count:
-    let node = nodes[i]
-    let parent = node.parent
+    let parent = nodes[i].parent
     let depth = 1
-    let hidden = node.hidden
-    let available = not hidden and not node.disabled
+    let hidden = nodes[i].hidden
+    let available = not hidden and not nodes[i].disabled
     if modal != 0 and i == first:
       depth := modal_depth + 1
     else:
@@ -462,12 +461,11 @@ func generic_visibility (nodes: &[StoredNode]) : (U32, #[U32]) =>
   let hidden_bit: U32 = 256
   let modal = 0
   for index in 0 .. count:
-    let entry = nodes[index]
     let p = parents[index]
     let depth: U32 = 0
-    let available = not entry.hidden and not entry.disabled
-    let hidden = entry.hidden
-    if entry.parent != 0:
+    let hidden = nodes[index].hidden
+    let available = not hidden and not nodes[index].disabled
+    if nodes[index].parent != 0:
       if p < index and (visibility[p] & 127) < 63:
         let inherited = visibility[p]
         depth := (inherited & 127) + 1
@@ -478,8 +476,8 @@ func generic_visibility (nodes: &[StoredNode]) : (U32, #[U32]) =>
         available := available_at nodes parents index
         hidden := hidden_at nodes parents index
     visibility[index] := depth | (if available then available_bit else 0) | (if hidden then hidden_bit else 0)
-    if entry.modal and available:
-      modal := entry.id
+    if nodes[index].modal and available:
+      modal := nodes[index].id
   // After inheritance, reuse the depth bits for the remaining modal walk.
   // Zero means outside, 64 is the modal itself, 1 its furthest visible child.
   if modal != 0:
@@ -511,15 +509,17 @@ func generic_visibility (nodes: &[StoredNode]) : (U32, #[U32]) =>
 func snapshot_stops (nodes: &[StoredNode]) -> (stops: own #[Stop]) : #[Stop] =>
   let common = min nodes.length stops.length
   for index in 0 .. common:
-    let entry = nodes[index]
+    let nid = nodes[index].id
+    let nparent = nodes[index].parent
+    let nrole = nodes[index].role
+    let nactions = nodes[index].actions
     let old = stops[index]
-    if old.id != entry.id or old.parent != entry.parent or old.role != entry.role or old.actions != entry.actions:
-      stops[index] := {id: entry.id, parent: entry.parent, role: entry.role, actions: entry.actions}
+    if old.id != nid or old.parent != nparent or old.role != nrole or old.actions != nactions:
+      stops[index] := {id: nid, parent: nparent, role: nrole, actions: nactions}
   if nodes.length > common:
     stops := @storage.reserve self (nodes.length - common)
     for index in common .. nodes.length:
-      let entry = nodes[index]
-      stops := @storage.push self {id: entry.id, parent: entry.parent, role: entry.role, actions: entry.actions}
+      stops := @storage.push self {id: nodes[index].id, parent: nodes[index].parent, role: nodes[index].role, actions: nodes[index].actions}
   if stops.length > nodes.length:
     stops := @storage.truncate self nodes.length
   return stops
@@ -550,13 +550,13 @@ pub func settle (nodes: &[StoredNode]) -> (held: own Focus) -> (output: own #[St
   let previous = held.state[0].node
   let present = false
   for index in first .. count:
-    let entry = nodes[index]
-    if entry.id != 0 and entry.focusable and (modal == 0 or (visibility[index] & 127) != 0) and (visibility[index] & available_bit) != 0:
-      held.reached := @storage.push self entry.id
-      if entry.id == previous:
+    let id = nodes[index].id
+    if id != 0 and nodes[index].focusable and (modal == 0 or (visibility[index] & 127) != 0) and (visibility[index] & available_bit) != 0:
+      held.reached := @storage.push self id
+      if id == previous:
         present := true
-      if stop entry:
-        held.order := @storage.push self entry.id
+      if nodes[index].role != vocabulary.role_tab or nodes[index].selected != vocabulary.state_false:
+        held.order := @storage.push self id
   let node = 0
   if present:
     node := previous
@@ -564,25 +564,45 @@ pub func settle (nodes: &[StoredNode]) -> (held: own Focus) -> (output: own #[St
     if modal != 0 and held.order.length > 0:
       node := held.order[0]
   let common = min output.length count
-  if count > common:
-    output := @storage.reserve self (count - common)
-  for index in 0 .. count:
-    let entry = nodes[index]
-    let focused = node != 0 and entry.id == node
-    let hidden = (visibility[index] & hidden_bit) != 0 or (modal != 0 and (visibility[index] & 127) == 0)
-    let parent = if entry.id == modal and modal != 0 then 0 else entry.parent
-    if index < common:
-      output[index] := entry
-    else:
-      output := @storage.push self entry
-    if entry.parent != parent:
-      output[index].parent := parent
-    if not (same entry.focused focused):
-      output[index].focused := focused
-    if not (same entry.hidden hidden):
-      output[index].hidden := hidden
-    if (entry.actions & routing) != 0:
-      output[index].actions := entry.actions & semantic
+  if common == 0:
+    output := @storage.extend self nodes
+    for index in 0 .. count:
+      let id = output[index].id
+      let orig_parent = output[index].parent
+      let focused = node != 0 and id == node
+      let hidden = (visibility[index] & hidden_bit) != 0 or (modal != 0 and (visibility[index] & 127) == 0)
+      let parent = if id == modal and modal != 0 then 0 else orig_parent
+      if orig_parent != parent:
+        output[index].parent := parent
+      if not (same output[index].focused focused):
+        output[index].focused := focused
+      if not (same output[index].hidden hidden):
+        output[index].hidden := hidden
+      let actions = output[index].actions
+      if (actions & routing) != 0:
+        output[index].actions := actions & semantic
+  else:
+    if count > common:
+      output := @storage.reserve self (count - common)
+    for index in 0 .. count:
+      let id = nodes[index].id
+      let orig_parent = nodes[index].parent
+      let focused = node != 0 and id == node
+      let hidden = (visibility[index] & hidden_bit) != 0 or (modal != 0 and (visibility[index] & 127) == 0)
+      let parent = if id == modal and modal != 0 then 0 else orig_parent
+      if index < common:
+        output[index] := nodes[index]
+      else:
+        output := @storage.push self nodes[index]
+      if orig_parent != parent:
+        output[index].parent := parent
+      if not (same output[index].focused focused):
+        output[index].focused := focused
+      if not (same output[index].hidden hidden):
+        output[index].hidden := hidden
+      let actions = output[index].actions
+      if (actions & routing) != 0:
+        output[index].actions := actions & semantic
   if output.length > count:
     output := @storage.truncate self count
   held.state[0].node := node
@@ -898,9 +918,8 @@ func mark_inside (topology: Topology) -> (nodes: &[StoredNode]) -> (modal: U32) 
       inside := @storage.truncate self n
   for i in topology.order:
     if topology.depth[i] != 0:
-      let node = nodes[i]
       let parent = topology.parents[i]
-      inside[i] := node.id == modal or (parent < n and inside[parent])
+      inside[i] := nodes[i].id == modal or (parent < n and inside[parent])
   return inside
 pub func selection (prepared: own Prepared) -> (nodes: &[StoredNode]) -> (fresh: Bool) : Prepared =>
   let modal = 0
@@ -912,11 +931,11 @@ pub func selection (prepared: own Prepared) -> (nodes: &[StoredNode]) -> (fresh:
   prepared.order := @storage.truncate self 0
   prepared.reached := @storage.truncate self 0
   for i in 0 .. nodes.length:
-    let node = nodes[i]
-    if node.id != 0 and node.focusable and prepared.inside[i] and prepared.available[i]:
-      prepared.reached := @storage.push self node.id
-      if stop node:
-        prepared.order := @storage.push self node.id
+    let id = nodes[i].id
+    if id != 0 and nodes[i].focusable and prepared.inside[i] and prepared.available[i]:
+      prepared.reached := @storage.push self id
+      if nodes[i].role != vocabulary.role_tab or nodes[i].selected != vocabulary.state_false:
+        prepared.order := @storage.push self id
   prepared.topology.modal := modal
   return prepared
 pub func prepare (revision: U32) -> (nodes: &[StoredNode]) -> (prepared: own Prepared) : Prepared =>
@@ -930,21 +949,29 @@ pub func prepare (revision: U32) -> (nodes: &[StoredNode]) -> (prepared: own Pre
   prepared.hidden := @storage.reserve self n
   prepared.available := @storage.reserve self n
   prepared.stops := @storage.reserve self n
-  for node in nodes:
-    prepared.authored := @storage.push self (properties node)
+  for i in 0 .. n:
+    let id = nodes[i].id
+    let parent = nodes[i].parent
+    let role = nodes[i].role
+    let actions = nodes[i].actions
+    prepared.authored := @storage.push self ($Authored {
+      id, parent, focusable: nodes[i].focusable, hidden: nodes[i].hidden, disabled: nodes[i].disabled,
+      modal: nodes[i].modal, selected: nodes[i].selected, role, actions,
+    })
     prepared.hidden := @storage.push self true
     prepared.available := @storage.push self false
-    prepared.stops := @storage.push self {id: node.id, parent: node.parent, role: node.role, actions: node.actions}
+    prepared.stops := @storage.push self {id, parent, role, actions}
   let order_len = prepared.topology.order.length
   for k in 0 .. order_len:
     let i = prepared.topology.order[k]
     let hide = true
     let ready = false
     if prepared.topology.depth[i] != 0:
-      let node = nodes[i]
+      let n_hidden = nodes[i].hidden
+      let n_parent = nodes[i].parent
       let parent = prepared.topology.parents[i]
-      hide := node.hidden or (node.parent != 0 and prepared.hidden[parent])
-      ready := not (node.hidden or node.disabled) and (node.parent == 0 or prepared.available[parent])
+      hide := n_hidden or (n_parent != 0 and prepared.hidden[parent])
+      ready := not (n_hidden or nodes[i].disabled) and (n_parent == 0 or prepared.available[parent])
     prepared.hidden[i] := hide
     prepared.available[i] := ready
   return selection prepared nodes true
@@ -1047,39 +1074,61 @@ func resolve_rows (prepared: Prepared) -> (nodes: &[StoredNode]) -> (fresh: Bool
     if modal != 0 and prepared.order.length > 0:
       node := prepared.order[0]
   let common = min output.length n
-  if n > common:
-    output := @storage.reserve self (n - common)
   let authored = prepared.authored
   let prep_hidden = prepared.hidden
   let prep_inside = prepared.inside
-  let cursor: U32 = 0
-  for i in 0 .. n:
-    let entry = nodes[i]
-    let old = authored[i]
-    if entry.id != old.id or entry.parent != old.parent:
-      return @panic "UI topology changed without a new revision"
-    let focused = node != 0 and entry.id == node
-    let hidden = prep_hidden[i] or not prep_inside[i]
-    let parent = if entry.id == modal and modal != 0 then 0 else entry.parent
-    if not fresh:
-      if cursor < dirty.length and dirty[cursor] == i:
-        cursor := self + 1
+  if fresh and common == 0:
+    output := @storage.extend self nodes
+    for i in 0 .. n:
+      let id = output[i].id
+      let orig_parent = output[i].parent
+      let old = authored[i]
+      if id != old.id or orig_parent != old.parent:
+        return @panic "UI topology changed without a new revision"
+      let focused = node != 0 and id == node
+      let hidden = prep_hidden[i] or not prep_inside[i]
+      let parent = if id == modal and modal != 0 then 0 else orig_parent
+      if orig_parent != parent:
+        output[i].parent := parent
+      if not (same output[i].focused focused):
+        output[i].focused := focused
+      if not (same output[i].hidden hidden):
+        output[i].hidden := hidden
+      let actions = output[i].actions
+      if (actions & routing_flags) != 0:
+        output[i].actions := actions & semantic_actions
+  else:
+    if n > common:
+      output := @storage.reserve self (n - common)
+    let cursor: U32 = 0
+    for i in 0 .. n:
+      let id = nodes[i].id
+      let orig_parent = nodes[i].parent
+      let old = authored[i]
+      if id != old.id or orig_parent != old.parent:
+        return @panic "UI topology changed without a new revision"
+      let focused = node != 0 and id == node
+      let hidden = prep_hidden[i] or not prep_inside[i]
+      let parent = if id == modal and modal != 0 then 0 else orig_parent
+      if not fresh:
+        if cursor < dirty.length and dirty[cursor] == i:
+          cursor := self + 1
+        else:
+          if output[i].parent == parent and same output[i].focused focused and same output[i].hidden hidden:
+            continue
+      if i < common:
+        output[i] := nodes[i]
       else:
-        let published = output[i]
-        if published.parent == parent and same published.focused focused and same published.hidden hidden:
-          continue
-    if i < common:
-      output[i] := entry
-    else:
-      output := @storage.push self entry
-    if entry.parent != parent:
-      output[i].parent := parent
-    if not (same entry.focused focused):
-      output[i].focused := focused
-    if not (same entry.hidden hidden):
-      output[i].hidden := hidden
-    if (entry.actions & routing_flags) != 0:
-      output[i].actions := entry.actions & semantic_actions
+        output := @storage.push self nodes[i]
+      if orig_parent != parent:
+        output[i].parent := parent
+      if not (same output[i].focused focused):
+        output[i].focused := focused
+      if not (same output[i].hidden hidden):
+        output[i].hidden := hidden
+      let actions = output[i].actions
+      if (actions & routing_flags) != 0:
+        output[i].actions := actions & semantic_actions
   if output.length > n:
     output := @storage.truncate self n
   held.nodes := replace prepared.stops self
@@ -1100,14 +1149,11 @@ pub func store_text codes -> (labels: own #[U32]) : (Span, #[U32]) =>
   return ($Span { start, count }, labels)
 pub func store_node (node: Node) -> (labels: own #[U32]) : (StoredNode, #[U32]) =>
   let name = $Span {start: labels.length, count: node.name.length}
-  for code in node.name:
-    labels := @storage.push self code
+  labels := @storage.extend self node.name
   let description = $Span {start: labels.length, count: node.description.length}
-  for code in node.description:
-    labels := @storage.push self code
+  labels := @storage.extend self node.description
   let value_text = $Span {start: labels.length, count: node.value_text.length}
-  for code in node.value_text:
-    labels := @storage.push self code
+  labels := @storage.extend self node.value_text
   return ($StoredNode {
     id: node.id, parent: node.parent, role: node.role,
     name, description, value_text,
