@@ -20,6 +20,7 @@ pub func writer () : Writer => $Writer {sections: #[], payload: #[]}
 pub func require valid => if valid then () else @panic "invalid word-native state"
 pub func append words -> (destination: own #[U32]) : #[U32] =>
   let count: U32 = words.length
+  destination := @storage.reserve self count
   for index in 0 .. count:
     destination := @storage.push self (words.at index)
   return destination
@@ -42,18 +43,22 @@ pub func frame (marker: U32) -> (schema: U32) -> (w: Writer) -> (destination: ow
   let payload = w.payload
   let section_count: U32 = sections.length
   let payload_count: U32 = payload.length
+  let total: U32 = 3 + section_count * 3
+  for index in 0 .. section_count:
+    let section = sections[index]
+    require (section.start <= payload_count and section.count <= payload_count - section.start)
+    total := self + section.count
   destination := @storage.truncate self 0
+  destination := @storage.reserve self total
   destination := @storage.push self marker
   destination := @storage.push self schema
   destination := @storage.push self section_count
   for index in 0 .. section_count:
     let section = sections[index]
-    require (section.start <= payload_count and section.count <= payload_count - section.start)
     destination := @storage.push self section.key
     destination := @storage.push self section.version
     destination := @storage.push self section.count
-    for i in 0 .. section.count:
-      destination := @storage.push self payload[section.start + i]
+    destination := @storage.extend self (&payload[section.start..section.start + section.count])
   return destination
 pub func split (marker: U32) -> (schema: U32) -> words -> (sections: own #[Section]) : #[Section] =>
   let length: U32 = words.length
@@ -83,12 +88,14 @@ pub func decoded codec -> words =>
     return @panic "invalid word-native value"
   return value
 pub func write_alive alive -> (w: own Writer) : Writer =>
+  require (not (Maybe.is_some (find 0 w.sections)))
   let n: U32 = alive.length
-  let flags = @array.fill n 0
+  let start = w.payload.length
+  w.payload := @storage.reserve self n
   for i in 0 .. n:
-    if alive.at i:
-      flags[i] := 1
-  return append_section 0 1 flags w
+    w.payload := @storage.push self (if alive.at i then 1 else 0)
+  w.sections := @storage.push self ($Section {key: 0, version: 1, start, count: n})
+  return w
 pub func restore_alive sections -> words -> (alive: own ecs.Entities) -> (meta: own ecs.Metadata) : (ecs.Entities, ecs.Metadata, persist.Outcome) =>
   let $Just section = find 0 sections else:
     return @panic "missing word-native entities"
@@ -143,8 +150,7 @@ pub func append_column codec -> pool -> (output: own #[U32]) : #[U32] =>
       let words = codec.encode value
       output := @storage.push self i
       output := @storage.push self words.length
-      for k in 0 .. words.length:
-        output := @storage.push self words[k]
+      output := @storage.extend self words
   output[start + 1] := count
   return output
 pub func write_component codec -> pool -> (w: own Writer) : Writer =>

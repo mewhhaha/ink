@@ -60,26 +60,16 @@ pub func sources (equal_target: t -> t -> Bool) -> (target: t) -> (edges: Relati
   let rows = edges.rows
   let targets = edges.targets
   if targets.length == rows.length:
-    let i: U32 = 0
-    for selected in targets:
-      if equal selected:
+    for i in 0 .. targets.length:
+      if equal targets[i]:
         if let $Just (source, _) = rows[i].item:
           found := @storage.push self source
-      i := self + 1
   else:
     for row in rows:
       if let $Just (source, selected) = row.item:
         if equal selected:
           found := @storage.push self source
   return found
-
-// Group dense rows to amortize Wasm loop bookkeeping. Each match is reduced
-// before the next predicate runs, including when callbacks have effects.
-func fold_at equal -> reduce -> state -> (at: U32) -> (targets: #[t]) -> (rows: #[map.Entry [s, t]]) =>
-  if equal targets[at]:
-    if let $Just (source, _) = rows[at].item:
-      return reduce state source
-  return state
 
 pub func fold_sources equal_target -> reduce -> initial -> target -> (edges: Relations [s, t]) =>
   let result = initial
@@ -88,20 +78,17 @@ pub func fold_sources equal_target -> reduce -> initial -> target -> (edges: Rel
   let targets = edges.targets
   if targets.length == rows.length:
     let n = targets.length
-    let limit = n - n % 8
-    let i: U32 = 0
-    for 0 .. n / 8:
-      result := fold_at equal reduce self i targets rows
-      result := fold_at equal reduce self (i + 1) targets rows
-      result := fold_at equal reduce self (i + 2) targets rows
-      result := fold_at equal reduce self (i + 3) targets rows
-      result := fold_at equal reduce self (i + 4) targets rows
-      result := fold_at equal reduce self (i + 5) targets rows
-      result := fold_at equal reduce self (i + 6) targets rows
-      result := fold_at equal reduce self (i + 7) targets rows
-      i := self + 8
-    for at in limit .. n:
-      result := fold_at equal reduce self at targets rows
+    let groups = n >> 3
+    for group in 0 .. groups:
+      let base = group << 3
+      #for k in 0..8:
+        if equal targets[base + k]:
+          if let $Just (source, _) = rows[base + k].item:
+            result := reduce self source
+    for at in (groups << 3) .. n:
+      if equal targets[at]:
+        if let $Just (source, _) = rows[at].item:
+          result := reduce self source
   else:
     for row in rows:
       if let $Just (source, selected) = row.item:
@@ -156,11 +143,8 @@ pub func remove_target source_policy -> equal_target -> target -> (edges: own Re
   if removed == 0:
     return $Relations {rows, buckets, targets}
   let kept = buckets[0] - removed
-  let capacity: U32 = buckets.length - 2
-  for 0 .. 28:
-    if capacity <= 16 or kept > capacity / 4:
-      break
-    capacity := self >> 1
+  let old_cap: U32 = buckets.length - 2
+  let capacity: U32 = if kept <= 8 then 16 else if kept >= 0x40000000 then old_cap else min old_cap (1 << (31 - U32.leading_zeros (kept * 4 - 1)))
   let forward = map.rehash capacity ($map.Map {rows, buckets})
   targets := @storage.truncate self 0
   targets := @storage.reserve self forward.rows.length

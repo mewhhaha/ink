@@ -37,8 +37,26 @@ pub func request (requests: own Requests) -> wanted: Requests =>
 pub func clear_requests (requests: own Requests): Requests =>
   requests[0] := 0
   return requests
+const zero_f32_64: #[F32] = #run (@array.fill 64 0.0)
+const zero_f32_16: #[F32] = #run (@array.fill 16 0.0)
+const zero_f32_4: #[F32] = #run (@array.fill 4 0.0)
+
+func extend_zero_f32 (count: U32) -> (out: own #[F32]) : #[F32] =>
+  for 0 .. (count >> 6):
+    out := @storage.extend self zero_f32_64
+  let rem = count & 63
+  for 0 .. (rem >> 4):
+    out := @storage.extend self zero_f32_16
+  rem := self & 15
+  for 0 .. (rem >> 2):
+    out := @storage.extend self zero_f32_4
+  for 0 .. (rem & 3):
+    out := @storage.push self 0.0
+  return out
+
 pub func append values -> (destination: own #[F32]) : #[F32] =>
-  let count = values.length
+  let count: U32 = values.length
+  destination := @storage.reserve self count
   for i in 0 .. count:
     destination := @storage.push self (values.at (i))
   return destination
@@ -70,14 +88,23 @@ pub func frame_sections (marker: F32) -> (schema: U32) -> (w: Writer) -> (destin
   let section_count: U32 = sections.length
   let payload_count: U32 = payload.length
   lanes.require (schema <= lanes.max_integer and section_count <= lanes.max_integer)
-  destination := @storage.truncate self 0
-  destination := append #[marker, U32.to_f32 schema, U32.to_f32 section_count] self
+  let total: U32 = 3 + section_count * 4
   for index in 0 .. section_count:
     let section = sections[index]
     lanes.require (section.start <= payload_count and section.count <= payload_count - section.start)
-    destination := append #[U32.to_f32 section.key, U32.to_f32 section.version, U32.to_f32 section.width, U32.to_f32 section.count] self
-    for lane in &payload[section.start..section.start + section.count]:
-      destination := @storage.push self lane
+    total := self + section.count
+  destination := @storage.truncate self 0
+  destination := @storage.reserve self total
+  destination := @storage.push self marker
+  destination := @storage.push self (U32.to_f32 schema)
+  destination := @storage.push self (U32.to_f32 section_count)
+  for index in 0 .. section_count:
+    let section = sections[index]
+    destination := @storage.push self (U32.to_f32 section.key)
+    destination := @storage.push self (U32.to_f32 section.version)
+    destination := @storage.push self (U32.to_f32 section.width)
+    destination := @storage.push self (U32.to_f32 section.count)
+    destination := @storage.extend self (&payload[section.start..section.start + section.count])
   return destination
 // Rows refer to the input packet by offset. The complete outer framing and
 // duplicate keys are checked before invoking any application decoder.
@@ -98,7 +125,11 @@ pub func parse_sections marker -> schema -> values -> (sections: own #[Section])
     let start = offset + 4
     lanes.require (count <= value_count - start)
     lanes.require (not (Maybe.is_some (find key sections)))
-    for i in 0 .. count:
+    let exponent = (0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000)
+    for group in 0 .. count / 4:
+      let bits = @simd.f32x4.bits (@simd.load values (start + group * 4))
+      lanes.require (not (@simd.u32x4.any_true (@simd.u32x4.eq (@simd.u32x4.bit_and bits exponent) exponent)))
+    for i in count / 4 * 4 .. count:
       lanes.require (is_finite (values.at (start + i)))
     sections := @storage.push self ($Section {key, version, width, start, count})
     offset := start + count
@@ -117,8 +148,14 @@ pub func encode_report outcomes -> (destination: own #[F32]) : #[F32] =>
   for outcome in outcomes:
     destination := append #[U32.to_f32 outcome.key, fate_code outcome.fate, U32.to_f32 outcome.saved, U32.to_f32 outcome.version] self
   return destination
-pub func write_alive (alive: ecs.Entities) -> (w: own Writer) : Writer => return
-  append_section 0 1 0 (array.generate alive.length (func i => lanes.bit (alive.at (i)))) w
+pub func write_alive (alive: ecs.Entities) -> (w: own Writer) : Writer =>
+  let count = alive.length
+  let start = section_start 0 1 0 count w.sections w.payload
+  w.payload := @storage.reserve self count
+  for i in 0 .. count:
+    w.payload := @storage.push self (lanes.bit (alive.at i))
+  w.sections := @storage.push self ($Section {key: 0, version: 1, width: 0, start, count})
+  return w
 pub func restore_alive sections -> values -> (alive: own ecs.Entities) -> (meta: own ecs.Metadata) : (ecs.Entities, ecs.Metadata, Outcome) =>
   let $Just section = find 0 sections else:
     return @panic "missing saved entities"
@@ -161,6 +198,7 @@ pub func restore_resource codec -> initial -> (owner: own #[a]) -> sections -> v
 pub func append_pool codec -> (width: U32) -> (count: U32) -> pool -> (destination: own #[F32]) : #[F32] =>
   let length: U32 = pool.length
   let encode: a -> #[F32] = codec.encode
+  destination := @storage.reserve self (count * (width + 1))
   for id in 0 .. count:
     let value = if id < length then pool.at id else $Nothing
     if let $Just value = value:
@@ -168,14 +206,11 @@ pub func append_pool codec -> (width: U32) -> (count: U32) -> pool -> (destinati
       lanes.require (encoded.length == width)
       destination := @storage.push self 1.0
       if finite_row encoded:
-        for lane in encoded:
-          destination := @storage.push self lane
+        destination := @storage.extend self encoded
       else:
         destination := append_checked encoded self
     else:
-      destination := @storage.push self 0.0
-      for 0 .. width:
-        destination := @storage.push self 0.0
+      destination := extend_zero_f32 (width + 1) self
   return destination
 // Check four IEEE exponent fields at a time, then copy a contiguous row.
 // The scalar error path preserves the prefix written before a malformed lane.
@@ -296,7 +331,9 @@ pub func decode_component_rows_using read_current -> codec -> (width: U32) -> al
     lanes.require (section.count % stride == 0 and section.count / stride <= alive_count)
     if section.version == version:
       lanes.require (section.width == width)
-    for id in 0 .. section.count / stride:
+    let row_count = section.count / stride
+    decoded := @storage.reserve self row_count
+    for id in 0 .. row_count:
       let start: U32 = section.start + id * stride
       let present = lanes.flag (values.at start)
       let decoded_row: Maybe a = $Nothing
@@ -474,14 +511,14 @@ pub func append_packet_section (key: U32) -> (version: U32) -> (width: U32) -> (
 pub func append_bridge_pool (codec: word_codec.Persistence a) -> (capacity: U32) -> (count: U32) -> pool -> (out: own #[F32]) : #[F32] =>
   let width = bridge_width capacity
   let length: U32 = pool.length
+  out := @storage.reserve self (count * (width + 1))
   for id in 0 .. count:
     let row = if id < length then pool.at id else $Nothing
     if let $Just value = row:
       out := @storage.push self 1.0
       out := word_codec.append_packed capacity (codec.encode value) self
     else:
-      for 0 .. width + 1:
-        out := @storage.push self 0.0
+      out := extend_zero_f32 (width + 1) self
   return out
 
 pub func append_bridge_snapshot (codec: word_codec.Persistence a) -> (capacity: U32) -> (count: U32) -> current -> previous -> (sections: own #[Section]) -> (out: own #[F32]) : (#[Section], #[F32]) =>
