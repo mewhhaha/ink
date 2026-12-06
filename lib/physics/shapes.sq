@@ -1153,6 +1153,25 @@ func safe_unit_or (x: F32) -> (y: F32) -> (z: F32) -> (fx: F32) -> (fy: F32) -> 
       return (sx / sl, sy / sl, sz / sl)
   return (fx, fy, fz)
 
+func copy_stored_or_box (pool: &[a]) -> (box_vals: &[a]) -> (span: Span) : #[a] =>
+  let src = if span.start == box_topology then &box_vals[0..span.count] else span_view pool span
+  return @storage.extend (@storage.with_capacity span.count) src
+
+func pack_placed_poly (geometry: own Geometry) -> (center: Vec3) -> (verts: &[Point3]) -> (centers: &[Point3]) -> (dirs: &[Point3]) -> (planes: &[Plane4]) -> (rings_src: &[Ring]) -> (ring_indices_src: &[U32]) -> (ea_src: &[U32]) -> (eb_src: &[U32]) : (StoredPoly, Geometry) =>
+  let $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes } = geometry
+  let (verts_span, points) = pack_span points verts
+  let (centers_span, points) = pack_span points centers
+  let (dirs_span, points) = pack_span points dirs
+  let (planes_span, g_planes) = pack_span g_planes planes
+  let (rings_span, rings) = pack_span rings rings_src
+  let (ring_indices_span, indices) = pack_span indices ring_indices_src
+  let (ea_span, indices) = pack_span indices ea_src
+  let (eb_span, indices) = pack_span indices eb_src
+  return ($StoredPoly {
+    center, verts: verts_span, planes: planes_span, rings: rings_span, ring_indices: ring_indices_span,
+    centers: centers_span, ea: ea_span, eb: eb_span, dirs: dirs_span,
+  }, $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes })
+
 pub func poly_place (geometry: own Geometry) -> (poly: Poly) -> (position: Vec3) -> (rotation: Quat) -> (scale: Vec3) : (StoredPoly, Geometry) =>
   let $Quat { x: qx, y: qy, z: qz, w: qw } = safe_place_quat rotation
   let sx = if is_finite scale.x then scale.x else 0.0
@@ -1193,23 +1212,12 @@ pub func poly_place (geometry: own Geometry) -> (poly: Poly) -> (position: Vec3)
   let rcx = ox + cx
   let rcy = oy + cy
   let rcz = oz + cz
-  let $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes } = geometry
-  let (verts_span, points) = pack_span points (&verts[0..verts.length])
-  let (centers_span, points) = pack_span points (&centers[0..centers.length])
-  let (dirs_span, points) = pack_span points (&dirs[0..dirs.length])
-  let (planes_span, g_planes) = pack_span g_planes (&planes[0..planes.length])
-  let (rings_span, rings) = pack_span rings poly.rings
-  let (ring_indices_span, indices) = pack_span indices poly.ring_indices
-  let (ea_span, indices) = pack_span indices poly.ea
-  let (eb_span, indices) = pack_span indices poly.eb
-  return ($StoredPoly { center: $Vec3 {
-      x: if is_finite rcx then rcx else ox,
-      y: if is_finite rcy then rcy else oy,
-      z: if is_finite rcz then rcz else oz,
-    },
-    verts: verts_span, planes: planes_span, rings: rings_span, ring_indices: ring_indices_span,
-    centers: centers_span, ea: ea_span, eb: eb_span, dirs: dirs_span },
-    $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes })
+  let placed_center = $Vec3 {
+    x: if is_finite rcx then rcx else ox,
+    y: if is_finite rcy then rcy else oy,
+    z: if is_finite rcz then rcz else oz,
+  }
+  return pack_placed_poly geometry placed_center (&verts[0..verts.length]) (&centers[0..centers.length]) (&dirs[0..dirs.length]) (&planes[0..planes.length]) poly.rings poly.ring_indices poly.ea poly.eb
 
 // Place a StoredPoly that already resides in `geometry`, copying out its views
 // before appending the transformed geometry.
@@ -1237,14 +1245,8 @@ pub func poly_place_stored (geometry: own Geometry) -> (stored: StoredPoly) -> (
   let ix = if abs sx > 1.0e-12 then 1.0 / sx else 0.0
   let iy = if abs sy > 1.0e-12 then 1.0 / sy else 0.0
   let iz = if abs sz > 1.0e-12 then 1.0 / sz else 0.0
-  let rings_arr: #[Ring] = #[]
-  for i in 0 .. stored.rings.count:
-    let item = if stored.rings.start == box_topology then box_rings[i] else geometry.rings[stored.rings.start + i]
-    rings_arr := @storage.push self item
-  let ring_idx_arr: #[U32] = #[]
-  for i in 0 .. stored.ring_indices.count:
-    let item = if stored.ring_indices.start == box_topology then box_ring_indices[i] else geometry.indices[stored.ring_indices.start + i]
-    ring_idx_arr := @storage.push self item
+  let rings_arr = copy_stored_or_box (&geometry.rings[0..geometry.rings.length]) (&box_rings[0..6]) stored.rings
+  let ring_idx_arr = copy_stored_or_box (&geometry.indices[0..geometry.indices.length]) (&box_ring_indices[0..24]) stored.ring_indices
   let planes: #[Plane4] = #[]
   for i in 0 .. stored.planes.count:
     let p = geometry.planes[stored.planes.start + i]
@@ -1262,29 +1264,11 @@ pub func poly_place_stored (geometry: own Geometry) -> (stored: StoredPoly) -> (
     let (x, y, z) = math.rotate_parts qx qy qz qw (d.x * sx) (d.y * sy) (d.z * sz)
     let (dx, dy, dz) = safe_unit_or x y z 0.0 0.0 0.0
     dirs := @storage.push self { x: dx, y: dy, z: dz }
-  let ea_arr: #[U32] = #[]
-  for i in 0 .. stored.ea.count:
-    let item = if stored.ea.start == box_topology then box_edge_a[i] else geometry.indices[stored.ea.start + i]
-    ea_arr := @storage.push self item
-  let eb_arr: #[U32] = #[]
-  for i in 0 .. stored.eb.count:
-    let item = if stored.eb.start == box_topology then box_edge_b[i] else geometry.indices[stored.eb.start + i]
-    eb_arr := @storage.push self item
+  let ea_arr = copy_stored_or_box (&geometry.indices[0..geometry.indices.length]) (&box_edge_a[0..12]) stored.ea
+  let eb_arr = copy_stored_or_box (&geometry.indices[0..geometry.indices.length]) (&box_edge_b[0..12]) stored.eb
   let c = stored.center
   let (cx, cy, cz) = math.rotate_parts qx qy qz qw (c.x * sx) (c.y * sy) (c.z * sz)
-  let $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes } = geometry
-  let (verts_span, points) = pack_span points (&verts[0..verts.length])
-  let (centers_span, points) = pack_span points (&centers[0..centers.length])
-  let (dirs_span, points) = pack_span points (&dirs[0..dirs.length])
-  let (planes_span, g_planes) = pack_span g_planes (&planes[0..planes.length])
-  let (rings_span, rings) = pack_span rings (&rings_arr[0..rings_arr.length])
-  let (ring_indices_span, indices) = pack_span indices (&ring_idx_arr[0..ring_idx_arr.length])
-  let (ea_span, indices) = pack_span indices (&ea_arr[0..ea_arr.length])
-  let (eb_span, indices) = pack_span indices (&eb_arr[0..eb_arr.length])
-  return ($StoredPoly { center: $Vec3 { x: ox + cx, y: oy + cy, z: oz + cz },
-    verts: verts_span, planes: planes_span, rings: rings_span, ring_indices: ring_indices_span,
-    centers: centers_span, ea: ea_span, eb: eb_span, dirs: dirs_span },
-    $Geometry { points, planes: g_planes, rings, indices, heights, source_planes, hulls, heightfields, meshes })
+  return pack_placed_poly geometry ($Vec3 { x: ox + cx, y: oy + cy, z: oz + cz }) (&verts[0..verts.length]) (&centers[0..centers.length]) (&dirs[0..dirs.length]) (&planes[0..planes.length]) (&rings_arr[0..rings_arr.length]) (&ring_idx_arr[0..ring_idx_arr.length]) (&ea_arr[0..ea_arr.length]) (&eb_arr[0..eb_arr.length])
 
 // Bounds ----------------------------------------------------------------------
 

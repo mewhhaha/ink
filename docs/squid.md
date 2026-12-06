@@ -206,7 +206,10 @@ type with `&[T]` rather than auto-borrowing `#[T]`; bind `let buf: #[T] = ...`
 first so auto-borrow applies cleanly. Even with `@[inline]`, functions whose
 return type exceeds `box_words` (16 words) or multi-loop helpers taking a
 freshly built `#[T]` are not scalarized away and can inhibit stack/escape
-optimizations in hot builders.
+optimizations in hot builders. Hoist mutable fixed-size `#[N; T]` scratch
+arrays outside large `for` loops and overwrite their lanes in place rather than
+constructing fresh `#[...]` literals per iteration (which allocates against the
+bounded invocation stack and can trap in `runtime.open_array`).
 
 ## Math, transforms and time
 
