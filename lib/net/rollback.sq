@@ -298,19 +298,29 @@ func packet_span (s: Rollback) -> (to: U32) : (U32, U32, U32) =>
 func write_packet (out: own #[U32]) -> (prefix: U32) -> (s: Rollback) -> (to: U32) -> (latency: U32) -> (start: U32) -> (count: U32) -> (total: U32) : #[U32] =>
   let config = s.config
   let lanes = config.lanes
+  let advantage = advantage_word s to latency
   out[0] := packet_magic
   out[1] := version
   out[2] := config.players
   out[3] := lanes
   out[4] := config.local
   out[5] := s.current
-  out[6] := advantage_word s to latency
+  out[6] := advantage
   out[7] := s.report_frame
   out[8] := s.report_sum
   out[9] := start
   out[10] := count
+  let state = prefix
+  state := hash.combine self s.current
+  state := hash.combine self advantage
+  state := hash.combine self s.report_frame
+  state := hash.combine self s.report_sum
+  state := hash.combine self start
+  state := hash.combine self count
   for player in 0 .. config.players:
-    out[header_words + player] := s.next[player]
+    let ack = s.next[player]
+    out[header_words + player] := ack
+    state := hash.combine self ack
   let payload_base = header_words + config.players
   let local_base = config.local * s.ring
   let ring_slot = start % s.ring
@@ -318,69 +328,25 @@ func write_packet (out: own #[U32]) -> (prefix: U32) -> (s: Rollback) -> (to: U3
     let at = (local_base + ring_slot) * lanes
     let dst = payload_base + i * lanes
     for lane in 0 .. lanes:
-      out[dst + lane] := s.inputs[at + lane]
+      let word = s.inputs[at + lane]
+      out[dst + lane] := word
+      state := hash.combine self word
     ring_slot := if self + 1 == s.ring then 0 else self + 1
-  let state = prefix
-  for i in 5 .. (total - 1):
-    state := hash.combine self out[i]
   out[total - 1] := state
   return out
 
 // Reuse the prefix only with the configuration it was built from.
 pub func encode_prepared_into (out: own #[U32]) -> (prefix: U32) -> (s: Rollback) -> (to: U32) -> (latency: U32) : #[U32] =>
   let (start, count, total) = packet_span s to
-  let old_length = out.length
-  for _ in old_length .. total:
-    out := @storage.push self 0
-  if old_length > total:
-    out := @storage.truncate self total
+  out := array.resize_zero_u32 total self
   return write_packet out prefix s to latency start count total
 
 pub func encode_into (out: own #[U32]) -> (s: Rollback) -> (to: U32) -> (latency: U32) : #[U32] =>
   return encode_prepared_into out (packet_prefix s.config) s to latency
 
 pub func encode (s: Rollback) -> (to: U32) -> (latency: U32) : #[U32] =>
-  let config = s.config
-  if to >= config.players or to == config.local:
-    return @panic "rollback packet destination must be another player"
-  let lanes = config.lanes
-  let local_next = s.next[config.local]
-  let floor_frame = if local_next > s.ring - 1 then local_next - (s.ring - 1) else 0
-  let start = min local_next (max s.peer_next[to] floor_frame)
-  let count = min (local_next - start) config.redundancy
-  let total = header_words + config.players + count * lanes + 1
-  let out = @array.fill total 0
-  out[0] := packet_magic
-  out[1] := version
-  out[2] := config.players
-  out[3] := lanes
-  out[4] := config.local
-  out[5] := s.current
-  out[6] := advantage_word s to latency
-  out[7] := s.report_frame
-  out[8] := s.report_sum
-  out[9] := start
-  out[10] := count
-  let state = packet_prefix_seed
-  for i in 2 .. header_words:
-    state := hash.combine self out[i]
-  for player in 0 .. config.players:
-    let ack = s.next[player]
-    out[header_words + player] := ack
-    state := hash.combine self ack
-  let payload_base = header_words + config.players
-  let local_base = config.local * s.ring
-  let slot = start % s.ring
-  for i in 0 .. count:
-    let at = (local_base + slot) * lanes
-    let dst = payload_base + i * lanes
-    for lane in 0 .. lanes:
-      let word = s.inputs[at + lane]
-      out[dst + lane] := word
-      state := hash.combine self word
-    slot := if self + 1 == s.ring then 0 else self + 1
-  out[total - 1] := state
-  return out
+  let (start, count, total) = packet_span s to
+  return write_packet (@array.fill total 0) (packet_prefix s.config) s to latency start count total
 
 // Strict structural validation: framing, configuration, sender, bounds and the
 // trailing hash. Nothing is applied. Header fields are returned for `receive`.
