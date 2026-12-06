@@ -33,96 +33,14 @@ pub func node_offset (node: U32): U32 => node * 6
 pub func flat_bounds index: &[F32] => index.bounds.view 0 index.bounds.length
 pub func owned (values: #[a]) : #[a] => @copy values
 
-// Keep the owner stable when an access record carries it across frames.
-pub func replace (destination: own #[a]) -> (source: #[a]) : #[a] =>
-  let s_len = source.length
-  let d_len = destination.length
-  for i in 0 .. min d_len s_len:
-    destination[i] := source[i]
-  if s_len > d_len:
-    destination := @storage.extend self (&source[d_len..s_len])
-  if d_len > s_len:
-    destination := @storage.truncate self s_len
-  return destination
-pub func replace_fixed (destination: own #[a]) -> (source: #[a]) : #[a] =>
-  let s_len = source.length
-  let d_len = destination.length
-  for i in 0 .. min d_len s_len:
-    destination[i] := source[i]
-  if s_len > d_len:
-    destination := @storage.extend self (&source[d_len..s_len])
-  if d_len > s_len:
-    destination := @storage.truncate self s_len
-  return destination
-pub func replace_f32 (destination: own #[F32]) -> (source: #[F32]) : #[F32] =>
-  let s_len = source.length
-  let d_len = destination.length
-  let common = min d_len s_len
-  let blocks = common / 4
-  for block in 0 .. blocks:
-    let i = block * 4
-    destination := simd.store i (simd.load i source) self
-  for i in (blocks * 4) .. common:
-    destination[i] := source[i]
-  if s_len > d_len:
-    destination := @storage.extend self (&source[d_len..s_len])
-  if d_len > s_len:
-    destination := @storage.truncate self s_len
-  return destination
-pub func replace_u32 (destination: own #[U32]) -> (source: #[U32]) : #[U32] =>
-  let s_len = source.length
-  let d_len = destination.length
-  for i in 0 .. min d_len s_len:
-    destination[i] := source[i]
-  if s_len > d_len:
-    destination := @storage.extend self (&source[d_len..s_len])
-  if d_len > s_len:
-    destination := @storage.truncate self s_len
-  return destination
 pub func copy_into (destination: own Index) -> (source: Index) : Index =>
-  destination.bounds := replace_f32 self source.bounds
-  destination.order := replace_u32 self source.order
-  destination.leaves := replace_u32 self source.leaves
+  destination.bounds := array.replace_into self source.bounds
+  destination.order := array.replace_into self source.order
+  destination.leaves := array.replace_into self source.leaves
   destination.base := source.base
   return destination
 pub func access (base: U32) -> (bounds: own #[F32]) -> (order: own #[U32]) -> (leaves: own #[U32]) : Index => return
   $Index { base, bounds, order, leaves }
-const zero_f32_256: #[F32] = #run (@array.fill 256 0.0)
-const zero_f32_16: #[F32] = #run (@array.fill 16 0.0)
-const zero_u32_256: #[U32] = #run (@array.fill 256 0u32)
-const zero_u32_16: #[U32] = #run (@array.fill 16 0u32)
-
-// Append directly from .rodata zero slabs after one exact reservation so
-// persistent owners grow without intermediate doubling slabs or heap chunks.
-func resize_zeroed_f32 (destination: own #[F32]) -> (target: U32) : #[F32] =>
-  if destination.length < target:
-    let extra = target - destination.length
-    destination := @storage.reserve self extra
-    for 0 .. (extra >> 8):
-      destination := @storage.extend self zero_f32_256
-    let rem = extra & 255
-    for 0 .. (rem >> 4):
-      destination := @storage.extend self zero_f32_16
-    for 0 .. (rem & 15):
-      destination := @storage.push self 0.0
-  if destination.length > target:
-    destination := @storage.truncate self target
-  return destination
-
-func resize_zeroed_u32 (destination: own #[U32]) -> (target: U32) : #[U32] =>
-  if destination.length < target:
-    let extra = target - destination.length
-    destination := @storage.reserve self extra
-    for 0 .. (extra >> 8):
-      destination := @storage.extend self zero_u32_256
-    let rem = extra & 255
-    for 0 .. (rem >> 4):
-      destination := @storage.extend self zero_u32_16
-    for 0 .. (rem & 15):
-      destination := @storage.push self 0
-  if destination.length > target:
-    destination := @storage.truncate self target
-  return destination
 
 // A stable merge handles Morton keys in up to two ascending runs.
 func write_morton_order (order: own #[U32]) -> (keys: #[U32]) : #[U32] =>
@@ -136,8 +54,8 @@ func write_morton_order (order: own #[U32]) -> (keys: #[U32]) : #[U32] =>
         break
       split := i
   if not merge:
-    return replace_u32 order (sort.order_u32 keys)
-  order := resize_zeroed_u32 self n
+    return array.replace_into order (sort.order_u32 keys)
+  order := array.resize_zero_u32 n self
   if split == n:
     for i in 0 .. n:
       order[i] := i
@@ -234,15 +152,15 @@ pub func build_into (destination: own Index) -> (items: #[Bounds]) : Index =>
     let z = b.low.z * 0.5 + b.high.z * 0.5
     keys[i] := spread (quantize_center x low_x high_x span_x) | (spread (quantize_center y low_y high_y span_y) << 1) | (spread (quantize_center z low_z high_z span_z) << 2)
   let sorted_order = sort.order_u32 keys
-  order := replace_u32 self sorted_order
+  order := array.replace_into self sorted_order
   let deep = (n - largest_pow2 n) * 2
   order := rotate_left_u32 self deep
   let base = n
   let target_bounds = base * 12
-  bounds := resize_zeroed_f32 self target_bounds
+  bounds := array.resize_zero_f32 target_bounds self
   for i in 0..6:
     bounds[i] := 0.0
-  leaves := resize_zeroed_u32 self n
+  leaves := array.resize_zero_u32 n self
   for i in 0..n:
     let node = base + i
     let o = node * 6
@@ -327,7 +245,7 @@ pub func build_flat (destination: own Index) -> (extents: #[F32]) : Index =>
       previous := x
   let deep = (n - largest_pow2 n) * 2
   if ordered_x:
-    order := resize_zeroed_u32 self n
+    order := array.resize_zero_u32 n self
     let split = n - deep
     for i in 0 .. split:
       order[i] := i + deep
@@ -345,10 +263,10 @@ pub func build_flat (destination: own Index) -> (extents: #[F32]) : Index =>
     order := rotate_left_u32 self deep
   let base = n
   let target_bounds = base * 12
-  bounds := resize_zeroed_f32 self target_bounds
+  bounds := array.resize_zero_f32 target_bounds self
   for i in 0..6:
     bounds[i] := 0.0
-  leaves := resize_zeroed_u32 self n
+  leaves := array.resize_zero_u32 n self
   for i in 0..n:
     let node = base + i
     let o = node * 6
@@ -434,16 +352,16 @@ pub func build_rows (destination: own Index) -> (n: U32) -> bounds_at : Index =>
     let z = b.low.z * 0.5 + b.high.z * 0.5
     keys[i] := spread (quantize_center x low_x high_x span_x) | (spread (quantize_center y low_y high_y span_y) << 1) | (spread (quantize_center z low_z high_z span_z) << 2)
   let sorted_order = sort.order_u32 keys
-  order := replace_u32 self sorted_order
+  order := array.replace_into self sorted_order
   let deep = (n - largest_pow2 n) * 2
   order := rotate_left_u32 self deep
   let base = n
   let target_bounds = base * 12
   // The rebuild writes every bounds lane and every item-to-leaf entry.
-  bounds := resize_zeroed_f32 self target_bounds
+  bounds := array.resize_zero_f32 target_bounds self
   for i in 0..6:
     bounds[i] := 0.0
-  leaves := resize_zeroed_u32 self n
+  leaves := array.resize_zero_u32 n self
   for i in 0..n:
     let node = base + i
     let o = node * 6
