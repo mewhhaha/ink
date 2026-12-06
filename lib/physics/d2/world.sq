@@ -346,6 +346,43 @@ func prepare_manifold (m: Manifold2D) -> (a: Body2D) -> (b: Body2D) -> (ima: F32
   }
   return (pm, jn0 * warm_scale, jt0 * warm_scale, jn1 * warm_scale, jt1 * warm_scale)
 
+@[inline]
+func apply_impulse_2d (vax: F32) -> (vay: F32) -> (wa: F32) -> (vbx: F32) -> (vby: F32) -> (wb: F32) -> (ima: F32) -> (iia: F32) -> (imb: F32) -> (iib: F32) -> (rax: F32) -> (ray: F32) -> (rbx: F32) -> (rby: F32) -> (ix: F32) -> (iy: F32) : (F32, F32, F32, F32, F32, F32) =>
+  let nvax = vax - ima * ix
+  let nvay = vay - ima * iy
+  let nwa = wa - iia * (rax * iy - ray * ix)
+  let nvbx = vbx + imb * ix
+  let nvby = vby + imb * iy
+  let nwb = wb + iib * (rbx * iy - rby * ix)
+  if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
+    return (nvax, nvay, nwa, nvbx, nvby, nwb)
+  return (vax, vay, wa, vbx, vby, wb)
+
+@[inline]
+func solve_friction_point (vax: F32) -> (vay: F32) -> (wa: F32) -> (vbx: F32) -> (vby: F32) -> (wb: F32) -> (ima: F32) -> (iia: F32) -> (imb: F32) -> (iib: F32) -> (rax: F32) -> (ray: F32) -> (rbx: F32) -> (rby: F32) -> (tx: F32) -> (ty: F32) -> (mu: F32) -> (kt: F32) -> (jn: F32) -> (jt: F32) : (F32, F32, F32, F32, F32, F32, F32) =>
+  if not (shapes.finite kt and kt > 1.0e-12):
+    return (vax, vay, wa, vbx, vby, wb, jt)
+  let rvx = (vbx - wb * rby) - (vax - wa * ray)
+  let rvy = (vby + wb * rbx) - (vay + wa * rax)
+  let vt = rvx * tx + rvy * ty
+  let max_f = mu * jn
+  let new_jt = shapes.safe_clamp (jt - vt / kt) (-max_f) max_f
+  let apply_t = new_jt - jt
+  let (nvax, nvay, nwa, nvbx, nvby, nwb) = apply_impulse_2d vax vay wa vbx vby wb ima iia imb iib rax ray rbx rby (tx * apply_t) (ty * apply_t)
+  return (nvax, nvay, nwa, nvbx, nvby, nwb, new_jt)
+
+@[inline]
+func solve_normal_point (vax: F32) -> (vay: F32) -> (wa: F32) -> (vbx: F32) -> (vby: F32) -> (wb: F32) -> (ima: F32) -> (iia: F32) -> (imb: F32) -> (iib: F32) -> (rax: F32) -> (ray: F32) -> (rbx: F32) -> (rby: F32) -> (nx: F32) -> (ny: F32) -> (bias: F32) -> (kn: F32) -> (jn: F32) : (F32, F32, F32, F32, F32, F32, F32) =>
+  if not (shapes.finite kn and kn > 1.0e-12):
+    return (vax, vay, wa, vbx, vby, wb, jn)
+  let rvx = (vbx - wb * rby) - (vax - wa * ray)
+  let rvy = (vby + wb * rbx) - (vay + wa * rax)
+  let vn = rvx * nx + rvy * ny
+  let new_jn = max (jn - (vn - bias) / kn) 0.0
+  let apply_n = new_jn - jn
+  let (nvax, nvay, nwa, nvbx, nvby, nwb) = apply_impulse_2d vax vay wa vbx vby wb ima iia imb iib rax ray rbx rby (nx * apply_n) (ny * apply_n)
+  return (nvax, nvay, nwa, nvbx, nvby, nwb, new_jn)
+
 func freeze_as_static (b: Body2D) : Body2D =>
   if b.asleep:
     b.vel := shapes.zero2
@@ -566,39 +603,23 @@ pub func step (cfg: WorldConfig2D) -> (dt: F32) -> (bodies_in: #[Body2D]) -> (jo
       let jn0 = sm_jn0[k]
       let jt0 = sm_jt0[k]
       if jn0 > 0.0 or abs jt0 > 0.0:
-        let ix = pm.nx * jn0 + pm.tx * jt0
-        let iy = pm.ny * jn0 + pm.ty * jt0
-        let nvax = vax - ima * ix
-        let nvay = vay - ima * iy
-        let nwa = wa - iia * (pm.ra0x * iy - pm.ra0y * ix)
-        let nvbx = vbx + imb * ix
-        let nvby = vby + imb * iy
-        let nwb = wb + iib * (pm.rb0x * iy - pm.rb0y * ix)
-        if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-          vax := nvax
-          vay := nvay
-          wa := nwa
-          vbx := nvbx
-          vby := nvby
-          wb := nwb
+        let (nvax, nvay, nwa, nvbx, nvby, nwb) = apply_impulse_2d vax vay wa vbx vby wb ima iia imb iib pm.ra0x pm.ra0y pm.rb0x pm.rb0y (pm.nx * jn0 + pm.tx * jt0) (pm.ny * jn0 + pm.ty * jt0)
+        vax := nvax
+        vay := nvay
+        wa := nwa
+        vbx := nvbx
+        vby := nvby
+        wb := nwb
       let jn1 = sm_jn1[k]
       let jt1 = sm_jt1[k]
       if pm.count >= 2 and (jn1 > 0.0 or abs jt1 > 0.0):
-        let ix = pm.nx * jn1 + pm.tx * jt1
-        let iy = pm.ny * jn1 + pm.ty * jt1
-        let nvax = vax - ima * ix
-        let nvay = vay - ima * iy
-        let nwa = wa - iia * (pm.ra1x * iy - pm.ra1y * ix)
-        let nvbx = vbx + imb * ix
-        let nvby = vby + imb * iy
-        let nwb = wb + iib * (pm.rb1x * iy - pm.rb1y * ix)
-        if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-          vax := nvax
-          vay := nvay
-          wa := nwa
-          vbx := nvbx
-          vby := nvby
-          wb := nwb
+        let (nvax, nvay, nwa, nvbx, nvby, nwb) = apply_impulse_2d vax vay wa vbx vby wb ima iia imb iib pm.ra1x pm.ra1y pm.rb1x pm.rb1y (pm.nx * jn1 + pm.tx * jt1) (pm.ny * jn1 + pm.ty * jt1)
+        vax := nvax
+        vay := nvay
+        wa := nwa
+        vbx := nvbx
+        vby := nvby
+        wb := nwb
       if ima > 0.0:
         vx[ia] := vax
         vy[ia] := vay
@@ -653,58 +674,26 @@ pub func step (cfg: WorldConfig2D) -> (dt: F32) -> (bodies_in: #[Body2D]) -> (jo
       let jn0 = sm_jn0[k]
       let jt0 = sm_jt0[k]
       // Friction point 0.
-      if shapes.finite pm.kt0 and pm.kt0 > 1.0e-12:
-        let rvx = (vbx - wb * pm.rb0y) - (vax - wa * pm.ra0y)
-        let rvy = (vby + wb * pm.rb0x) - (vay + wa * pm.ra0x)
-        let vt = rvx * tx + rvy * ty
-        let max_f = mu * jn0
-        let new_jt = shapes.safe_clamp (jt0 - vt / pm.kt0) (-max_f) max_f
-        let apply_t = new_jt - jt0
-        let ix = tx * apply_t
-        let iy = ty * apply_t
-        let nvax = vax - ima * ix
-        let nvay = vay - ima * iy
-        let nwa = wa - iia * (pm.ra0x * iy - pm.ra0y * ix)
-        let nvbx = vbx + imb * ix
-        let nvby = vby + imb * iy
-        let nwb = wb + iib * (pm.rb0x * iy - pm.rb0y * ix)
-        if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-          vax := nvax
-          vay := nvay
-          wa := nwa
-          vbx := nvbx
-          vby := nvby
-          wb := nwb
-        jt0 := new_jt
-      sm_jt0[k] := jt0
+      let (nvax, nvay, nwa, nvbx, nvby, nwb, next_jt0) = solve_friction_point vax vay wa vbx vby wb ima iia imb iib pm.ra0x pm.ra0y pm.rb0x pm.rb0y tx ty mu pm.kt0 jn0 jt0
+      vax := nvax
+      vay := nvay
+      wa := nwa
+      vbx := nvbx
+      vby := nvby
+      wb := nwb
+      sm_jt0[k] := next_jt0
       if pm.count >= 2:
         let jn1 = sm_jn1[k]
         let jt1 = sm_jt1[k]
         // Friction point 1.
-        if shapes.finite pm.kt1 and pm.kt1 > 1.0e-12:
-          let rvx = (vbx - wb * pm.rb1y) - (vax - wa * pm.ra1y)
-          let rvy = (vby + wb * pm.rb1x) - (vay + wa * pm.ra1x)
-          let vt = rvx * tx + rvy * ty
-          let max_f = mu * jn1
-          let new_jt = shapes.safe_clamp (jt1 - vt / pm.kt1) (-max_f) max_f
-          let apply_t = new_jt - jt1
-          let ix = tx * apply_t
-          let iy = ty * apply_t
-          let nvax = vax - ima * ix
-          let nvay = vay - ima * iy
-          let nwa = wa - iia * (pm.ra1x * iy - pm.ra1y * ix)
-          let nvbx = vbx + imb * ix
-          let nvby = vby + imb * iy
-          let nwb = wb + iib * (pm.rb1x * iy - pm.rb1y * ix)
-          if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-            vax := nvax
-            vay := nvay
-            wa := nwa
-            vbx := nvbx
-            vby := nvby
-            wb := nwb
-          jt1 := new_jt
-        sm_jt1[k] := jt1
+        let (nvax, nvay, nwa, nvbx, nvby, nwb, next_jt1) = solve_friction_point vax vay wa vbx vby wb ima iia imb iib pm.ra1x pm.ra1y pm.rb1x pm.rb1y tx ty mu pm.kt1 jn1 jt1
+        vax := nvax
+        vay := nvay
+        wa := nwa
+        vbx := nvbx
+        vby := nvby
+        wb := nwb
+        sm_jt1[k] := next_jt1
         if pm.use_block:
           let rvx0 = (vbx - wb * pm.rb0y) - (vax - wa * pm.ra0y)
           let rvy0 = (vby + wb * pm.rb0x) - (vay + wa * pm.ra0x)
@@ -737,106 +726,36 @@ pub func step (cfg: WorldConfig2D) -> (dt: F32) -> (bodies_in: #[Body2D]) -> (jo
               solved := true
           let d0 = x0 - jn0
           let d1 = x1 - jn1
-          let ix0 = nx * d0
-          let iy0 = ny * d0
-          let nvax0 = vax - ima * ix0
-          let nvay0 = vay - ima * iy0
-          let nwa0 = wa - iia * (pm.ra0x * iy0 - pm.ra0y * ix0)
-          let nvbx0 = vbx + imb * ix0
-          let nvby0 = vby + imb * iy0
-          let nwb0 = wb + iib * (pm.rb0x * iy0 - pm.rb0y * ix0)
-          if shapes.finite nvax0 and shapes.finite nvay0 and shapes.finite nwa0 and shapes.finite nvbx0 and shapes.finite nvby0 and shapes.finite nwb0:
-            vax := nvax0
-            vay := nvay0
-            wa := nwa0
-            vbx := nvbx0
-            vby := nvby0
-            wb := nwb0
-          let ix1 = nx * d1
-          let iy1 = ny * d1
-          let nvax1 = vax - ima * ix1
-          let nvay1 = vay - ima * iy1
-          let nwa1 = wa - iia * (pm.ra1x * iy1 - pm.ra1y * ix1)
-          let nvbx1 = vbx + imb * ix1
-          let nvby1 = vby + imb * iy1
-          let nwb1 = wb + iib * (pm.rb1x * iy1 - pm.rb1y * ix1)
-          if shapes.finite nvax1 and shapes.finite nvay1 and shapes.finite nwa1 and shapes.finite nvbx1 and shapes.finite nvby1 and shapes.finite nwb1:
-            vax := nvax1
-            vay := nvay1
-            wa := nwa1
-            vbx := nvbx1
-            vby := nvby1
-            wb := nwb1
+          let (nvax0, nvay0, nwa0, nvbx0, nvby0, nwb0) = apply_impulse_2d vax vay wa vbx vby wb ima iia imb iib pm.ra0x pm.ra0y pm.rb0x pm.rb0y (nx * d0) (ny * d0)
+          let (nvax1, nvay1, nwa1, nvbx1, nvby1, nwb1) = apply_impulse_2d nvax0 nvay0 nwa0 nvbx0 nvby0 nwb0 ima iia imb iib pm.ra1x pm.ra1y pm.rb1x pm.rb1y (nx * d1) (ny * d1)
+          vax := nvax1
+          vay := nvay1
+          wa := nwa1
+          vbx := nvbx1
+          vby := nvby1
+          wb := nwb1
           sm_jn0[k] := x0
           sm_jn1[k] := x1
         else:
-          if shapes.finite pm.kn0 and pm.kn0 > 1.0e-12:
-            let rvx = (vbx - wb * pm.rb0y) - (vax - wa * pm.ra0y)
-            let rvy = (vby + wb * pm.rb0x) - (vay + wa * pm.ra0x)
-            let vn = rvx * nx + rvy * ny
-            let new_jn = max (jn0 - (vn - pm.bias0) / pm.kn0) 0.0
-            let apply_n = new_jn - jn0
-            let ix = nx * apply_n
-            let iy = ny * apply_n
-            let nvax = vax - ima * ix
-            let nvay = vay - ima * iy
-            let nwa = wa - iia * (pm.ra0x * iy - pm.ra0y * ix)
-            let nvbx = vbx + imb * ix
-            let nvby = vby + imb * iy
-            let nwb = wb + iib * (pm.rb0x * iy - pm.rb0y * ix)
-            if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-              vax := nvax
-              vay := nvay
-              wa := nwa
-              vbx := nvbx
-              vby := nvby
-              wb := nwb
-            sm_jn0[k] := new_jn
-          if shapes.finite pm.kn1 and pm.kn1 > 1.0e-12:
-            let rvx = (vbx - wb * pm.rb1y) - (vax - wa * pm.ra1y)
-            let rvy = (vby + wb * pm.rb1x) - (vay + wa * pm.ra1x)
-            let vn = rvx * nx + rvy * ny
-            let new_jn = max (jn1 - (vn - pm.bias1) / pm.kn1) 0.0
-            let apply_n = new_jn - jn1
-            let ix = nx * apply_n
-            let iy = ny * apply_n
-            let nvax = vax - ima * ix
-            let nvay = vay - ima * iy
-            let nwa = wa - iia * (pm.ra1x * iy - pm.ra1y * ix)
-            let nvbx = vbx + imb * ix
-            let nvby = vby + imb * iy
-            let nwb = wb + iib * (pm.rb1x * iy - pm.rb1y * ix)
-            if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-              vax := nvax
-              vay := nvay
-              wa := nwa
-              vbx := nvbx
-              vby := nvby
-              wb := nwb
-            sm_jn1[k] := new_jn
+          let (nvax0, nvay0, nwa0, nvbx0, nvby0, nwb0, next_jn0) = solve_normal_point vax vay wa vbx vby wb ima iia imb iib pm.ra0x pm.ra0y pm.rb0x pm.rb0y nx ny pm.bias0 pm.kn0 jn0
+          let (nvax1, nvay1, nwa1, nvbx1, nvby1, nwb1, next_jn1) = solve_normal_point nvax0 nvay0 nwa0 nvbx0 nvby0 nwb0 ima iia imb iib pm.ra1x pm.ra1y pm.rb1x pm.rb1y nx ny pm.bias1 pm.kn1 jn1
+          vax := nvax1
+          vay := nvay1
+          wa := nwa1
+          vbx := nvbx1
+          vby := nvby1
+          wb := nwb1
+          sm_jn0[k] := next_jn0
+          sm_jn1[k] := next_jn1
       else:
-        if shapes.finite pm.kn0 and pm.kn0 > 1.0e-12:
-          let rvx = (vbx - wb * pm.rb0y) - (vax - wa * pm.ra0y)
-          let rvy = (vby + wb * pm.rb0x) - (vay + wa * pm.ra0x)
-          let vn = rvx * nx + rvy * ny
-          let new_jn = max (jn0 - (vn - pm.bias0) / pm.kn0) 0.0
-          let apply_n = new_jn - jn0
-          let ix = nx * apply_n
-          let iy = ny * apply_n
-          let nvax = vax - ima * ix
-          let nvay = vay - ima * iy
-          let nwa = wa - iia * (pm.ra0x * iy - pm.ra0y * ix)
-          let nvbx = vbx + imb * ix
-          let nvby = vby + imb * iy
-          let nwb = wb + iib * (pm.rb0x * iy - pm.rb0y * ix)
-          if shapes.finite nvax and shapes.finite nvay and shapes.finite nwa and shapes.finite nvbx and shapes.finite nvby and shapes.finite nwb:
-            vax := nvax
-            vay := nvay
-            wa := nwa
-            vbx := nvbx
-            vby := nvby
-            wb := nwb
-          sm_jn0[k] := new_jn
+        let (nvax, nvay, nwa, nvbx, nvby, nwb, next_jn0) = solve_normal_point vax vay wa vbx vby wb ima iia imb iib pm.ra0x pm.ra0y pm.rb0x pm.rb0y nx ny pm.bias0 pm.kn0 jn0
+        vax := nvax
+        vay := nvay
+        wa := nwa
+        vbx := nvbx
+        vby := nvby
+        wb := nwb
+        sm_jn0[k] := next_jn0
       if ima > 0.0:
         vx[ia] := vax
         vy[ia] := vay

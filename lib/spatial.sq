@@ -54,7 +54,10 @@ func write_morton_order (order: own #[U32]) -> (keys: #[U32]) : #[U32] =>
         break
       split := i
   if not merge:
-    return array.replace_into order (sort.order_u32 keys)
+    let sorted = sort.order_u32 keys
+    if order.length == 0:
+      return sorted
+    return array.replace_into order sorted
   order := array.resize_zero_u32 n self
   if split == n:
     for i in 0 .. n:
@@ -95,6 +98,21 @@ func rotate_left_u32 (values: own #[U32]) -> (shift: U32) : #[U32] =>
   values := reverse_u32 self 0 shift
   values := reverse_u32 self shift n
   return reverse_u32 values 0 n
+
+@[inline]
+func merge_internal_bounds (base: U32) -> (bounds: own #[F32]) : #[F32] =>
+  for k in 1..base:
+    let node = base - k
+    let o = node * 6
+    let a = node * 12
+    let b = a + 6
+    bounds[o] := min bounds[a] bounds[b]
+    bounds[o + 1] := min bounds[a + 1] bounds[b + 1]
+    bounds[o + 2] := min bounds[a + 2] bounds[b + 2]
+    bounds[o + 3] := max bounds[a + 3] bounds[b + 3]
+    bounds[o + 4] := max bounds[a + 4] bounds[b + 4]
+    bounds[o + 5] := max bounds[a + 5] bounds[b + 5]
+  return bounds
 
 pub func build_into (destination: own Index) -> (items: #[Bounds]) : Index =>
   let $Index { base: _, bounds, order, leaves } = destination
@@ -151,12 +169,12 @@ pub func build_into (destination: own Index) -> (items: #[Bounds]) : Index =>
     let y = b.low.y * 0.5 + b.high.y * 0.5
     let z = b.low.z * 0.5 + b.high.z * 0.5
     keys[i] := spread (quantize_center x low_x high_x span_x) | (spread (quantize_center y low_y high_y span_y) << 1) | (spread (quantize_center z low_z high_z span_z) << 2)
-  let sorted_order = sort.order_u32 keys
-  order := array.replace_into self sorted_order
+  order := write_morton_order self keys
   let deep = (n - largest_pow2 n) * 2
   order := rotate_left_u32 self deep
   let base = n
   let target_bounds = base * 12
+  // The rebuild writes every bounds lane and every item-to-leaf entry.
   bounds := array.resize_zero_f32 target_bounds self
   for i in 0..6:
     bounds[i] := 0.0
@@ -173,17 +191,7 @@ pub func build_into (destination: own Index) -> (items: #[Bounds]) : Index =>
     bounds[o + 3] := b.high.x
     bounds[o + 4] := b.high.y
     bounds[o + 5] := b.high.z
-  for k in 1..base:
-    let node = base - k
-    let o = node * 6
-    let a = node * 12
-    let b = a + 6
-    bounds[o] := min bounds[a] bounds[b]
-    bounds[o + 1] := min bounds[a + 1] bounds[b + 1]
-    bounds[o + 2] := min bounds[a + 2] bounds[b + 2]
-    bounds[o + 3] := max bounds[a + 3] bounds[b + 3]
-    bounds[o + 4] := max bounds[a + 4] bounds[b + 4]
-    bounds[o + 5] := max bounds[a + 5] bounds[b + 5]
+  bounds := merge_internal_bounds base self
   return $Index { base, bounds, order, leaves }
 
 // Flat 6-lane extents (lx, ly, lz, hx, hy, hz per item) avoid boxed Bounds/row
@@ -279,112 +287,7 @@ pub func build_flat (destination: own Index) -> (extents: #[F32]) : Index =>
     bounds[o + 3] := extents[e + 3]
     bounds[o + 4] := extents[e + 4]
     bounds[o + 5] := extents[e + 5]
-  for k in 1..base:
-    let node = base - k
-    let o = node * 6
-    let a = node * 12
-    let b = a + 6
-    bounds[o] := min bounds[a] bounds[b]
-    bounds[o + 1] := min bounds[a + 1] bounds[b + 1]
-    bounds[o + 2] := min bounds[a + 2] bounds[b + 2]
-    bounds[o + 3] := max bounds[a + 3] bounds[b + 3]
-    bounds[o + 4] := max bounds[a + 4] bounds[b + 4]
-    bounds[o + 5] := max bounds[a + 5] bounds[b + 5]
-  return $Index { base, bounds, order, leaves }
-
-// The compile-known reader can project existing bounds without a second array.
-pub func build_from (destination: own Index) -> (n: U32) -> (bounds_at: U32 -> Bounds) : Index =>
-  return build_rows destination n bounds_at
-
-// Readers may return a Bounds or a stored row with the same bounds fields.
-pub func build_rows (destination: own Index) -> (n: U32) -> bounds_at : Index =>
-  let $Index { base: _, bounds, order, leaves } = destination
-  if n == 0:
-    bounds := @storage.truncate self 0
-    order := @storage.truncate self 0
-    leaves := @storage.truncate self 0
-    return $Index { base: 0, bounds, order, leaves }
-  if n == 1:
-    let b = bounds_at 0
-    bounds := @storage.truncate self 0
-    bounds := @storage.reserve self 12
-    for 0 .. 6:
-      bounds := @storage.push self 0.0
-    bounds := @storage.push self b.low.x
-    bounds := @storage.push self b.low.y
-    bounds := @storage.push self b.low.z
-    bounds := @storage.push self b.high.x
-    bounds := @storage.push self b.high.y
-    bounds := @storage.push self b.high.z
-    order := @storage.truncate self 0
-    order := @storage.push self 0
-    leaves := @storage.truncate self 0
-    leaves := @storage.push self 1
-    return $Index { base: 1, bounds, order, leaves }
-  let low_x = 3.402823466e38
-  let low_y = 3.402823466e38
-  let low_z = 3.402823466e38
-  let high_x = (-3.402823466e38)
-  let high_y = (-3.402823466e38)
-  let high_z = (-3.402823466e38)
-  for i in 0 .. n:
-    let b = bounds_at i
-    let x = b.low.x * 0.5 + b.high.x * 0.5
-    let y = b.low.y * 0.5 + b.high.y * 0.5
-    let z = b.low.z * 0.5 + b.high.z * 0.5
-    if is_finite x:
-      low_x := min self x
-      high_x := max self x
-    if is_finite y:
-      low_y := min self y
-      high_y := max self y
-    if is_finite z:
-      low_z := min self z
-      high_z := max self z
-  let span_x = high_x - low_x
-  let span_y = high_y - low_y
-  let span_z = high_z - low_z
-  let keys = @array.fill n 0
-  for i in 0 .. n:
-    let b = bounds_at i
-    let x = b.low.x * 0.5 + b.high.x * 0.5
-    let y = b.low.y * 0.5 + b.high.y * 0.5
-    let z = b.low.z * 0.5 + b.high.z * 0.5
-    keys[i] := spread (quantize_center x low_x high_x span_x) | (spread (quantize_center y low_y high_y span_y) << 1) | (spread (quantize_center z low_z high_z span_z) << 2)
-  let sorted_order = sort.order_u32 keys
-  order := array.replace_into self sorted_order
-  let deep = (n - largest_pow2 n) * 2
-  order := rotate_left_u32 self deep
-  let base = n
-  let target_bounds = base * 12
-  // The rebuild writes every bounds lane and every item-to-leaf entry.
-  bounds := array.resize_zero_f32 target_bounds self
-  for i in 0..6:
-    bounds[i] := 0.0
-  leaves := array.resize_zero_u32 n self
-  for i in 0..n:
-    let node = base + i
-    let o = node * 6
-    let idx = order[i]
-    let b = bounds_at idx
-    leaves[idx] := node
-    bounds[o] := b.low.x
-    bounds[o + 1] := b.low.y
-    bounds[o + 2] := b.low.z
-    bounds[o + 3] := b.high.x
-    bounds[o + 4] := b.high.y
-    bounds[o + 5] := b.high.z
-  for k in 1..base:
-    let node = base - k
-    let o = node * 6
-    let a = node * 12
-    let b = a + 6
-    bounds[o] := min bounds[a] bounds[b]
-    bounds[o + 1] := min bounds[a + 1] bounds[b + 1]
-    bounds[o + 2] := min bounds[a + 2] bounds[b + 2]
-    bounds[o + 3] := max bounds[a + 3] bounds[b + 3]
-    bounds[o + 4] := max bounds[a + 4] bounds[b + 4]
-    bounds[o + 5] := max bounds[a + 5] bounds[b + 5]
+  bounds := merge_internal_bounds base self
   return $Index { base, bounds, order, leaves }
 
 pub func with_index (items: #[Bounds]) -> consume =>
@@ -421,69 +324,11 @@ func quantize_center (value: F32) -> (low: F32) -> (high: F32) -> (span: F32) : 
   return quantize_span value low high span
 
 pub func build_columns (items: #[Bounds]) : (U32, #[F32], #[U32], #[U32]) =>
-  let n = items.length
-  if n == 0:
-    return (0, #[], #[], #[])
-  // Scalar centres: a Vec3 temporary costs a heap allocation per item.
-  let low_x = 3.402823466e38
-  let low_y = 3.402823466e38
-  let low_z = 3.402823466e38
-  let high_x = (-3.402823466e38)
-  let high_y = (-3.402823466e38)
-  let high_z = (-3.402823466e38)
-  for b in items:
-    let x = b.low.x * 0.5 + b.high.x * 0.5
-    let y = b.low.y * 0.5 + b.high.y * 0.5
-    let z = b.low.z * 0.5 + b.high.z * 0.5
-    if is_finite x:
-      low_x := min self x
-      high_x := max self x
-    if is_finite y:
-      low_y := min self y
-      high_y := max self y
-    if is_finite z:
-      low_z := min self z
-      high_z := max self z
-  let span_x = high_x - low_x
-  let span_y = high_y - low_y
-  let span_z = high_z - low_z
-  let keys = @array.fill n 0
-  for i in 0 .. n:
-    let b = items[i]
-    let x = b.low.x * 0.5 + b.high.x * 0.5
-    let y = b.low.y * 0.5 + b.high.y * 0.5
-    let z = b.low.z * 0.5 + b.high.z * 0.5
-    keys[i] := spread (quantize_center x low_x high_x span_x) | (spread (quantize_center y low_y high_y span_y) << 1) | (spread (quantize_center z low_z high_z span_z) << 2)
-  let order = rotate_left_u32 (sort.order_u32 keys) ((n - largest_pow2 n) * 2)
-  let base = n
-  let bounds = @array.fill (base * 12) 0.0
-  let leaves = @array.fill n 0
-  for i in 0..n:
-    let node = base + i
-    let o = node * 6
-    let idx = order[i]
-    let b = items[idx]
-    leaves[idx] := node
-    bounds[o] := b.low.x
-    bounds[o + 1] := b.low.y
-    bounds[o + 2] := b.low.z
-    bounds[o + 3] := b.high.x
-    bounds[o + 4] := b.high.y
-    bounds[o + 5] := b.high.z
-  for k in 1..base:
-    let node = base - k
-    let o = node * 6
-    let a = node * 12
-    let b = a + 6
-    bounds[o] := min bounds[a] bounds[b]
-    bounds[o + 1] := min bounds[a + 1] bounds[b + 1]
-    bounds[o + 2] := min bounds[a + 2] bounds[b + 2]
-    bounds[o + 3] := max bounds[a + 3] bounds[b + 3]
-    bounds[o + 4] := max bounds[a + 4] bounds[b + 4]
-    bounds[o + 5] := max bounds[a + 5] bounds[b + 5]
-  // Construction and read-only queries keep contiguous storage. Convert once
-  // on the first sparse update, so static and dense workloads pay no paging.
-  return (base, bounds, order, leaves)
+  let bounds: #[F32] = #[]
+  let order: #[U32] = #[]
+  let leaves: #[U32] = #[]
+  let $Index { base, bounds: built_bounds, order: built_order, leaves: built_leaves } = build_into (access 0 bounds order leaves) items
+  return (base, built_bounds, built_order, built_leaves)
 
 pub func with_built (items: #[Bounds]) -> consume =>
   let (base, bounds, order, leaves) = build_columns items
