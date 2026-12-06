@@ -6,33 +6,12 @@
 //! temporal blend. Pen's WGSL (`volume_inject`, `volume_integrate`) is held to
 //! these formulas and to an independent f64 reference. Nothing here keeps state.
 //!
-//! Key items: [`Grid`], [`Medium`], [`Slice`], [`exp`], [`ln`].
+//! Key items: [`Grid`], [`Medium`], [`Slice`], [`grid`], [`froxels`].
 
 import { Vec3 } from "std/vector"
-import * as color from "../color"
+import * as math from "../math"
 import * as noise from "../noise"
 import * as render from "../render"
-
-// ---------------------------------------------------------------- numerics
-
-pub const log2e: F32 = 1.4426950408889634
-pub const ln2: F32 = 0.6931471805599453
-
-// e^x. Whole powers of two are taken out first (the reduced argument stays
-// within +-ln2/2), so the series' remainder is far below F32's precision.
-pub func exp (x: F32) : F32 =>
-  if not (is_finite x):
-    return if x > 0.0 then color.exp2 126.0 else 0.0
-  let power = x * log2e
-  let t = if power < -126.0 then -126.0 else if power > 126.0 then 126.0 else power
-  let n = floor (t + 0.5)
-  let y = (t - n) * ln2
-  let series = 1.0 + y * (1.0 + y * (0.5 + y * (0.16666666666666666 + y * (0.041666666666666664 + y * (0.008333333333333333 + y * (0.001388888888888889 + y * 0.0001984126984126984))))))
-  let scale = F32.from_bits (F32.to_u32 (n + 127.0) << 23)
-  return series * scale
-
-// The natural logarithm of a positive finite number (`color.log2` otherwise).
-pub func ln (x: F32) : F32 => color.log2 x * ln2
 
 // ---------------------------------------------------------------- the grid
 
@@ -70,7 +49,7 @@ pub const span: F32 = 4.174387269895637
 // The two published tiers share a half-slice lattice (32 and 64 slices).
 // Keep the normalized factors; distance is still applied before subtracting
 // adjacent depths so thickness keeps the scalar kernel's rounding.
-func tier_depth_entry (i: U32) : F32 => exp (U32.to_f32 i / 128.0 * span) - 1.0
+func tier_depth_entry (i: U32) : F32 => math.exp (U32.to_f32 i / 128.0 * span) - 1.0
 const tier_depths: #[F32] = #run (@array.generate 129 tier_depth_entry)
 
 pub func knee (distance: F32) : F32 => distance / reach_ratio
@@ -81,13 +60,13 @@ pub func boundary_depth (distance: F32) -> (slices: U32) -> (boundary: F32) : F3
   return depth_at (knee distance) (U32.to_f32 slices) boundary
 
 func depth_at (scale: F32) -> (slices: F32) -> (boundary: F32) : F32 =>
-  return scale * (exp (boundary / slices * span) - 1.0)
+  return scale * (math.exp (boundary / slices * span) - 1.0)
 
 // Its inverse: the boundary coordinate of a depth.
 pub func boundary_coordinate (distance: F32) -> (slices: U32) -> (depth: F32) : F32 =>
   if slices == 0 or not (is_finite distance and is_finite depth) or distance <= 0.0:
     return 0.0
-  return U32.to_f32 slices * ln (1.0 + depth / knee distance) / span
+  return U32.to_f32 slices * math.ln (1.0 + depth / knee distance) / span
 
 // The depth where slice `k` is sampled.
 pub func slice_centre (distance: F32) -> (slices: U32) -> (k: U32) : F32 =>
@@ -179,7 +158,7 @@ pub func global_density (fog: render.Fog) -> (octaves: U32) -> (p: Vec3) : F32 =
   if mask <= 0.0:
     return 0.0
   let fall = max p.y 0.0 / fog.height
-  let attenuation = if fall == 0.0 then 1.0 else exp (0.0 - fall)
+  let attenuation = if fall == 0.0 then 1.0 else math.exp (0.0 - fall)
   return fog.density * attenuation * mask * noise_factor fog octaves p
 
 // A local volume's share of its density at `p`: with d = (p - centre) / extent
@@ -267,7 +246,7 @@ pub func height_optical_depth (fog: render.Fog) -> (a: Vec3) -> (b: Vec3) : F32 
       length := (2.0 * m) * sqrt (sx * sx + sy * sy + sz * sz)
       if not (is_finite length):
         return 0.0
-  let factor = if abs (yb - ya) < 0.01 then fog.density * exp (0.0 - ya / fog.height) else fog.density * (fog.height * (exp (0.0 - ya / fog.height) - exp (0.0 - yb / fog.height)) / (yb - ya))
+  let factor = if abs (yb - ya) < 0.01 then fog.density * math.exp (0.0 - ya / fog.height) else fog.density * (fog.height * (math.exp (0.0 - ya / fog.height) - math.exp (0.0 - yb / fog.height)) / (yb - ya))
   if not (is_finite factor) or factor <= 0.0 or length <= 0.0:
     return 0.0
   let od = length * factor
@@ -323,13 +302,13 @@ pub func scatter_source (medium: Medium) -> (sun: Vec3) -> (ambient: Vec3) -> (l
 pub type Slice is data = $Slice { source: Vec3, extinction: F32, delta: F32 }
 
 // What a slice lets through: exp(-extinction * delta).
-pub func slice_keep (slice: Slice) : F32 => exp (0.0 - slice.extinction * slice.delta)
+pub func slice_keep (slice: Slice) : F32 => math.exp (0.0 - slice.extinction * slice.delta)
 
 // 1 - exp(-x) for x >= 0, by its series where the subtraction would cancel.
 pub func one_minus_exp (x: F32) : F32 =>
   if x < 0.01:
     return x * (1.0 - x * 0.5 * (1.0 - x * 0.3333333333333333 * (1.0 - x * 0.25 * (1.0 - x * 0.2))))
-  return 1.0 - exp (0.0 - x)
+  return 1.0 - math.exp (0.0 - x)
 
 // The light a slice adds before its own attenuation: its source over its
 // segment against its own transmittance, `source * (1 - T) / extinction`
@@ -378,7 +357,7 @@ func integrate_boundaries (slices: &[Slice]) -> (write: Bool) -> (column: own #[
   for k in 0 .. n:
     let slice = slices[k]
     let tau = slice.extinction * slice.delta
-    let keep = if tau == 0.0 then 1.0 else exp (0.0 - tau)
+    let keep = if tau == 0.0 then 1.0 else math.exp (0.0 - tau)
     let gain_scale = integrated_gain slice tau keep
     lr := self + transmittance * (slice.source.x * gain_scale)
     lg := self + transmittance * (slice.source.y * gain_scale)
@@ -406,7 +385,7 @@ pub func column_depth (column: #[F32]) -> (boundary: U32) : F32 =>
 // What the eye sees of `scene` through a stretch of volume: the scene's light
 // attenuated by exp(-tau) plus the light the volume in-scattered.
 pub func apply (scene: Vec3) -> (inscattered: Vec3) -> (tau: F32) : Vec3 =>
-  scene * exp (0.0 - tau) + inscattered
+  scene * math.exp (0.0 - tau) + inscattered
 
 // ---------------------------------------------------------------- history
 

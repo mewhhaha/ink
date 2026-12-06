@@ -1,8 +1,8 @@
-//! Ink's small geometry vocabulary. Vec2 and Vec3 come from std/vector with
-//! their operators; Vec4, Quat, Color and Ray are Ink's. Quaternions are
-//! [x, y, z, w] with w the scalar part.
+//! Ink's small geometry and math vocabulary. Vec2, Vec3 and Vec4 come from
+//! std/vector with their operators; Quat, Color, Ray and Mat4 are Ink's.
+//! Quaternions are [x, y, z, w] with w the scalar part.
 //!
-//! Key items: [`Vec4`], [`Quat`], [`Color`], [`Ray`], [`vec2`].
+//! Key items: [`Quat`], [`Color`], [`Ray`], [`Mat4`], [`exp`], [`ln`].
 //!
 //! ```squid
 //! import * as math from "ink/math"
@@ -11,9 +11,9 @@
 //! p.x // => -1.0
 //! ```
 
-import { Vec2, Vec3 } from "std/vector"
+import { Vec2, Vec3, Vec4 } from "std/vector"
+import * as vector from "std/vector"
 
-pub type Vec4 is data = $Vec4 { x: F32, y: F32, z: F32, w: F32 }
 pub type Quat is data = $Quat { x: F32, y: F32, z: F32, w: F32 }
 pub type Color is data = $Color { r: F32, g: F32, b: F32, a: F32 }
 pub type Ray is data = $Ray { origin: Vec3, direction: Vec3 }
@@ -32,15 +32,57 @@ pub const up = $Vec3 { x: 0.0, y: 1.0, z: 0.0 }
 // Forward is -Z in a right-handed coordinate system.
 pub const forward = $Vec3 { x: 0.0, y: 0.0, z: (-1.0) }
 pub const identity_quat = $Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+pub const log2e: F32 = 1.4426950408889634
+pub const ln2: F32 = 0.6931471805599453
 
-pub func Vec4.add (a: Vec4) -> (b: Vec4): Vec4 => return
-  $Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
-pub func Vec4.sub (a: Vec4) -> (b: Vec4): Vec4 => return
-  $Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
-pub func Vec4.mul (value: Vec4) -> (scale: F32): Vec4 => return
-  $Vec4 { x: value.x * scale, y: value.y * scale, z: value.z * scale, w: value.w * scale }
-pub func Vec4.dot (a: Vec4) -> (b: Vec4): F32 => return
-  a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+// Positive real powers without hidden platform intrinsics. Range reduction
+// extracts the IEEE-754 exponent/mantissa directly; `logarithm` is the checked
+// positive-input boundary.
+pub func log2 (value: F32) : F32 =>
+  if not (is_finite value):
+    return 0.0
+  let clamped = max 1.17549435e-38 value
+  let bits = F32.to_bits clamped
+  let exponent = U32.to_f32 (bits >> 23) - 127.0
+  let x = F32.from_bits ((bits & 0x007fffff) | 0x3f800000)
+  let y = (x - 1.0) / (x + 1.0)
+  let y2 = y * y
+  let series = 1.0 + y2 * (0.3333333333 + y2 * (0.2 + y2 * (0.1428571429 + y2 * (0.1111111111 + y2 * 0.0909090909))))
+  return exponent + 2.8853900818 * y * series
+
+pub func logarithm (value: F32) : Maybe F32 =>
+  if not (is_finite value) or value <= 0.0:
+    return $Nothing
+  return $Just (log2 value)
+
+pub func exp2 (value: F32) : F32 =>
+  if value != value:
+    return 0.0
+  let x = clamp (-126.0) 126.0 value
+  let exponent = floor x
+  let y = (x - exponent) * 0.69314718056
+  let result = 1.0 + y * (1.0 + y * (0.5 + y * (0.1666666667 + y * (0.0416666667 + y * (0.0083333333 + y * (0.0013888889 + y * 0.0001984127))))))
+  let scale = F32.from_bits (F32.to_u32 (exponent + 127.0) << 23)
+  return result * scale
+
+// e^x. Whole powers of two are taken out first (the reduced argument stays
+// within +-ln2/2), so the series' remainder is far below F32's precision.
+pub func exp (x: F32) : F32 =>
+  if not (is_finite x):
+    return if x > 0.0 then exp2 126.0 else 0.0
+  let t = clamp (-126.0) 126.0 (x * log2e)
+  let n = floor (t + 0.5)
+  let y = (t - n) * ln2
+  let series = 1.0 + y * (1.0 + y * (0.5 + y * (0.16666666666666666 + y * (0.041666666666666664 + y * (0.008333333333333333 + y * (0.001388888888888889 + y * (0.0001984126984126984 + y * 0.0000248015873015873)))))))
+  let scale = F32.from_bits (F32.to_u32 (n + 127.0) << 23)
+  return series * scale
+
+pub func ln (x: F32) : F32 => log2 x * ln2
+
+pub func pow (value: F32) -> (exponent: F32) : F32 =>
+  if not (is_finite value and is_finite exponent) or value <= 0.0:
+    return 0.0
+  return exp2 (log2 value * exponent)
 
 pub func Color.mul (value: Color) -> (scale: F32): Color => return
   $Color { r: value.r * scale, g: value.g * scale, b: value.b * scale, a: value.a }
@@ -120,6 +162,29 @@ pub func normalize3 (v: Vec3) : Maybe Vec3 =>
   if not unit:
     return $Nothing
   return $Just ($Vec3 { x, y, z })
+
+// Normalize `v` or return `fallback` when zero or nonfinite.
+pub func unit_or (v: Vec3) -> (fallback: Vec3) : Vec3 =>
+  return case normalize3 v of
+    $Just u => u
+    $Nothing => fallback
+
+// A unit vector perpendicular to `u`.
+pub func perpendicular (u: Vec3) : Vec3 =>
+  let axis = if abs u.x >= 0.9 then up else right
+  return unit_or (vector.Vec3.cross u axis) up
+
+// Clamp unit direction `dir` within `max_angle` radians of unit direction `axis`.
+pub func clamp_cone (dir: Vec3) -> (axis: Vec3) -> (max_angle: F32) : Vec3 =>
+  if not (max_angle >= 0.0) or max_angle >= 3.1415926:
+    return dir
+  let c = clamp (-1.0) 1.0 (vector.Vec3.dot axis dir)
+  let limit_cos = cos max_angle
+  if c >= limit_cos:
+    return dir
+  let perp = dir - axis * c
+  let side = unit_or perp (perpendicular axis)
+  return vector.Vec3.normalized (axis * limit_cos + side * sin max_angle)
 pub func normalize_quat (q: Quat) : Maybe Quat =>
   if not (finite_quat q) or q.x == 0.0 and q.y == 0.0 and q.z == 0.0 and q.w == 0.0:
     return $Nothing
@@ -530,6 +595,89 @@ pub func Mat4.perspective (focal: F32) => func (aspect: F32) => func (near: F32)
 // The sixteen lanes, column by column.
 pub func Mat4.lanes (m: Mat4) => return
   #[m.xx, m.xy, m.xz, m.xw, m.yx, m.yy, m.yz, m.yw, m.zx, m.zy, m.zz, m.zw, m.wx, m.wy, m.wz, m.ww]
+
+pub func finite_mat4 (m: Mat4) : Bool => return
+  is_finite m.xx and is_finite m.xy and is_finite m.xz and is_finite m.xw and
+  is_finite m.yx and is_finite m.yy and is_finite m.yz and is_finite m.yw and
+  is_finite m.zx and is_finite m.zy and is_finite m.zz and is_finite m.zw and
+  is_finite m.wx and is_finite m.wy and is_finite m.wz and is_finite m.ww
+
+pub func Mat4.mul (a: Mat4) -> (b: Mat4) : Mat4 => $Mat4 {
+  xx: a.xx * b.xx + a.yx * b.xy + a.zx * b.xz + a.wx * b.xw,
+  xy: a.xy * b.xx + a.yy * b.xy + a.zy * b.xz + a.wy * b.xw,
+  xz: a.xz * b.xx + a.yz * b.xy + a.zz * b.xz + a.wz * b.xw,
+  xw: a.xw * b.xx + a.yw * b.xy + a.zw * b.xz + a.ww * b.xw,
+  yx: a.xx * b.yx + a.yx * b.yy + a.zx * b.yz + a.wx * b.yw,
+  yy: a.xy * b.yx + a.yy * b.yy + a.zy * b.yz + a.wy * b.yw,
+  yz: a.xz * b.yx + a.yz * b.yy + a.zz * b.yz + a.wz * b.yw,
+  yw: a.xw * b.yx + a.yw * b.yy + a.zw * b.yz + a.ww * b.yw,
+  zx: a.xx * b.zx + a.yx * b.zy + a.zx * b.zz + a.wx * b.zw,
+  zy: a.xy * b.zx + a.yy * b.zy + a.zy * b.zz + a.wy * b.zw,
+  zz: a.xz * b.zx + a.yz * b.zy + a.zz * b.zz + a.wz * b.zw,
+  zw: a.xw * b.zx + a.yw * b.zy + a.zw * b.zz + a.ww * b.zw,
+  wx: a.xx * b.wx + a.yx * b.wy + a.zx * b.wz + a.wx * b.ww,
+  wy: a.xy * b.wx + a.yy * b.wy + a.zy * b.wz + a.wy * b.ww,
+  wz: a.xz * b.wx + a.yz * b.wy + a.zz * b.wz + a.wz * b.ww,
+  ww: a.xw * b.wx + a.yw * b.wy + a.zw * b.wz + a.ww * b.ww,
+}
+
+// Analytical 4x4 cofactor inverse; returns Nothing for singular or non-finite matrices.
+pub func Mat4.inverse (m: Mat4) : Maybe Mat4 =>
+  if not (finite_mat4 m):
+    return $Nothing
+  let m00 = m.xx
+  let m01 = m.yx
+  let m02 = m.zx
+  let m03 = m.wx
+  let m10 = m.xy
+  let m11 = m.yy
+  let m12 = m.zy
+  let m13 = m.wy
+  let m20 = m.xz
+  let m21 = m.yz
+  let m22 = m.zz
+  let m23 = m.wz
+  let m30 = m.xw
+  let m31 = m.yw
+  let m32 = m.zw
+  let m33 = m.ww
+  let s0 = m00 * m11 - m10 * m01
+  let s1 = m00 * m12 - m10 * m02
+  let s2 = m00 * m13 - m10 * m03
+  let s3 = m01 * m12 - m11 * m02
+  let s4 = m01 * m13 - m11 * m03
+  let s5 = m02 * m13 - m12 * m03
+  let c5 = m22 * m33 - m32 * m23
+  let c4 = m21 * m33 - m31 * m23
+  let c3 = m21 * m32 - m31 * m22
+  let c2 = m20 * m33 - m30 * m23
+  let c1 = m20 * m32 - m30 * m22
+  let c0 = m20 * m31 - m30 * m21
+  let det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+  if not (is_finite det) or abs det <= 1.0e-12:
+    return $Nothing
+  let inv = 1.0 / det
+  let out = $Mat4 {
+    xx: (m11 * c5 - m12 * c4 + m13 * c3) * inv,
+    xy: ((0.0 - m10) * c5 + m12 * c2 - m13 * c1) * inv,
+    xz: (m10 * c4 - m11 * c2 + m13 * c0) * inv,
+    xw: ((0.0 - m10) * c3 + m11 * c1 - m12 * c0) * inv,
+    yx: ((0.0 - m01) * c5 + m02 * c4 - m03 * c3) * inv,
+    yy: (m00 * c5 - m02 * c2 + m03 * c1) * inv,
+    yz: ((0.0 - m00) * c4 + m01 * c2 - m03 * c0) * inv,
+    yw: (m00 * c3 - m01 * c1 + m02 * c0) * inv,
+    zx: (m31 * s5 - m32 * s4 + m33 * s3) * inv,
+    zy: ((0.0 - m30) * s5 + m32 * s2 - m33 * s1) * inv,
+    zz: (m30 * s4 - m31 * s2 + m33 * s0) * inv,
+    zw: ((0.0 - m30) * s3 + m31 * s1 - m32 * s0) * inv,
+    wx: ((0.0 - m21) * s5 + m22 * s4 - m23 * s3) * inv,
+    wy: (m20 * s5 - m22 * s2 + m23 * s1) * inv,
+    wz: ((0.0 - m20) * s4 + m21 * s2 - m23 * s0) * inv,
+    ww: (m20 * s3 - m21 * s1 + m22 * s0) * inv,
+  }
+  if not (finite_mat4 out):
+    return $Nothing
+  return $Just out
 
 // Distance along the ray from `origin` along unit `direction` to the sphere,
 // or to where it leaves when it starts inside.

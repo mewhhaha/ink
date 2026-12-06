@@ -7,7 +7,6 @@
 //! Key items: [`Material`], [`Listener`], [`Source`], [`Config`], [`uniform_material`].
 
 import { Vec3 } from "std/vector"
-import * as color from "../color"
 import * as math from "../math"
 import * as random from "../random"
 import * as render from "../render"
@@ -17,8 +16,6 @@ import * as sound from "../sound"
 pub const speed_of_sound: F32 = 343.0
 pub const acoustics_ext_tag: U32 = 65004
 pub const max_early_taps: U32 = 16
-pub const ln2: F32 = 0.6931471805599453
-pub const log2e: F32 = 1.4426950408889634
 pub const golden_angle: F32 = 2.399963229728653
 
 // Atmospheric air absorption coefficients (Nepers/m) at ~250 Hz, ~1 kHz, ~4 kHz.
@@ -192,18 +189,6 @@ pub const default_room = $RoomAcoustics {
 func finite_clamp (lo: F32) -> (hi: F32) -> (fallback: F32) -> (v: F32) : F32 =>
   if is_finite v then clamp lo hi v else fallback
 
-func exp_f32 (x: F32) : F32 =>
-  if not (is_finite x):
-    return if x > 0.0 then color.exp2 126.0 else 0.0
-  let t = clamp (-126.0) 126.0 (x * log2e)
-  let n = floor (t + 0.5)
-  let y = (t - n) * ln2
-  let series = 1.0 + y * (1.0 + y * (0.5 + y * (0.16666666666666666 + y * (0.041666666666666664 + y * (0.008333333333333333 + y * (0.001388888888888889 + y * (0.0001984126984126984 + y * 0.0000248015873015873)))))))
-  let scale = F32.from_bits (F32.to_u32 (n + 127.0) << 23)
-  return series * scale
-
-func ln_f32 (x: F32) : F32 => color.log2 (max 0.000001 x) * ln2
-
 func dot3 (a: Vec3) -> (b: Vec3) : F32 => a.x * b.x + a.y * b.y + a.z * b.z
 
 func cross3 (a: Vec3) -> (b: Vec3) : Vec3 =>
@@ -293,7 +278,7 @@ func sanitize_material (m: Material) : Material => $Material {
 // T60 = 0.04025 * mfp / (-ln(1 - alpha) + air_m * mfp)
 func eyring_rt60 (mfp: F32) -> (absorption: F32) -> (air_coeff: F32) -> (outdoor: F32) : F32 =>
   let alpha = clamp 0.01 0.98 absorption
-  let wall_loss = F32.neg (ln_f32 (1.0 - alpha))
+  let wall_loss = F32.neg (math.ln (max 0.000001 (1.0 - alpha)))
   let air_loss = air_coeff * mfp
   let raw = 0.04025 * mfp / max 0.015 (wall_loss + air_loss)
   let enclosed = 1.0 - 0.85 * clamp 0.0 1.0 outdoor
@@ -433,9 +418,9 @@ pub func trace_room (cfg: Config) -> (listener: Listener) -> (world: scene.Scene
           abs_mid_sum := self + mat.absorption_mid
           abs_high_sum := self + mat.absorption_high
 
-          let air_lo = exp_f32 (F32.neg (air_absorb_low * seg))
-          let air_md = exp_f32 (F32.neg (air_absorb_mid * seg))
-          let air_hi = exp_f32 (F32.neg (air_absorb_high * seg))
+          let air_lo = math.exp (F32.neg (air_absorb_low * seg))
+          let air_md = math.exp (F32.neg (air_absorb_mid * seg))
+          let air_hi = math.exp (F32.neg (air_absorb_high * seg))
           let ref_lo = 1.0 - mat.absorption_low
           let ref_md = 1.0 - mat.absorption_mid
           let ref_hi = 1.0 - mat.absorption_high
@@ -698,7 +683,7 @@ pub func trace_source (cfg: Config) -> (listener: Listener) -> (source: Source) 
             if clear2:
               let detour = max 0.0 (d1 + d2 - dist)
               let path_ratio = dist / max 0.05 (d1 + d2)
-              let w = exp_f32 (F32.neg (detour * 0.38)) * path_ratio
+              let w = math.exp (F32.neg (detour * 0.38)) * path_ratio
               if w > diff_best:
                 diff_best := w
               diff_weight := self + w
@@ -743,9 +728,9 @@ pub func trace_source (cfg: Config) -> (listener: Listener) -> (source: Source) 
               let arrive = math.vec3 (F32.neg ldir.x) (F32.neg ldir.y) (F32.neg ldir.z)
               let pan = clamp (-1.0) 1.0 (dot3 arrive right)
               let atten = refl_norm * ref_d / (ref_d + total_d * 0.65)
-              let gl = clamp 0.0 1.5 ((1.0 - mat.absorption_low) * exp_f32 (F32.neg (air_absorb_low * total_d)) * atten)
-              let gm = clamp 0.0 1.5 ((1.0 - mat.absorption_mid) * exp_f32 (F32.neg (air_absorb_mid * total_d)) * atten)
-              let gh = clamp 0.0 1.5 ((1.0 - mat.absorption_high) * exp_f32 (F32.neg (air_absorb_high * total_d)) * atten)
+              let gl = clamp 0.0 1.5 ((1.0 - mat.absorption_low) * math.exp (F32.neg (air_absorb_low * total_d)) * atten)
+              let gm = clamp 0.0 1.5 ((1.0 - mat.absorption_mid) * math.exp (F32.neg (air_absorb_mid * total_d)) * atten)
+              let gh = clamp 0.0 1.5 ((1.0 - mat.absorption_high) * math.exp (F32.neg (air_absorb_high * total_d)) * atten)
               early_energy := self + (gl + gm + gh) / 3.0
               taps := @storage.push self ($ReflectionTap {
                 delay_s: extra_delay,
@@ -765,7 +750,7 @@ pub func trace_source (cfg: Config) -> (listener: Listener) -> (source: Source) 
   let effective_occ = clamp 0.0 1.0 (1.0 - path_energy)
 
   // Physical lowpass combining air absorption over distance, wall transmission tilt, and diffraction.
-  let air_lp = 20000.0 * exp_f32 (F32.neg (air_absorb_high * dist * 4.5))
+  let air_lp = 20000.0 * math.exp (F32.neg (air_absorb_high * dist * 4.5))
   let hf_ratio = clamp 0.02 1.0 ((open_share + raw_occ * (trans_high + diffraction * 0.42)) / max 0.05 path_energy)
   let mat_lp = 450.0 + 19550.0 * hf_ratio * hf_ratio
   let lowpass_hz = clamp 400.0 20000.0 (min air_lp mat_lp)
@@ -796,7 +781,7 @@ pub func smooth_room (rate: F32) -> (dt: F32) -> (prev: RoomAcoustics) -> (targe
     return prev
   if not (is_finite rate) or rate <= 0.0:
     return target
-  let a = clamp 0.0 1.0 (1.0 - exp_f32 (F32.neg (rate * dt)))
+  let a = clamp 0.0 1.0 (1.0 - math.exp (F32.neg (rate * dt)))
   return $RoomAcoustics {
     decay: F32.lerp prev.decay target.decay a,
     rt60_low: F32.lerp prev.rt60_low target.rt60_low a,
@@ -820,7 +805,7 @@ pub func smooth_source (rate: F32) -> (dt: F32) -> (prev: SourceAcoustics) -> (t
     return prev
   if not (is_finite rate) or rate <= 0.0:
     return target
-  let a = clamp 0.0 1.0 (1.0 - exp_f32 (F32.neg (rate * dt)))
+  let a = clamp 0.0 1.0 (1.0 - math.exp (F32.neg (rate * dt)))
   let ap = math.vec3
     (F32.lerp prev.apparent_position.x target.apparent_position.x a)
     (F32.lerp prev.apparent_position.y target.apparent_position.y a)

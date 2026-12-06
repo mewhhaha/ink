@@ -1,6 +1,6 @@
 //! HDR transfer functions, exposure, tone mapping curves, color grading, CDL, and LUT tables.
 //!
-//! Key items: [`Grade`], [`Cdl`], [`Table`], [`log2`], [`logarithm`].
+//! Key items: [`Grade`], [`Cdl`], [`Table`], [`linear`], [`srgb`].
 //!
 //! ```squid
 //! let lin = linear_channel 0.5
@@ -11,54 +11,18 @@
 import { Vec3 } from "std/vector"
 import * as math from "./math"
 
-// Positive real powers without hidden platform intrinsics. Range reduction
-// extracts the IEEE-754 exponent/mantissa directly (bit-identical to binary
-// power-of-2 scaling for normal values); unchecked helpers require finite values.
-// logarithm is the checked positive-input boundary.
-pub func log2 (value: F32) =>
-  if not (is_finite value):
-    return 0.0
-  let clamped = max 1.17549435e-38 value
-  let bits = F32.to_bits clamped
-  let exponent = U32.to_f32 (bits >> 23) - 127.0
-  let x = F32.from_bits ((bits & 0x007fffff) | 0x3f800000)
-  let y = (x - 1.0) / (x + 1.0)
-  let y2 = y * y
-  let series = 1.0 + y2 * (0.3333333333 + y2 * (0.2 + y2 * (0.1428571429 + y2 * (0.1111111111 + y2 * 0.0909090909))))
-  return exponent + 2.8853900818 * y * series
-
-pub func logarithm (value: F32) : Maybe F32 =>
-  if not (is_finite value) or value <= 0.0:
-    return $Nothing
-  return $Just (log2 value)
-
-pub func exp2 (value: F32) =>
-  if value != value:
-    return 0.0
-  let x = clamp (-126.0) 126.0 value
-  let exponent = floor x
-  let y = (x - exponent) * 0.69314718056
-  let result = 1.0 + y * (1.0 + y * (0.5 + y * (0.1666666667 + y * (0.0416666667 + y * (0.0083333333 + y * (0.0013888889 + y * 0.0001984127))))))
-  let scale = F32.from_bits (F32.to_u32 (exponent + 127.0) << 23)
-  return result * scale
-
-pub func power (value: F32) => func (exponent: F32) =>
-  if value <= 0.0:
-    return 0.0
-  return exp2 (log2 value * exponent)
-
 // Transfer functions preserve alpha, and do not clamp HDR values to one.
 pub func linear_channel (value: F32) =>
   if value <= 0.04045:
     return value / 12.92
-  return power ((value + 0.055) / 1.055) 2.4
+  return math.pow ((value + 0.055) / 1.055) 2.4
 pub func srgb_channel (value: F32) =>
   if value <= 0.0031308:
     return value * 12.92
-  return 1.055 * power value (1.0 / 2.4) - 0.055
+  return 1.055 * math.pow value (1.0 / 2.4) - 0.055
 pub func linear (c: math.Color) => math.rgba (linear_channel c.r) (linear_channel c.g) (linear_channel c.b) c.a
 pub func srgb (c: math.Color) => math.rgba (srgb_channel c.r) (srgb_channel c.g) (srgb_channel c.b) c.a
-pub func expose (stops: F32) => func (c: math.Color) => math.Color.mul c (exp2 stops)
+pub func expose (stops: F32) => func (c: math.Color) => math.Color.mul c (math.exp2 stops)
 pub func luminance (c: math.Color) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
 
 // ACES-inspired fitted display curve, not the full ACES colour pipeline.
@@ -83,7 +47,7 @@ pub const histogram_bins = 256
 pub func histogram_bin (low: F32) => func (high: F32) => func (light: F32) : U32 =>
   if not (is_finite low and is_finite high and is_finite light) or high <= low or not (light > 0.0):
     return 0
-  let position = (log2 light - low) * 256.0 / (high - low)
+  let position = (math.log2 light - low) * 256.0 / (high - low)
   if not (is_finite position):
     return 0
   return F32.to_u32 (clamp 0.0 255.0 position)
@@ -128,7 +92,7 @@ pub func trimmed_average (bins: &[U32]) => func (low: F32) => func (high: F32) =
 // linear luminance `target` (0.18 is middle grey), plus `compensation`, within
 // `least` to `most`.
 pub func exposure_goal (average: F32) => func (target: F32) => func (compensation: F32) => func (least: F32) => func (most: F32) : F32 =>
-  return clamp least most (log2 target - average + compensation)
+  return clamp least most (math.log2 target - average + compensation)
 
 // One step of adaptation from `current` toward `goal` over `dt` seconds: it closes
 // 1 - exp(-rate * dt) of the distance, at `brighten` going up and `darken` going
@@ -138,7 +102,7 @@ pub func adapt (current: F32) => func (goal: F32) => func (brighten: F32) => fun
   let rate = darken
   if goal > current:
     rate := brighten
-  return clamp least most (current + (goal - current) * (1.0 - exp2 (F32.neg rate * dt * 1.4426950408889634)))
+  return clamp least most (current + (goal - current) * (1.0 - math.exp2 (F32.neg rate * dt * 1.4426950408889634)))
 
 // Grading. `grade` is what Pen's present pass does to the exposed light, in
 // linear light and in a log encoding of it (ACEScc: the Academy's S-2014-003
@@ -194,12 +158,12 @@ pub func cc_encode_one (x: F32) : F32 =>
   if x <= 0.0:
     return cc_low
   if x < 3.0517578125e-05:
-    return (log2 (1.52587890625e-05 + x * 0.5) + 9.72) / 17.52
-  return (log2 x + 9.72) / 17.52
+    return (math.log2 (1.52587890625e-05 + x * 0.5) + 9.72) / 17.52
+  return (math.log2 x + 9.72) / 17.52
 pub func cc_decode_one (v: F32) : F32 =>
   if v < cc_break:
-    return max 0.0 ((exp2 (v * 17.52 - 9.72) - 1.52587890625e-05) * 2.0)
-  return min 65504.0 (exp2 (v * 17.52 - 9.72))
+    return max 0.0 ((math.exp2 (v * 17.52 - 9.72) - 1.52587890625e-05) * 2.0)
+  return min 65504.0 (math.exp2 (v * 17.52 - 9.72))
 
 // A look-up table: `size` slices of `size` by `size` texels, as the host's strip
 // holds them. `texels` are three floats each, texel (r, g, b) at
@@ -268,7 +232,7 @@ pub func grade_contrast (pivot: F32) => func (contrast: F32) => func (x: F32) : 
 pub func grade_cdl (gain: F32) => func (lift: F32) => func (gamma: F32) => func (x: F32) : F32 =>
   if not (is_finite gamma) or gamma <= 0.0:
     return 0.0
-  return power (max 0.0 (x * gain + lift)) (1.0 / gamma)
+  return math.pow (max 0.0 (x * gain + lift)) (1.0 / gamma)
 
 // The tables' part of the grade: `light` in log, what the tables do to the part of
 // it within 0 to 1 (the first, blended toward the second by `g.lut_blend`)
@@ -297,9 +261,9 @@ pub func grade (g: Grade) => func (cdl: Cdl) => func (a: Maybe Table) => func (b
   let green = max 0.0 light.g * factor
   let blue = max 0.0 light.b * factor
   if g.temperature != 0.0 or g.tint != 0.0 or g.exposure != 0.0:
-    r := self * exp2 (0.5 * g.temperature + 0.25 * g.tint + g.exposure)
-    green := self * exp2 (F32.neg 0.5 * g.tint + g.exposure)
-    blue := self * exp2 (F32.neg 0.5 * g.temperature + 0.25 * g.tint + g.exposure)
+    r := self * math.exp2 (0.5 * g.temperature + 0.25 * g.tint + g.exposure)
+    green := self * math.exp2 (F32.neg 0.5 * g.tint + g.exposure)
+    blue := self * math.exp2 (F32.neg 0.5 * g.temperature + 0.25 * g.tint + g.exposure)
   if g.contrast != 1.0:
     let pivot = cc_encode_one g.pivot
     r := grade_contrast pivot g.contrast r
@@ -360,7 +324,7 @@ func agx_contrast (x: F32) : F32 =>
   return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
 
 func agx_curve_channel (v: F32) : F32 =>
-  let logged = log2 (max 1.0e-10 v)
+  let logged = math.log2 (max 1.0e-10 v)
   let t = clamp 0.0 1.0 ((logged + 12.47393) / (4.026069 + 12.47393))
   return agx_contrast t
 
@@ -375,9 +339,9 @@ pub func tonemap_agx (c: math.Color) : math.Color =>
   let p1 = agx_curve_channel c1
   let p2 = agx_curve_channel c2
   let luma = 0.2126 * p0 + 0.7152 * p1 + 0.0722 * p2
-  let q0 = luma + (power (max 0.0 p0) 1.15 - luma) * 1.15
-  let q1 = luma + (power (max 0.0 p1) 1.15 - luma) * 1.15
-  let q2 = luma + (power (max 0.0 p2) 1.15 - luma) * 1.15
+  let q0 = luma + (math.pow (max 0.0 p0) 1.15 - luma) * 1.15
+  let q1 = luma + (math.pow (max 0.0 p1) 1.15 - luma) * 1.15
+  let q2 = luma + (math.pow (max 0.0 p2) 1.15 - luma) * 1.15
   let o0 = clamp 0.0 1.0 (1.19687900512017 * q0 - 0.0980208811401368 * q1 - 0.0990297440797205 * q2)
   let o1 = clamp 0.0 1.0 ((0.0 - 0.0528968517574562) * q0 + 1.15190312990417 * q1 - 0.0989611768448433 * q2)
   let o2 = clamp 0.0 1.0 ((0.0 - 0.0529716355144438) * q0 - 0.0980434501171241 * q1 + 1.15107367264116 * q2)
