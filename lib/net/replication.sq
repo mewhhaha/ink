@@ -17,10 +17,12 @@ pub const packet_magic = 0x52504C31
 pub const ack_magic = 0x52504C41
 pub const version = 1
 pub const header_words = 7
+
 pub type Snapshots is data = $Snapshots {
   lanes: U32, capacity: U32, count: U32,
   times: #[F32], seqs: #[U32], words: #[U32],
 }
+
 // Sample result. `from` and `to` index the store; Exact and Held use `from`.
 pub type Kind is data = $Empty | $Held | $Exact | $Interpolated | $Extrapolated
 pub type Sample is data = $Sample { kind: Kind, from: U32, to: U32, alpha: F32 }
@@ -31,7 +33,7 @@ pub const missing_baseline = 2
 pub const rejected = 3
 pub type Header is data = $Header { seq: U32, baseline: U32, time: F32, lanes: U32 }
 
-pub func snapshots (lanes: U32) -> (capacity: U32) : Snapshots =>
+pub func snapshots (lanes: U32) -> (capacity: U32): Snapshots =>
   if lanes == 0 or capacity == 0 or capacity > 4294967295 / lanes:
     return @panic "snapshot store needs lanes and capacity"
   return $Snapshots {
@@ -40,12 +42,12 @@ pub func snapshots (lanes: U32) -> (capacity: U32) : Snapshots =>
     words: array.fill (capacity * lanes) 0,
   }
 
-pub func word_of (value: F32) : U32 => F32.to_bits value
-pub func f32_of (word: U32) : F32 => F32.from_bits word
+pub func word_of (value: F32): U32 => F32.to_bits value
+pub func f32_of (word: U32): F32 => F32.from_bits word
 
 // Linear interpolation of an F32 lane held as bits; weight is unclamped, so
 // extrapolation passes through the same callback. Exact at 0 and 1.
-pub func blend_f32 (a: U32) -> (b: U32) -> (t: F32) : U32 =>
+pub func blend_f32 (a: U32) -> (b: U32) -> (t: F32): U32 =>
   if t == 0.0 or a == b:
     return a
   if t == 1.0:
@@ -58,73 +60,80 @@ pub func blend_f32 (a: U32) -> (b: U32) -> (t: F32) : U32 =>
   if is_finite x and is_finite y and is_finite t and t >= 0.0 and t <= 1.0:
     return word_of (x * (1.0 - t) + y * t)
   return word_of (x + diff * t)
-// Lane callback that blends every lane as F32.
-pub func lerp_f32 (_lane: U32) -> (a: U32) -> (b: U32) -> (t: F32) : U32 => blend_f32 a b t
 
-pub func index_of (store: Snapshots) -> (seq: U32) : Maybe U32 =>
-  for i in 0 .. store.count:
+// Lane callback that blends every lane as F32.
+pub func lerp_f32 (_lane: U32) -> (a: U32) -> (b: U32) -> (t: F32): U32 => blend_f32 a b t
+
+pub func index_of (store: Snapshots) -> (seq: U32): Maybe U32 =>
+  for i in 0..store.count:
     if store.seqs[i] == seq:
       return $Just i
   return $Nothing
-pub func newest (store: Snapshots) : Maybe U32 =>
+
+pub func newest (store: Snapshots): Maybe U32 =>
   if store.count == 0:
     return $Nothing
   return $Just (store.count - 1)
-pub func time_at (store: Snapshots) -> (index: U32) : F32 => store.times[index]
-pub func seq_at (store: Snapshots) -> (index: U32) : U32 => store.seqs[index]
+
+pub func time_at (store: Snapshots) -> (index: U32): F32 => store.times[index]
+pub func seq_at (store: Snapshots) -> (index: U32): U32 => store.seqs[index]
+
 // Borrowed lane row; valid until the store changes.
-pub func row (store: Snapshots) -> (index: U32) : &[U32] =>
+pub func row (store: Snapshots) -> (index: U32): &[U32] =>
   if index >= store.count:
     return @panic "snapshot index outside store"
   return &store.words[index * store.lanes..(index + 1) * store.lanes]
 
-pub func remove_at (store: own Snapshots) -> (index: U32) : Snapshots =>
+pub func remove_at (store: own Snapshots) -> (index: U32): Snapshots =>
   if store.count == 0 or index >= store.count:
     return store
-  for i in index .. store.count - 1:
+  for i in index..store.count - 1:
     store.times[i] := store.times[i + 1]
     store.seqs[i] := store.seqs[i + 1]
-    for lane in 0 .. store.lanes:
+    for lane in 0..store.lanes:
       store.words[i * store.lanes + lane] := store.words[(i + 1) * store.lanes + lane]
   store.count := store.count - 1
   return store
 
 // Insert in time order. Returns false (store unchanged) for non-finite time,
 // a lane count mismatch, a duplicate sequence, or a row older than a full store.
-pub func push (time: F32) -> (seq: U32) -> (values: &[U32]) -> (store: own Snapshots) : (Snapshots, Bool) =>
-  if not (is_finite time) or values.length != store.lanes:
-    return (store, false)
-  if Maybe.is_some (index_of store seq):
-    return (store, false)
-  if store.count == store.capacity:
-    if time < store.times[0]:
+pub func push (time: F32)
+  -> (seq: U32)
+  -> (values: &[U32])
+  -> (store: own Snapshots): (Snapshots, Bool) =>
+    if not (is_finite time) or values.length != store.lanes:
       return (store, false)
-    store := remove_at store 0
-  let at = store.count
-  for i in 0 .. store.count:
-    if store.times[i] > time and at == store.count:
-      at := i
-  for k in 0 .. store.count - at:
-    let i = store.count - 1 - k
-    store.times[i + 1] := store.times[i]
-    store.seqs[i + 1] := store.seqs[i]
-    for lane in 0 .. store.lanes:
-      store.words[(i + 1) * store.lanes + lane] := store.words[i * store.lanes + lane]
-  store.times[at] := time
-  store.seqs[at] := seq
-  for lane in 0 .. store.lanes:
-    store.words[at * store.lanes + lane] := values[lane]
-  store.count := store.count + 1
-  return (store, true)
+    if Maybe.is_some (index_of store seq):
+      return (store, false)
+    if store.count == store.capacity:
+      if time < store.times[0]:
+        return (store, false)
+      store := remove_at store 0
+    let at = store.count
+    for i in 0..store.count:
+      if store.times[i] > time and at == store.count:
+        at := i
+    for k in 0..store.count - at:
+      let i = store.count - 1 - k
+      store.times[i + 1] := store.times[i]
+      store.seqs[i + 1] := store.seqs[i]
+      for lane in 0..store.lanes:
+        store.words[(i + 1) * store.lanes + lane] := store.words[i * store.lanes + lane]
+    store.times[at] := time
+    store.seqs[at] := seq
+    for lane in 0..store.lanes:
+      store.words[at * store.lanes + lane] := values[lane]
+    store.count := store.count + 1
+    return (store, true)
 
 // Drop rows that can no longer bracket `time`: everything before the newest
 // row at or before it.
-pub func trim (time: F32) -> (store: own Snapshots) : Snapshots =>
+pub func trim (time: F32) -> (store: own Snapshots): Snapshots =>
   let keep = 0
-  for i in 0 .. store.count:
+  for i in 0..store.count:
     if store.times[i] <= time:
       keep := i
-  for 0 .. keep:
+  for 0..keep:
     store := remove_at store 0
   return store
 
@@ -134,48 +143,54 @@ pub func trim (time: F32) -> (store: own Snapshots) : Snapshots =>
 // most `max_extrapolation` seconds beyond it (weight above one); later times
 // hold the extrapolated end. Before the oldest row, or with one row, the
 // nearest row is held. `out` receives lanes only when the store is not empty.
-pub func sample (store: Snapshots) -> (time: F32) -> (max_extrapolation: F32) -> (lerp: U32 -> U32 -> U32 -> F32 -> U32) -> (out: own #[U32]) : (#[U32], Sample) =>
-  let lanes = store.lanes
-  if store.count == 0 or not (is_finite time) or out.length != lanes:
-    return (out, $Sample { kind: $Empty, from: 0, to: 0, alpha: 0.0 })
-  let last = store.count - 1
-  if time < store.times[0]:
-    for lane in 0 .. lanes:
-      out[lane] := store.words[lane]
-    return (out, $Sample { kind: $Held, from: 0, to: 0, alpha: 0.0 })
-  if time >= store.times[last]:
-    let span = if last > 0 then store.times[last] - store.times[last - 1] else 0.0
-    let raw_ahead = time - store.times[last]
-    let ahead = if is_finite max_extrapolation then clamp 0.0 raw_ahead max_extrapolation else 0.0
-    let alpha = if span > 0.0 and is_finite span then 1.0 + ahead / span else 0.0
-    if time == store.times[last] or span <= 0.0 or not (is_finite span) or ahead <= 0.0 or not (is_finite ahead) or not (is_finite alpha):
-      for lane in 0 .. lanes:
-        out[lane] := store.words[last * lanes + lane]
-      let exact = time == store.times[last]
-      return (out, $Sample { kind: if exact then $Exact else $Held, from: last, to: last, alpha: 0.0 })
-    for lane in 0 .. lanes:
-      out[lane] := lerp lane store.words[(last - 1) * lanes + lane] store.words[last * lanes + lane] alpha
-    return (out, $Sample { kind: $Extrapolated, from: last - 1, to: last, alpha })
-  let at = 0
-  for i in 0 .. last:
-    if store.times[i] <= time:
-      at := i
-  if store.times[at] == time:
-    for lane in 0 .. lanes:
-      out[lane] := store.words[at * lanes + lane]
-    return (out, $Sample { kind: $Exact, from: at, to: at, alpha: 0.0 })
-  let t0 = store.times[at]
-  let t1 = store.times[at + 1]
-  let span = t1 - t0
-  let raw_alpha = if is_finite span and span > 0.0 then (time - t0) / span else ((time * 0.5 - t0 * 0.5) / (t1 * 0.5 - t0 * 0.5))
-  let alpha = if is_finite raw_alpha then clamp 0.0 1.0 raw_alpha else 0.0
-  for lane in 0 .. lanes:
-    out[lane] := lerp lane store.words[at * lanes + lane] store.words[(at + 1) * lanes + lane] alpha
-  return (out, $Sample { kind: $Interpolated, from: at, to: at + 1, alpha })
+pub func sample (store: Snapshots)
+  -> (time: F32)
+  -> (max_extrapolation: F32)
+  -> (lerp: U32 -> U32 -> U32 -> F32 -> U32)
+  -> (out: own #[U32]): (#[U32], Sample) =>
+    let lanes = store.lanes
+    if store.count == 0 or not (is_finite time) or out.length != lanes:
+      return (out, $Sample { kind: $Empty, from: 0, to: 0, alpha: 0.0 })
+    let last = store.count - 1
+    if time < store.times[0]:
+      for lane in 0..lanes:
+        out[lane] := store.words[lane]
+      return (out, $Sample { kind: $Held, from: 0, to: 0, alpha: 0.0 })
+    if time >= store.times[last]:
+      let span = if last > 0 then store.times[last] - store.times[last - 1] else 0.0
+      let raw_ahead = time - store.times[last]
+      let ahead = if is_finite max_extrapolation then clamp 0.0 raw_ahead max_extrapolation else 0.0
+      let alpha = if span > 0.0 and is_finite span then 1.0 + ahead / span else 0.0
+      if time == store.times[last] or span <= 0.0 or not (is_finite span) or ahead <= 0.0 or not (is_finite ahead) or not (is_finite alpha):
+        for lane in 0..lanes:
+          out[lane] := store.words[last * lanes + lane]
+        let exact = time == store.times[last]
+        return (out, $Sample { kind: if exact then $Exact else $Held, from: last, to: last, alpha: 0.0 })
+      for lane in 0..lanes:
+        out[lane] := lerp lane store.words[(last - 1) * lanes + lane] store.words[last * lanes + lane] alpha
+      return (out, $Sample { kind: $Extrapolated, from: last - 1, to: last, alpha })
+    let at = 0
+    for i in 0..last:
+      if store.times[i] <= time:
+        at := i
+    if store.times[at] == time:
+      for lane in 0..lanes:
+        out[lane] := store.words[at * lanes + lane]
+      return (out, $Sample { kind: $Exact, from: at, to: at, alpha: 0.0 })
+    let t0 = store.times[at]
+    let t1 = store.times[at + 1]
+    let span = t1 - t0
+    let raw_alpha = if is_finite span and span > 0.0
+      then (time - t0) / span
+      else (time * 0.5 - t0 * 0.5) / (t1 * 0.5 - t0 * 0.5)
+    let alpha = if is_finite raw_alpha then clamp 0.0 1.0 raw_alpha else 0.0
+    for lane in 0..lanes:
+      out[lane] := lerp lane store.words[at * lanes + lane] store.words[(at + 1) * lanes + lane] alpha
+    return (out, $Sample { kind: $Interpolated, from: at, to: at + 1, alpha })
 
-pub func mask_words (lanes: U32) : U32 => if lanes == 0 then 0 else (lanes - 1) / 32 + 1
+pub func mask_words (lanes: U32): U32 => if lanes == 0 then 0 else (lanes - 1) / 32 + 1
 
-pub func seal_words (packet: #[U32]) : U32 =>
+pub func seal_words (packet: #[U32]): U32 =>
   let state: U32 = 0x9E3779B9
   for word in packet:
     state := hash.combine self word
@@ -184,51 +199,55 @@ pub func seal_words (packet: #[U32]) : U32 =>
 // Packet: magic, version, lanes, seq, baseline (none = full), time bits, then a
 // full row, or the changed-lane mask and the changed values in lane order, and
 // a final hash of all earlier words.
-pub func encode (seq: U32) -> (time: F32) -> (baseline: U32) -> (base: &[U32]) -> (current: &[U32]) : #[U32] =>
-  let lanes = current.length
-  let full = baseline == none
-  if not (is_finite time) or lanes == 0 or (not full and base.length != lanes):
-    return @panic "invalid replication packet input"
-  if full:
-    let out: #[U32] = Array.with_capacity (7 + lanes)
-    out := self.push packet_magic
-    out := self.push version
-    out := self.push lanes
-    out := self.push seq
-    out := self.push baseline
-    out := self.push (word_of time)
-    out := self.extend_view current
+pub func encode (seq: U32)
+  -> (time: F32)
+  -> (baseline: U32)
+  -> (base: &[U32])
+  -> (current: &[U32]): #[U32] =>
+    let lanes = current.length
+    let full = baseline == none
+    if not (is_finite time) or lanes == 0 or (not full and base.length != lanes):
+      return @panic "invalid replication packet input"
+    if full:
+      let out: #[U32] = Array.with_capacity (7 + lanes)
+      out := self.push packet_magic
+      out := self.push version
+      out := self.push lanes
+      out := self.push seq
+      out := self.push baseline
+      out := self.push (word_of time)
+      out := self.extend_view current
+      out := self.push (seal_words out)
+      return out
+    let groups = mask_words lanes
+    let out = Array.create (6 + groups) 0
+    out[0] := packet_magic
+    out[1] := version
+    out[2] := lanes
+    out[3] := seq
+    out[4] := baseline
+    out[5] := word_of time
+    for group in 0..groups:
+      let base_lane = group << 5
+      let limit = min 32 (lanes - base_lane)
+      let mask: U32 = 0
+      for bit in 0..limit:
+        let lane = base_lane + bit
+        let value = current[lane]
+        if value != base[lane]:
+          mask := self | (1 << bit)
+          out := self.push value
+      out[6 + group] := mask
     out := self.push (seal_words out)
     return out
-  let groups = mask_words lanes
-  let out = Array.create (6 + groups) 0
-  out[0] := packet_magic
-  out[1] := version
-  out[2] := lanes
-  out[3] := seq
-  out[4] := baseline
-  out[5] := word_of time
-  for group in 0 .. groups:
-    let base_lane = group << 5
-    let limit = min 32 (lanes - base_lane)
-    let mask: U32 = 0
-    for bit in 0 .. limit:
-      let lane = base_lane + bit
-      let value = current[lane]
-      if value != base[lane]:
-        mask := self | (1 << bit)
-        out := self.push value
-    out[6 + group] := mask
-  out := self.push (seal_words out)
-  return out
 
 // Strictly validate framing, hash, padding and exact length. No state changes.
-pub func decode_header (lanes: U32) -> (packet: &[U32]) : Maybe Header =>
+pub func decode_header (lanes: U32) -> (packet: &[U32]): Maybe Header =>
   let count = packet.length
   if count < header_words + 1 or packet[0] != packet_magic or packet[1] != version or packet[2] != lanes or lanes == 0:
     return $Nothing
   let state: U32 = 0x9E3779B9
-  for i in 0 .. count - 1:
+  for i in 0..count - 1:
     state := hash.combine self packet[i]
   if state != packet[count - 1]:
     return $Nothing
@@ -245,7 +264,7 @@ pub func decode_header (lanes: U32) -> (packet: &[U32]) : Maybe Header =>
     if body < groups:
       return $Nothing
     let changed: U32 = 0
-    for group in 0 .. groups:
+    for group in 0..groups:
       let mask = packet[6 + group]
       if group == groups - 1 and lanes % 32 != 0 and (mask >> (lanes % 32)) != 0:
         return $Nothing
@@ -254,34 +273,37 @@ pub func decode_header (lanes: U32) -> (packet: &[U32]) : Maybe Header =>
       return $Nothing
   return $Just ($Header { seq: packet[3], baseline, time, lanes })
 
-func decode_body (header: Header) -> (packet: &[U32]) -> (base: &[U32]) -> (out: own #[U32]) : (#[U32], Bool) =>
-  let lanes = out.length
-  if header.baseline == none:
-    for lane in 0 .. lanes:
-      out[lane] := packet[6 + lane]
+func decode_body (header: Header)
+  -> (packet: &[U32])
+  -> (base: &[U32])
+  -> (out: own #[U32]): (#[U32], Bool) =>
+    let lanes = out.length
+    if header.baseline == none:
+      for lane in 0..lanes:
+        out[lane] := packet[6 + lane]
+      return (out, true)
+    if base.length != lanes:
+      return (out, false)
+    let groups = mask_words lanes
+    let at = 6 + groups
+    for group in 0..groups:
+      let base_lane = group << 5
+      let limit = min 32 (lanes - base_lane)
+      for bit in 0..limit:
+        out[base_lane + bit] := base[base_lane + bit]
+      let mask = packet[6 + group]
+      for 0..32:
+        if mask == 0:
+          break
+        let bit = U32.trailing_zeros mask
+        out[base_lane + bit] := packet[at]
+        at := self + 1
+        mask := self & (self - 1)
     return (out, true)
-  if base.length != lanes:
-    return (out, false)
-  let groups = mask_words lanes
-  let at = 6 + groups
-  for group in 0 .. groups:
-    let base_lane = group << 5
-    let limit = min 32 (lanes - base_lane)
-    for bit in 0 .. limit:
-      out[base_lane + bit] := base[base_lane + bit]
-    let mask = packet[6 + group]
-    for 0 .. 32:
-      if mask == 0:
-        break
-      let bit = U32.trailing_zeros mask
-      out[base_lane + bit] := packet[at]
-      at := self + 1
-      mask := self & (self - 1)
-  return (out, true)
 
 // Reconstruct into `out` (length = lanes). A delta needs the exact baseline row.
 // Returns false and leaves `out` untouched for any invalid packet or baseline.
-pub func decode_into (packet: &[U32]) -> (base: &[U32]) -> (out: own #[U32]) : (#[U32], Bool) =>
+pub func decode_into (packet: &[U32]) -> (base: &[U32]) -> (out: own #[U32]): (#[U32], Bool) =>
   let lanes = out.length
   let $Just header = decode_header lanes packet else:
     return (out, false)
@@ -289,7 +311,7 @@ pub func decode_into (packet: &[U32]) -> (base: &[U32]) -> (out: own #[U32]) : (
 
 // Client side: validate, locate the baseline in the buffer, reconstruct and
 // insert at the packet's server time. Returns an outcome code.
-pub func receive (packet: &[U32]) -> (store: own Snapshots) : (Snapshots, U32) =>
+pub func receive (packet: &[U32]) -> (store: own Snapshots): (Snapshots, U32) =>
   let $Just header = decode_header store.lanes packet else:
     return (store, malformed)
   let scratch: #[U32] = array.fill store.lanes 0
@@ -314,29 +336,35 @@ pub func receive (packet: &[U32]) -> (store: own Snapshots) : (Snapshots, U32) =
 // Server side: encode against the client's acknowledged baseline when the
 // history still holds it, else a full row. `acked` is the client's highest
 // acknowledged sequence plus one (zero means none).
-pub func encode_for (acked: U32) -> (history: Snapshots) -> (seq: U32) -> (time: F32) -> (current: &[U32]) : #[U32] =>
-  if acked != 0:
-    if let $Just at = index_of history (acked - 1):
-      return encode seq time (acked - 1) (&history.words[at * history.lanes..(at + 1) * history.lanes]) current
-  return encode seq time none (&current[0..0]) current
+pub func encode_for (acked: U32)
+  -> (history: Snapshots)
+  -> (seq: U32)
+  -> (time: F32)
+  -> (current: &[U32]): #[U32] =>
+    if acked != 0:
+      if let $Just at = index_of history (acked - 1):
+        return encode seq time (acked - 1) (&history.words[at * history.lanes..(at + 1) * history.lanes]) current
+    return encode seq time none (&current[0..0]) current
 
-pub func encode_ack (seq: U32) : #[U32] =>
+pub func encode_ack (seq: U32): #[U32] =>
   let state: U32 = 0x9E3779B9
   state := hash.combine self ack_magic
   state := hash.combine self version
   state := hash.combine self seq
   return #[ack_magic, version, seq, state]
-pub func decode_ack (packet: &[U32]) : Maybe U32 =>
+
+pub func decode_ack (packet: &[U32]): Maybe U32 =>
   if packet.length != 4 or packet[0] != ack_magic or packet[1] != version:
     return $Nothing
   let state: U32 = 0x9E3779B9
-  for i in 0 .. 3:
+  for i in 0..3:
     state := hash.combine self packet[i]
   if state != packet[3]:
     return $Nothing
   return $Just packet[2]
+
 // Out-of-order and duplicate acks never lower the baseline.
-pub func acknowledge (client: U32) -> (seq: U32) -> (acked: own #[U32]) : #[U32] =>
+pub func acknowledge (client: U32) -> (seq: U32) -> (acked: own #[U32]): #[U32] =>
   if client < acked.length and seq != none and acked[client] < seq + 1:
     acked[client] := seq + 1
   return acked

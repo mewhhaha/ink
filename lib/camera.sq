@@ -9,6 +9,7 @@ import * as spatial from "./spatial"
 pub type Projection is data =
   | $Perspective { fov_y: F32, aspect: F32, near: F32, far: F32, reversed: Bool }
   | $Orthographic { height: F32, aspect: F32, near: F32, far: F32, reversed: Bool }
+
 pub type Camera is data = $Camera { position: Vec3, rotation: math.Quat, projection: Projection }
 // Column-major, suitable for a GPU mat4. WebGPU NDC depth is [0,1].
 pub type Lens is data = $Lens { x: F32, y: F32, a: F32, b: F32, perspective: Bool }
@@ -16,10 +17,22 @@ pub type Plane is data = $Plane { normal: Vec3, distance: F32 }
 pub type Frustum is data = $Frustum { planes: #[Plane] }
 
 pub func valid (p: Projection) => case p of
-  $Perspective { fov_y, aspect, near, far } => is_finite fov_y and fov_y > 0.0 and fov_y < 3.14159265 and is_finite aspect and aspect > 0.0 and is_finite near and near > 0.0 and is_finite far and far > near
-  $Orthographic { height, aspect, near, far } => is_finite height and height > 0.0 and is_finite aspect and aspect > 0.0 and is_finite near and near >= 0.0 and is_finite far and far > near
+  $Perspective {
+    fov_y,
+    aspect,
+    near,
+    far,
+  } => is_finite fov_y and fov_y > 0.0 and fov_y < 3.14159265 and is_finite aspect and aspect > 0.0 and is_finite near and near > 0.0 and is_finite far and far > near
+  $Orthographic {
+    height,
+    aspect,
+    near,
+    far,
+  } => is_finite height and height > 0.0 and is_finite aspect and aspect > 0.0 and is_finite near and near >= 0.0 and is_finite far and far > near
 
-pub func valid_camera (c: Camera) => valid c.projection and math.finite3 c.position and math.finite_quat c.rotation and (c.rotation.x != 0.0 or c.rotation.y != 0.0 or c.rotation.z != 0.0 or c.rotation.w != 0.0)
+pub func valid_camera (c: Camera) =>
+  valid c.projection and math.finite3 c.position and math.finite_quat c.rotation and (c.rotation.x != 0.0 or c.rotation.y != 0.0 or c.rotation.z != 0.0 or c.rotation.w != 0.0)
+
 // Unchecked matrix/frustum helpers require valid_camera. Quaternions normalize.
 pub func lens (p: Projection) => case p of
   $Perspective { fov_y, aspect, near, far, reversed } => do:
@@ -39,14 +52,18 @@ pub func lens (p: Projection) => case p of
       b := far * a
     break $Lens { x: 2.0 / (height * aspect), y: 2.0 / height, a, b, perspective: false }
 
-pub func view (c: Camera) => func (p: Vec3) => math.Quat.rotate (math.Quat.conjugate (math.Quat.normalized c.rotation)) (p - c.position)
+pub func view (c: Camera) =>
+  func (p: Vec3) =>
+    math.Quat.rotate (math.Quat.conjugate (math.Quat.normalized c.rotation)) (p - c.position)
+
 pub func clip (l: Lens) => func (p: Vec3) =>
   let w = 1.0
   if l.perspective:
     w := F32.neg p.z
   return math.vec4 (p.x * l.x) (p.y * l.y) (p.z * l.a + l.b) w
+
 // project, unproject and pick_ray compute what view and clip do, on scalars.
-pub func project (c: Camera) => func (p: Vec3) : Maybe Vec3 =>
+pub func project (c: Camera) => func (p: Vec3): Maybe Vec3 =>
   if not (valid_camera c and math.finite3 p):
     return $Nothing
   let l = lens c.projection
@@ -61,7 +78,8 @@ pub func project (c: Camera) => func (p: Vec3) : Maybe Vec3 =>
   if not (is_finite x and is_finite y and is_finite z):
     return $Nothing
   return $Just (math.vec3 x y z)
-pub func unproject (c: Camera) => func (ndc: Vec3) : Maybe Vec3 =>
+
+pub func unproject (c: Camera) => func (ndc: Vec3): Maybe Vec3 =>
   if not (valid_camera c and math.finite3 ndc):
     return $Nothing
   let l = lens c.projection
@@ -82,7 +100,7 @@ pub func unproject (c: Camera) => func (ndc: Vec3) : Maybe Vec3 =>
   return $Just (math.vec3 x y zw)
 
 // Screen coordinates are NDC, +Y up. Orthographic rays start on the near plane.
-pub func pick_ray (c: Camera) => func (x: F32) => func (y: F32) : Maybe math.Ray =>
+pub func pick_ray (c: Camera) => func (x: F32) => func (y: F32): Maybe math.Ray =>
   if not (valid_camera c and is_finite x and is_finite y):
     return $Nothing
   let l = lens c.projection
@@ -112,11 +130,13 @@ pub func matrix (c: Camera) =>
     if l.perspective:
       w := F32.neg v.z
     return math.vec4 (v.x * l.x) (v.y * l.y) (v.z * l.a) w
-  return (math.Mat4.from_columns (column math.right) (column math.up) (column (math.vec3 0.0 0.0 1.0)) (clip l (view c math.zero3)))
+  return math.Mat4.from_columns (column math.right) (column math.up) (column (math.vec3 0.0 0.0 1.0)) (clip l (view c math.zero3))
+
 pub func plane (c: Camera) => func (normal: Vec3) => func (distance: F32) =>
   let n = math.Quat.rotate (math.Quat.normalized c.rotation) normal
   let length = n.length
   return $Plane { normal: n / length, distance: (distance - n.dot c.position) / length }
+
 pub func frustum (c: Camera) =>
   let l = lens c.projection
   let near = case c.projection of
@@ -128,7 +148,7 @@ pub func frustum (c: Camera) =>
   let side_z = 0.0
   let side_d = 1.0
   if l.perspective:
-    side_z := (-1.0)
+    side_z := -1.0
     side_d := 0.0
   return $Frustum { planes: #[
     plane c (math.vec3 l.x 0.0 side_z) side_d,
@@ -138,12 +158,14 @@ pub func frustum (c: Camera) =>
     plane c math.forward (F32.neg near),
     plane c (math.vec3 0.0 0.0 1.0) far,
   ] }
+
 pub func sphere_visible (f: Frustum) => func (center: Vec3) => func (radius: F32) =>
   for p in f.planes:
     if p.normal.dot center + p.distance < F32.neg radius:
       return false
   return true
-func mid_half (lo: F32) -> (hi: F32) : (F32, F32) =>
+
+func mid_half (lo: F32) -> (hi: F32): (F32, F32) =>
   let c = (lo + hi) * 0.5
   let h = (hi - lo) * 0.5
   if is_finite c and is_finite h:
@@ -164,8 +186,9 @@ pub func bounds_visible (f: Frustum) => func (b: spatial.Bounds) =>
     if n.x * cx + n.y * cy + n.z * cz + p.distance < F32.neg radius:
       return false
   return true
+
 // The planes as scalars (normal and distance), read once for every box.
-pub func cull (f: Frustum) -> (bounds: #[spatial.Bounds]) : #[U32] =>
+pub func cull (f: Frustum) -> (bounds: #[spatial.Bounds]): #[U32] =>
   let count = f.planes.length
   let planes = @array.generate (count * 4) (func (i: U32) =>
     let p = f.planes[i / 4]
@@ -201,106 +224,116 @@ pub func cull (f: Frustum) -> (bounds: #[spatial.Bounds]) : #[U32] =>
 
 // Camera-relative world offset: subtract the camera origin before building GPU
 // model matrices so large coordinates stay within F32 mantissa precision.
-pub func camera_relative_offset (origin: Vec3) -> (world: Vec3) : Vec3 => world - origin
+pub func camera_relative_offset (origin: Vec3) -> (world: Vec3): Vec3 => world - origin
 
-pub func camera_relative_matrix (origin: Vec3) -> (model: math.Mat4) : math.Mat4 =>
+pub func camera_relative_matrix (origin: Vec3) -> (model: math.Mat4): math.Mat4 =>
   model.wx := self - origin.x
   model.wy := self - origin.y
   model.wz := self - origin.z
   return model
 
 // Householder-reflected view matrix across `(plane_point, plane_normal)` (det = -1).
-pub func planar_reflection_view (view_mat: math.Mat4) -> (plane_point: Vec3) -> (plane_normal: Vec3) : Maybe math.Mat4 =>
-  if not (math.finite_mat4 view_mat and math.finite3 plane_point):
-    return $Nothing
-  let $Just n = math.normalize3 plane_normal else:
-    return $Nothing
-  let nx = n.x
-  let ny = n.y
-  let nz = n.z
-  let d = 0.0 - (nx * plane_point.x + ny * plane_point.y + nz * plane_point.z)
-  let refl = $math.Mat4 {
-    xx: 1.0 - 2.0 * nx * nx, xy: (0.0 - 2.0) * ny * nx, xz: (0.0 - 2.0) * nz * nx, xw: 0.0,
-    yx: (0.0 - 2.0) * nx * ny, yy: 1.0 - 2.0 * ny * ny, yz: (0.0 - 2.0) * nz * ny, yw: 0.0,
-    zx: (0.0 - 2.0) * nx * nz, zy: (0.0 - 2.0) * ny * nz, zz: 1.0 - 2.0 * nz * nz, zw: 0.0,
-    wx: (0.0 - 2.0) * d * nx, wy: (0.0 - 2.0) * d * ny, wz: (0.0 - 2.0) * d * nz, ww: 1.0,
-  }
-  return $Just (view_mat * refl)
+pub func planar_reflection_view (view_mat: math.Mat4)
+  -> (plane_point: Vec3)
+  -> (plane_normal: Vec3): Maybe math.Mat4 =>
+    if not (math.finite_mat4 view_mat and math.finite3 plane_point):
+      return $Nothing
+    let $Just n = math.normalize3 plane_normal else:
+      return $Nothing
+    let nx = n.x
+    let ny = n.y
+    let nz = n.z
+    let d = 0.0 - (nx * plane_point.x + ny * plane_point.y + nz * plane_point.z)
+    let refl = $math.Mat4 {
+      xx: 1.0 - 2.0 * nx * nx, xy: (0.0 - 2.0) * ny * nx, xz: (0.0 - 2.0) * nz * nx, xw: 0.0,
+      yx: (0.0 - 2.0) * nx * ny, yy: 1.0 - 2.0 * ny * ny, yz: (0.0 - 2.0) * nz * ny, yw: 0.0,
+      zx: (0.0 - 2.0) * nx * nz, zy: (0.0 - 2.0) * ny * nz, zz: 1.0 - 2.0 * nz * nz, zw: 0.0,
+      wx: (0.0 - 2.0) * d * nx, wy: (0.0 - 2.0) * d * ny, wz: (0.0 - 2.0) * d * nz, ww: 1.0,
+    }
+    return $Just (view_mat * refl)
 
 // Lengyel oblique near-plane clipping projection (WebGPU [0, 1] clip Z, supporting
 // both standard-Z and reversed-Z). Keeps the half-space `dot(plane_normal, p - plane_point) >= 0`.
-pub func oblique_clip_projection (projection: math.Mat4) -> (view_mat: math.Mat4) -> (plane_point: Vec3) -> (plane_normal: Vec3) -> (reversed: Bool) : Maybe math.Mat4 => do try:
-  if not (math.finite_mat4 projection and math.finite_mat4 view_mat and math.finite3 plane_point):
-    return $Nothing
-  use n <- math.normalize3 plane_normal
-  use inv_v <- math.Mat4.inverse view_mat
-  use inv_p <- math.Mat4.inverse projection
-  let d_world = 0.0 - (n.x * plane_point.x + n.y * plane_point.y + n.z * plane_point.z)
-  // Transform plane via inverse-transpose: row k of V^{-T} is column k of V^{-1}.
-  let cx = inv_v.xx * n.x + inv_v.xy * n.y + inv_v.xz * n.z + inv_v.xw * d_world
-  let cy = inv_v.yx * n.x + inv_v.yy * n.y + inv_v.yz * n.z + inv_v.yw * d_world
-  let cz = inv_v.zx * n.x + inv_v.zy * n.y + inv_v.zz * n.z + inv_v.zw * d_world
-  let cw = inv_v.wx * n.x + inv_v.wy * n.y + inv_v.wz * n.z + inv_v.ww * d_world
-  let clen = sqrt (cx * cx + cy * cy + cz * cz)
-  if not (is_finite clen) or clen <= 1.0e-7:
-    return $Nothing
-  let c0 = cx / clen
-  let c1 = cy / clen
-  let c2 = cz / clen
-  let c3 = cw / clen
-  let far_z = if reversed then 0.0 else 1.0
-  let best_dot = -1.0e30
-  let bqx = 0.0
-  let bqy = 0.0
-  let bqz = 0.0
-  let bqw = 0.0
-  for i in 0 .. 4:
-    let sx = if (i & 1) == 0 then -1.0 else 1.0
-    let sy = if (i & 2) == 0 then -1.0 else 1.0
-    let qx = inv_p.xx * sx + inv_p.yx * sy + inv_p.zx * far_z + inv_p.wx
-    let qy = inv_p.xy * sx + inv_p.yy * sy + inv_p.zy * far_z + inv_p.wy
-    let qz = inv_p.xz * sx + inv_p.yz * sy + inv_p.zz * far_z + inv_p.wz
-    let qw = inv_p.xw * sx + inv_p.yw * sy + inv_p.zw * far_z + inv_p.ww
-    let d_val = c0 * qx + c1 * qy + c2 * qz + c3 * qw
-    if d_val > best_dot:
-      best_dot := d_val
-      bqx := qx
-      bqy := qy
-      bqz := qz
-      bqw := qw
-  if not (is_finite best_dot) or best_dot <= 1.0e-6:
-    return $Nothing
-  let row3_dot_q = projection.xw * bqx + projection.yw * bqy + projection.zw * bqz + projection.ww * bqw
-  if not (is_finite row3_dot_q) or row3_dot_q <= 1.0e-6:
-    return $Nothing
-  let scale = row3_dot_q / best_dot
-  let out = projection
-  if reversed:
-    out.xz := projection.xw - c0 * scale
-    out.yz := projection.yw - c1 * scale
-    out.zz := projection.zw - c2 * scale
-    out.wz := projection.ww - c3 * scale
-  else:
-    out.xz := c0 * scale
-    out.yz := c1 * scale
-    out.zz := c2 * scale
-    out.wz := c3 * scale
-  return $Just out
+pub func oblique_clip_projection (projection: math.Mat4)
+  -> (view_mat: math.Mat4)
+  -> (plane_point: Vec3)
+  -> (plane_normal: Vec3)
+  -> (reversed: Bool): Maybe math.Mat4 => do try:
+    if not (math.finite_mat4 projection and math.finite_mat4 view_mat and math.finite3 plane_point):
+      return $Nothing
+    use n <- math.normalize3 plane_normal
+    use inv_v <- math.Mat4.inverse view_mat
+    use inv_p <- math.Mat4.inverse projection
+    let d_world = 0.0 - (n.x * plane_point.x + n.y * plane_point.y + n.z * plane_point.z)
+    // Transform plane via inverse-transpose: row k of V^{-T} is column k of V^{-1}.
+    let cx = inv_v.xx * n.x + inv_v.xy * n.y + inv_v.xz * n.z + inv_v.xw * d_world
+    let cy = inv_v.yx * n.x + inv_v.yy * n.y + inv_v.yz * n.z + inv_v.yw * d_world
+    let cz = inv_v.zx * n.x + inv_v.zy * n.y + inv_v.zz * n.z + inv_v.zw * d_world
+    let cw = inv_v.wx * n.x + inv_v.wy * n.y + inv_v.wz * n.z + inv_v.ww * d_world
+    let clen = sqrt (cx * cx + cy * cy + cz * cz)
+    if not (is_finite clen) or clen <= 1.0e-7:
+      return $Nothing
+    let c0 = cx / clen
+    let c1 = cy / clen
+    let c2 = cz / clen
+    let c3 = cw / clen
+    let far_z = if reversed then 0.0 else 1.0
+    let best_dot = -1.0e30
+    let bqx = 0.0
+    let bqy = 0.0
+    let bqz = 0.0
+    let bqw = 0.0
+    for i in 0..4:
+      let sx = if (i & 1) == 0 then -1.0 else 1.0
+      let sy = if (i & 2) == 0 then -1.0 else 1.0
+      let qx = inv_p.xx * sx + inv_p.yx * sy + inv_p.zx * far_z + inv_p.wx
+      let qy = inv_p.xy * sx + inv_p.yy * sy + inv_p.zy * far_z + inv_p.wy
+      let qz = inv_p.xz * sx + inv_p.yz * sy + inv_p.zz * far_z + inv_p.wz
+      let qw = inv_p.xw * sx + inv_p.yw * sy + inv_p.zw * far_z + inv_p.ww
+      let d_val = c0 * qx + c1 * qy + c2 * qz + c3 * qw
+      if d_val > best_dot:
+        best_dot := d_val
+        bqx := qx
+        bqy := qy
+        bqz := qz
+        bqw := qw
+    if not (is_finite best_dot) or best_dot <= 1.0e-6:
+      return $Nothing
+    let row3_dot_q = projection.xw * bqx + projection.yw * bqy + projection.zw * bqz + projection.ww * bqw
+    if not (is_finite row3_dot_q) or row3_dot_q <= 1.0e-6:
+      return $Nothing
+    let scale = row3_dot_q / best_dot
+    let out = projection
+    if reversed:
+      out.xz := projection.xw - c0 * scale
+      out.yz := projection.yw - c1 * scale
+      out.zz := projection.zw - c2 * scale
+      out.wz := projection.ww - c3 * scale
+    else:
+      out.xz := c0 * scale
+      out.yz := c1 * scale
+      out.zz := c2 * scale
+      out.wz := c3 * scale
+    return $Just out
 
 // Right-handed (det = +1) planar reflection camera pair `(view, oblique_projection)`
 // preserving CCW back-face culling (horizontally mirrored `u' = 1 - u` on mirror sample).
-pub func planar_reflection_camera (view_mat: math.Mat4) -> (projection: math.Mat4) -> (plane_point: Vec3) -> (plane_normal: Vec3) -> (reversed: Bool) : Maybe (math.Mat4, math.Mat4) =>
-  let $Just raw = planar_reflection_view view_mat plane_point plane_normal else:
-    return $Nothing
-  let proper = $math.Mat4 {
-    xx: F32.neg raw.xx, xy: raw.xy, xz: raw.xz, xw: raw.xw,
-    yx: F32.neg raw.yx, yy: raw.yy, yz: raw.yz, yw: raw.yw,
-    zx: F32.neg raw.zx, zy: raw.zy, zz: raw.zz, zw: raw.zw,
-    wx: F32.neg raw.wx, wy: raw.wy, wz: raw.wz, ww: raw.ww,
-  }
-  let $Just obl = oblique_clip_projection projection proper plane_point plane_normal reversed else:
-    return $Nothing
-  return $Just (proper, obl)
+pub func planar_reflection_camera (view_mat: math.Mat4)
+  -> (projection: math.Mat4)
+  -> (plane_point: Vec3)
+  -> (plane_normal: Vec3)
+  -> (reversed: Bool): Maybe (math.Mat4, math.Mat4) =>
+    let $Just raw = planar_reflection_view view_mat plane_point plane_normal else:
+      return $Nothing
+    let proper = $math.Mat4 {
+      xx: F32.neg raw.xx, xy: raw.xy, xz: raw.xz, xw: raw.xw,
+      yx: F32.neg raw.yx, yy: raw.yy, yz: raw.yz, yw: raw.yw,
+      zx: F32.neg raw.zx, zy: raw.zy, zz: raw.zz, zw: raw.zw,
+      wx: F32.neg raw.wx, wy: raw.wy, wz: raw.wz, ww: raw.ww,
+    }
+    let $Just obl = oblique_clip_projection projection proper plane_point plane_normal reversed else:
+      return $Nothing
+    return $Just (proper, obl)
 
 // Viewport partitioning for multi-camera split-screen layouts.
 pub type ViewportRect is data = $ViewportRect { x: F32, y: F32, width: F32, height: F32 }
@@ -310,12 +343,12 @@ pub const split_horizontal_2p: U32 = 1
 pub const split_vertical_2p: U32 = 2
 pub const split_quad_4p: U32 = 3
 
-pub func viewport_aspect (rect: ViewportRect) : F32 =>
+pub func viewport_aspect (rect: ViewportRect): F32 =>
   if not (is_finite rect.width and is_finite rect.height):
     return 1.0
   return max 1.0 rect.width / max 1.0 rect.height
 
-pub func viewport_normalized (width: F32) -> (height: F32) -> (rect: ViewportRect) : ViewportRect =>
+pub func viewport_normalized (width: F32) -> (height: F32) -> (rect: ViewportRect): ViewportRect =>
   let w = if is_finite width then max 1.0 width else 1.0
   let h = if is_finite height then max 1.0 height else 1.0
   let inv_w = 1.0 / w
@@ -326,35 +359,38 @@ pub func viewport_normalized (width: F32) -> (height: F32) -> (rect: ViewportRec
   let rh = if is_finite rect.height then rect.height else 0.0
   return $ViewportRect { x: rx * inv_w, y: ry * inv_h, width: rw * inv_w, height: rh * inv_h }
 
-pub func split_screen_rects (layout: U32) -> (width: F32) -> (height: F32) -> (divider: F32) : #[ViewportRect] =>
-  let w = if is_finite width then max 4.0 width else 4.0
-  let h = if is_finite height then max 4.0 height else 4.0
-  let div = clamp 0.0 (min w h * 0.49) (if is_finite divider then divider else 0.0)
-  if layout == split_horizontal_2p:
-    let top_h = floor ((h - div) * 0.5)
-    let bot_y = top_h + div
-    return #[
-      $ViewportRect { x: 0.0, y: 0.0, width: w, height: top_h },
-      $ViewportRect { x: 0.0, y: bot_y, width: w, height: h - bot_y },
-    ]
-  if layout == split_vertical_2p:
-    let left_w = floor ((w - div) * 0.5)
-    let right_x = left_w + div
-    return #[
-      $ViewportRect { x: 0.0, y: 0.0, width: left_w, height: h },
-      $ViewportRect { x: right_x, y: 0.0, width: w - right_x, height: h },
-    ]
-  if layout == split_quad_4p:
-    let lw = floor ((w - div) * 0.5)
-    let rx = lw + div
-    let rw = w - rx
-    let th = floor ((h - div) * 0.5)
-    let by = th + div
-    let bh = h - by
-    return #[
-      $ViewportRect { x: 0.0, y: 0.0, width: lw, height: th },
-      $ViewportRect { x: rx, y: 0.0, width: rw, height: th },
-      $ViewportRect { x: 0.0, y: by, width: lw, height: bh },
-      $ViewportRect { x: rx, y: by, width: rw, height: bh },
-    ]
-  return #[$ViewportRect { x: 0.0, y: 0.0, width: w, height: h }]
+pub func split_screen_rects (layout: U32)
+  -> (width: F32)
+  -> (height: F32)
+  -> (divider: F32): #[ViewportRect] =>
+    let w = if is_finite width then max 4.0 width else 4.0
+    let h = if is_finite height then max 4.0 height else 4.0
+    let div = clamp 0.0 (min w h * 0.49) (if is_finite divider then divider else 0.0)
+    if layout == split_horizontal_2p:
+      let top_h = floor ((h - div) * 0.5)
+      let bot_y = top_h + div
+      return #[
+        $ViewportRect { x: 0.0, y: 0.0, width: w, height: top_h },
+        $ViewportRect { x: 0.0, y: bot_y, width: w, height: h - bot_y },
+      ]
+    if layout == split_vertical_2p:
+      let left_w = floor ((w - div) * 0.5)
+      let right_x = left_w + div
+      return #[
+        $ViewportRect { x: 0.0, y: 0.0, width: left_w, height: h },
+        $ViewportRect { x: right_x, y: 0.0, width: w - right_x, height: h },
+      ]
+    if layout == split_quad_4p:
+      let lw = floor ((w - div) * 0.5)
+      let rx = lw + div
+      let rw = w - rx
+      let th = floor ((h - div) * 0.5)
+      let by = th + div
+      let bh = h - by
+      return #[
+        $ViewportRect { x: 0.0, y: 0.0, width: lw, height: th },
+        $ViewportRect { x: rx, y: 0.0, width: rw, height: th },
+        $ViewportRect { x: 0.0, y: by, width: lw, height: bh },
+        $ViewportRect { x: rx, y: by, width: rw, height: bh },
+      ]
+    return #[$ViewportRect { x: 0.0, y: 0.0, width: w, height: h }]

@@ -28,6 +28,7 @@ pub type Bone is data = $Bone {
 }
 
 pub const zero_velocity = $Velocity { position: math.zero3, angular: math.zero3, scale: math.zero3 }
+
 pub const zero_bone = $Bone {
   pos: math.zero3,
   pos_vel: math.zero3,
@@ -37,10 +38,10 @@ pub const zero_bone = $Bone {
   scale_vel: math.zero3,
 }
 
-pub func empty (count: U32) : #[Bone] => Array.create count zero_bone
+pub func empty (count: U32): #[Bone] => Array.create count zero_bone
 
 // Shortest-arc scaled axis-angle vector (radians) for a quaternion: log(q) * 2.
-pub func quat_to_rotvec (q: math.Quat) : Vec3 =>
+pub func quat_to_rotvec (q: math.Quat): Vec3 =>
   let n = math.Quat.normalized q
   if n.w < 0.0:
     n := $math.Quat { x: F32.neg n.x, y: F32.neg n.y, z: F32.neg n.z, w: F32.neg n.w }
@@ -52,7 +53,7 @@ pub func quat_to_rotvec (q: math.Quat) : Vec3 =>
   return $Vec3 { x: n.x * factor, y: n.y * factor, z: n.z * factor }
 
 // Unit quaternion from a scaled axis-angle vector (radians): exp(v / 2).
-pub func rotvec_to_quat (v: Vec3) : math.Quat =>
+pub func rotvec_to_quat (v: Vec3): math.Quat =>
   if not (math.finite3 v):
     return math.identity_quat
   let angle = vector.Vec3.length v
@@ -68,120 +69,142 @@ pub func rotvec_to_quat (v: Vec3) : math.Quat =>
   return math.Quat.normalized ($math.Quat { x: v.x * s, y: v.y * s, z: v.z * s, w: cos half })
 
 // Finite-difference per-bone pose velocity over `dt` seconds.
-pub func pose_velocity (previous: #[transform.Pose3]) -> (current: #[transform.Pose3]) -> (dt: F32) : Maybe #[Velocity] =>
-  let count = current.length
-  if previous.length != count or not (is_finite dt) or dt <= 0.0:
-    return $Nothing
-  let inv = 1.0 / dt
-  if not (is_finite inv):
-    return $Nothing
-  let out = Array.create count zero_velocity
-  for i in 0 .. count:
-    let a = previous[i]
-    let b = current[i]
-    if not (math.finite3 a.position and math.finite3 a.scale and math.finite_quat a.rotation and math.finite3 b.position and math.finite3 b.scale and math.finite_quat b.rotation):
+pub func pose_velocity (previous: #[transform.Pose3])
+  -> (current: #[transform.Pose3])
+  -> (dt: F32): Maybe #[Velocity] =>
+    let count = current.length
+    if previous.length != count or not (is_finite dt) or dt <= 0.0:
       return $Nothing
-    let dp = (b.position - a.position) * inv
-    let ds = (b.scale - a.scale) * inv
-    let dq = math.Quat.normalized b.rotation * math.Quat.conjugate (math.Quat.normalized a.rotation)
-    let ang = quat_to_rotvec dq * inv
-    if not (math.finite3 dp and math.finite3 ds and math.finite3 ang):
+    let inv = 1.0 / dt
+    if not (is_finite inv):
       return $Nothing
-    out[i] := $Velocity { position: dp, angular: ang, scale: ds }
-  return $Just out
+    let out = Array.create count zero_velocity
+    for i in 0..count:
+      let a = previous[i]
+      let b = current[i]
+      if not (math.finite3 a.position and math.finite3 a.scale and math.finite_quat a.rotation and math.finite3 b.position and math.finite3 b.scale and math.finite_quat b.rotation):
+        return $Nothing
+      let dp = (b.position - a.position) * inv
+      let ds = (b.scale - a.scale) * inv
+      let dq = math.Quat.normalized b.rotation * math.Quat.conjugate (math.Quat.normalized a.rotation)
+      let ang = quat_to_rotvec dq * inv
+      if not (math.finite3 dp and math.finite3 ds and math.finite3 ang):
+        return $Nothing
+      out[i] := $Velocity { position: dp, angular: ang, scale: ds }
+    return $Just out
 
 // Critically damped spring decay of one vector `(x, v)` toward zero over `dt`.
-func decay_vec3 (x: Vec3) -> (v: Vec3) -> (y: F32) -> (yd: F32) -> (ey: F32) -> (dt: F32) : (Vec3, Vec3) =>
-  let jx = v.x + x.x * y
-  let jy = v.y + x.y * y
-  let jz = v.z + x.z * y
-  return (
-    $Vec3 { x: (x.x + jx * dt) * ey, y: (x.y + jy * dt) * ey, z: (x.z + jz * dt) * ey },
-    $Vec3 { x: (v.x - jx * yd) * ey, y: (v.y - jy * yd) * ey, z: (v.z - jz * yd) * ey },
-  )
+func decay_vec3 (x: Vec3)
+  -> (v: Vec3)
+  -> (y: F32)
+  -> (yd: F32)
+  -> (ey: F32)
+  -> (dt: F32): (Vec3, Vec3) =>
+    let jx = v.x + x.x * y
+    let jy = v.y + x.y * y
+    let jz = v.z + x.z * y
+    return (
+      $Vec3 { x: (x.x + jx * dt) * ey, y: (x.y + jy * dt) * ey, z: (x.z + jz * dt) * ey },
+      $Vec3 { x: (v.x - jx * yd) * ey, y: (v.y - jy * yd) * ey, z: (v.z - jz * yd) * ey },
+    )
 
 // Trigger a smooth transition from `(source_pose, source_vel)` into
 // `(target_pose, target_vel)`. Pass the last rendered output pose and velocity
 // as the source so interruptions mid-transition stay completely continuous.
-pub func transition (source_pose: #[transform.Pose3]) -> (source_vel: #[Velocity]) -> (target_pose: #[transform.Pose3]) -> (target_vel: #[Velocity]) -> (state: own #[Bone]) : (Bool, #[Bone]) =>
-  let count = state.length
-  if source_pose.length != count or source_vel.length != count or target_pose.length != count or target_vel.length != count:
-    return (false, state)
-  let next = Array.create count zero_bone
-  for i in 0 .. count:
-    let sp = source_pose[i]
-    let sv = source_vel[i]
-    let tp = target_pose[i]
-    let tv = target_vel[i]
-    if not (math.finite3 sp.position and math.finite3 sp.scale and math.finite_quat sp.rotation and math.finite3 tp.position and math.finite3 tp.scale and math.finite_quat tp.rotation):
+pub func transition (source_pose: #[transform.Pose3])
+  -> (source_vel: #[Velocity])
+  -> (target_pose: #[transform.Pose3])
+  -> (target_vel: #[Velocity])
+  -> (state: own #[Bone]): (Bool, #[Bone]) =>
+    let count = state.length
+    if source_pose.length != count or source_vel.length != count or target_pose.length != count or target_vel.length != count:
       return (false, state)
-    if not (math.finite3 sv.position and math.finite3 sv.angular and math.finite3 sv.scale and math.finite3 tv.position and math.finite3 tv.angular and math.finite3 tv.scale):
-      return (false, state)
-    let q_diff = math.Quat.normalized sp.rotation * math.Quat.conjugate (math.Quat.normalized tp.rotation)
-    let pos = sp.position - tp.position
-    let pos_vel = sv.position - tv.position
-    let rot = quat_to_rotvec q_diff
-    let rot_vel = sv.angular - tv.angular
-    let scale = sp.scale - tp.scale
-    let scale_vel = sv.scale - tv.scale
-    if not (math.finite3 pos and math.finite3 pos_vel and math.finite3 rot and math.finite3 rot_vel and math.finite3 scale and math.finite3 scale_vel):
-      return (false, state)
-    next[i] := $Bone { pos, pos_vel, rot, rot_vel, scale, scale_vel }
-  for i in 0 .. count:
-    state[i] := next[i]
-  return (true, state)
+    let next = Array.create count zero_bone
+    for i in 0..count:
+      let sp = source_pose[i]
+      let sv = source_vel[i]
+      let tp = target_pose[i]
+      let tv = target_vel[i]
+      if not (math.finite3 sp.position and math.finite3 sp.scale and math.finite_quat sp.rotation and math.finite3 tp.position and math.finite3 tp.scale and math.finite_quat tp.rotation):
+        return (false, state)
+      if not (math.finite3 sv.position and math.finite3 sv.angular and math.finite3 sv.scale and math.finite3 tv.position and math.finite3 tv.angular and math.finite3 tv.scale):
+        return (false, state)
+      let q_diff = math.Quat.normalized sp.rotation * math.Quat.conjugate (math.Quat.normalized tp.rotation)
+      let pos = sp.position - tp.position
+      let pos_vel = sv.position - tv.position
+      let rot = quat_to_rotvec q_diff
+      let rot_vel = sv.angular - tv.angular
+      let scale = sp.scale - tp.scale
+      let scale_vel = sv.scale - tv.scale
+      if not (math.finite3 pos and math.finite3 pos_vel and math.finite3 rot and math.finite3 rot_vel and math.finite3 scale and math.finite3 scale_vel):
+        return (false, state)
+      next[i] := $Bone { pos, pos_vel, rot, rot_vel, scale, scale_vel }
+    for i in 0..count:
+      state[i] := next[i]
+    return (true, state)
 
 // Advance inertialization by `dt` seconds with spring `halflife` seconds and
 // apply the decaying offsets to `target`. A zero `halflife` snaps cleanly to
 // `target`; zero `dt` applies the current offset unchanged.
-pub func step (halflife: F32) -> (dt: F32) -> (target: #[transform.Pose3]) -> (state: own #[Bone]) : (Bool, #[transform.Pose3], #[Bone]) =>
-  if target.length != state.length or not (is_finite halflife and is_finite dt) or halflife < 0.0 or dt < 0.0:
-    return (false, @copy target, state)
-  let y = if halflife > 0.0 then spring_ln2_4 / halflife else 0.0
-  let yd = y * dt
-  if snap_step halflife dt y yd:
-    if not (finite_rows target state):
+pub func step (halflife: F32)
+  -> (dt: F32)
+  -> (target: #[transform.Pose3])
+  -> (state: own #[Bone]): (Bool, #[transform.Pose3], #[Bone]) =>
+    if target.length != state.length or not (is_finite halflife and is_finite dt) or halflife < 0.0 or dt < 0.0:
       return (false, @copy target, state)
-    let count = state.length
-    for i in 0 .. count:
-      state[i] := zero_bone
-    return (true, @copy target, state)
-  let out = Array.create state.length transform.identity
-  // Keep a rollback copy. Successful steps write the caller's bone pool once.
-  let previous = @copy state
-  let (ok, out, state) = apply_step halflife dt y yd target previous out state
-  if not ok:
-    let count = state.length
-    for i in 0 .. count:
-      state[i] := previous[i]
-    return (false, @copy target, state)
-  return (true, out, state)
+    let y = if halflife > 0.0 then spring_ln2_4 / halflife else 0.0
+    let yd = y * dt
+    if snap_step halflife dt y yd:
+      if not (finite_rows target state):
+        return (false, @copy target, state)
+      let count = state.length
+      for i in 0..count:
+        state[i] := zero_bone
+      return (true, @copy target, state)
+    let out = Array.create state.length transform.identity
+    // Keep a rollback copy. Successful steps write the caller's bone pool once.
+    let previous = @copy state
+    let (ok, out, state) = apply_step halflife dt y yd target previous out state
+    if not ok:
+      let count = state.length
+      for i in 0..count:
+        state[i] := previous[i]
+      return (false, @copy target, state)
+    return (true, out, state)
 
 // Current state is read-only. Swap the two bone owners only on success.
 // Output and successor are scratch until the complete step succeeds.
-pub func step_into (halflife: F32) -> (dt: F32) -> (target: #[transform.Pose3]) -> (state: #[Bone]) -> (out: own #[transform.Pose3]) -> (next_state: own #[Bone]) : (Bool, #[transform.Pose3], #[Bone]) =>
-  let count = state.length
-  if out.length != count or next_state.length != count or not (valid_step halflife dt target state):
-    return (false, out, next_state)
-  let y = if halflife > 0.0 then spring_ln2_4 / halflife else 0.0
-  let yd = y * dt
-  if snap_step halflife dt y yd:
-    for i in 0 .. count:
-      next_state[i] := zero_bone
-      out[i] := target[i]
-    return (true, out, next_state)
-  return apply_step halflife dt y yd target state out next_state
+pub func step_into (halflife: F32)
+  -> (dt: F32)
+  -> (target: #[transform.Pose3])
+  -> (state: #[Bone])
+  -> (out: own #[transform.Pose3])
+  -> (next_state: own #[Bone]): (Bool, #[transform.Pose3], #[Bone]) =>
+    let count = state.length
+    if out.length != count or next_state.length != count or not (valid_step halflife dt target state):
+      return (false, out, next_state)
+    let y = if halflife > 0.0 then spring_ln2_4 / halflife else 0.0
+    let yd = y * dt
+    if snap_step halflife dt y yd:
+      for i in 0..count:
+        next_state[i] := zero_bone
+        out[i] := target[i]
+      return (true, out, next_state)
+    return apply_step halflife dt y yd target state out next_state
 
-func snap_step (halflife: F32) -> (dt: F32) -> (y: F32) -> (yd: F32) : Bool =>
+func snap_step (halflife: F32) -> (dt: F32) -> (y: F32) -> (yd: F32): Bool =>
   return dt > 0.0 and (halflife == 0.0 or not (is_finite y and is_finite yd) or yd >= 88.0)
 
-func valid_step (halflife: F32) -> (dt: F32) -> (target: #[transform.Pose3]) -> (state: #[Bone]) : Bool =>
-  let count = state.length
-  if target.length != count or not (is_finite halflife and is_finite dt) or halflife < 0.0 or dt < 0.0:
-    return false
-  return finite_rows target state
+func valid_step (halflife: F32)
+  -> (dt: F32)
+  -> (target: #[transform.Pose3])
+  -> (state: #[Bone]): Bool =>
+    let count = state.length
+    if target.length != count or not (is_finite halflife and is_finite dt) or halflife < 0.0 or dt < 0.0:
+      return false
+    return finite_rows target state
 
-func finite_rows (target: #[transform.Pose3]) -> (state: #[Bone]) : Bool =>
+func finite_rows (target: #[transform.Pose3]) -> (state: #[Bone]): Bool =>
   for p in target:
     if not (math.finite3 p.position and math.finite3 p.scale and math.finite_quat p.rotation):
       return false
@@ -190,50 +213,72 @@ func finite_rows (target: #[transform.Pose3]) -> (state: #[Bone]) : Bool =>
       return false
   return true
 
-func apply_step (halflife: F32) -> (dt: F32) -> (y: F32) -> (yd: F32) -> (target: #[transform.Pose3]) -> (state: #[Bone]) -> (out: own #[transform.Pose3]) -> (next_state: own #[Bone]) : (Bool, #[transform.Pose3], #[Bone]) =>
-  let count = state.length
-  let active = dt > 0.0 and halflife > 0.0
-  let ey = if active then math.exp (F32.neg yd) else 1.0
-  // Adjacent bones can share an angular channel. Compare its exact bits so
-  // opposite signed zeros still follow their own quaternion arithmetic.
-  let last_offset: (U32, U32, U32, U32) = (0, 0, 0, 0)
-  let last_target: (U32, U32, U32, U32) = (0, 0, 0, 0)
-  let out_rot = math.identity_quat
-  for i in 0 .. count:
-    let b = state[i]
-    let p_off = b.pos
-    let p_vel = b.pos_vel
-    let r_off = b.rot
-    let r_vel = b.rot_vel
-    let s_off = b.scale
-    let s_vel = b.scale_vel
-    if active:
-      let (np, npv) = decay_vec3 p_off p_vel y yd ey dt
-      let (nr, nrv) = decay_vec3 r_off r_vel y yd ey dt
-      let (ns, nsv) = decay_vec3 s_off s_vel y yd ey dt
-      p_off := np
-      p_vel := npv
-      r_off := nr
-      r_vel := nrv
-      s_off := ns
-      s_vel := nsv
-    let t = target[i]
-    if not (math.finite_quat t.rotation):
-      return (false, out, next_state)
-    let out_pos = $Vec3 { x: t.position.x + p_off.x, y: t.position.y + p_off.y, z: t.position.z + p_off.z }
-    let offset_bits = @simd.f32x4.bits (r_off.x, r_off.y, r_off.z, 0.0)
-    let target_bits = @simd.f32x4.bits (t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w)
-    if i == 0 or not (@simd.u32x4.all_true (@simd.u32x4.bit_and (@simd.u32x4.eq offset_bits last_offset) (@simd.u32x4.eq target_bits last_target))):
-      out_rot := math.Quat.normalized (rotvec_to_quat r_off * math.Quat.normalized t.rotation)
-      last_offset := offset_bits
-      last_target := target_bits
-    let out_scale = $Vec3 { x: t.scale.x + s_off.x, y: t.scale.y + s_off.y, z: t.scale.z + s_off.z }
-    if not (math.finite3 p_off and math.finite3 p_vel and math.finite3 r_off and math.finite3 r_vel and math.finite3 s_off and math.finite3 s_vel and math.finite3 out_pos and math.finite_quat out_rot and math.finite3 out_scale):
-      return (false, out, next_state)
-    next_state[i] := $Bone { pos: p_off, pos_vel: p_vel, rot: r_off, rot_vel: r_vel, scale: s_off, scale_vel: s_vel }
-    out[i] := $transform.Pose3 {
-      position: out_pos,
-      rotation: out_rot,
-      scale: out_scale,
-    }
-  return (true, out, next_state)
+func apply_step (halflife: F32)
+  -> (dt: F32)
+  -> (y: F32)
+  -> (yd: F32)
+  -> (target: #[transform.Pose3])
+  -> (state: #[Bone])
+  -> (out: own #[transform.Pose3])
+  -> (next_state: own #[Bone]): (Bool, #[transform.Pose3], #[Bone]) =>
+    let count = state.length
+    let active = dt > 0.0 and halflife > 0.0
+    let ey = if active then math.exp (F32.neg yd) else 1.0
+    // Adjacent bones can share an angular channel. Compare its exact bits so
+    // opposite signed zeros still follow their own quaternion arithmetic.
+    let last_offset: (U32, U32, U32, U32) = (0, 0, 0, 0)
+    let last_target: (U32, U32, U32, U32) = (0, 0, 0, 0)
+    let out_rot = math.identity_quat
+    for i in 0..count:
+      let b = state[i]
+      let p_off = b.pos
+      let p_vel = b.pos_vel
+      let r_off = b.rot
+      let r_vel = b.rot_vel
+      let s_off = b.scale
+      let s_vel = b.scale_vel
+      if active:
+        let (np, npv) = decay_vec3 p_off p_vel y yd ey dt
+        let (nr, nrv) = decay_vec3 r_off r_vel y yd ey dt
+        let (ns, nsv) = decay_vec3 s_off s_vel y yd ey dt
+        p_off := np
+        p_vel := npv
+        r_off := nr
+        r_vel := nrv
+        s_off := ns
+        s_vel := nsv
+      let t = target[i]
+      if not (math.finite_quat t.rotation):
+        return (false, out, next_state)
+      let out_pos = $Vec3 {
+        x: t.position.x + p_off.x,
+        y: t.position.y + p_off.y,
+        z: t.position.z + p_off.z,
+      }
+      let offset_bits = @simd.f32x4.bits (r_off.x, r_off.y, r_off.z, 0.0)
+      let target_bits = @simd.f32x4.bits (t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w)
+      if i == 0 or not (@simd.u32x4.all_true (@simd.u32x4.bit_and (@simd.u32x4.eq offset_bits last_offset) (@simd.u32x4.eq target_bits last_target))):
+        out_rot := math.Quat.normalized (rotvec_to_quat r_off * math.Quat.normalized t.rotation)
+        last_offset := offset_bits
+        last_target := target_bits
+      let out_scale = $Vec3 {
+        x: t.scale.x + s_off.x,
+        y: t.scale.y + s_off.y,
+        z: t.scale.z + s_off.z,
+      }
+      if not (math.finite3 p_off and math.finite3 p_vel and math.finite3 r_off and math.finite3 r_vel and math.finite3 s_off and math.finite3 s_vel and math.finite3 out_pos and math.finite_quat out_rot and math.finite3 out_scale):
+        return (false, out, next_state)
+      next_state[i] := $Bone {
+        pos: p_off,
+        pos_vel: p_vel,
+        rot: r_off,
+        rot_vel: r_vel,
+        scale: s_off,
+        scale_vel: s_vel,
+      }
+      out[i] := $transform.Pose3 {
+        position: out_pos,
+        rotation: out_rot,
+        scale: out_scale,
+      }
+    return (true, out, next_state)

@@ -26,9 +26,18 @@ pub type Sample is data = $Sample {
 
 pub const two_pi = 6.283185307179586
 
-pub type PreparedWave is data = $PreparedWave {dx: F32, dz: F32, k: F32, a: F32, q: F32, wa: F32, qa: F32, rate: F32}
+pub type PreparedWave is data = $PreparedWave {
+  dx: F32,
+  dz: F32,
+  k: F32,
+  a: F32,
+  q: F32,
+  wa: F32,
+  qa: F32,
+  rate: F32,
+}
 
-func prepare_wave (w: Wave) -> (inv_count: F32) : Maybe PreparedWave =>
+func prepare_wave (w: Wave) -> (inv_count: F32): Maybe PreparedWave =>
   if is_finite w.dir_x and is_finite w.dir_z and is_finite w.amplitude and is_finite w.wavelength and is_finite w.steepness and is_finite w.speed:
     let len = sqrt (w.dir_x * w.dir_x + w.dir_z * w.dir_z)
     let dx = 0.0
@@ -55,10 +64,10 @@ func prepare_wave (w: Wave) -> (inv_count: F32) : Maybe PreparedWave =>
       let wa = k * a
       let qa = q / max k 0.000001
       if is_finite wa and is_finite qa:
-        return $Just ($PreparedWave {dx, dz, k, a, q, wa, qa, rate: k * w.speed})
+        return $Just ($PreparedWave { dx, dz, k, a, q, wa, qa, rate: k * w.speed })
   return $Nothing
 
-pub func prepare_waves (waves: #[Wave]) : #[PreparedWave] =>
+pub func prepare_waves (waves: #[Wave]): #[PreparedWave] =>
   let out: #[PreparedWave] = #[]
   let inv_count = 1.0 / U32.to_f32 waves.length
   for wave in waves:
@@ -70,66 +79,72 @@ pub func prepare_waves (waves: #[Wave]) : #[PreparedWave] =>
 // Steepness is safely bounded by wave count so crests never fold through themselves;
 // returns displaced world position, analytical unit normal (+Y up), tangent, and
 // crest foam factor `clamp 0 1 (1 - jacobian)`.
-pub func sample_gerstner (waves: #[Wave]) -> (x: F32) -> (z: F32) -> (time: F32) : Sample =>
+pub func sample_gerstner (waves: #[Wave]) -> (x: F32) -> (z: F32) -> (time: F32): Sample =>
   let inv_count = 1.0 / U32.to_f32 waves.length
   return sample_using waves.length (func i => prepare_wave waves[i] inv_count) x z time
 
-pub func sample_prepared (waves: #[PreparedWave]) -> (x: F32) -> (z: F32) -> (time: F32) : Sample =>
+pub func sample_prepared (waves: #[PreparedWave]) -> (x: F32) -> (z: F32) -> (time: F32): Sample =>
   return sample_using waves.length (func i => $Just waves[i]) x z time
 
-func sample_using (count: U32) -> (read: U32 -> Maybe PreparedWave) -> (x: F32) -> (z: F32) -> (time: F32) : Sample =>
-  if count == 0 or not (is_finite x) or not (is_finite z) or not (is_finite time):
+func sample_using (count: U32)
+  -> (read: U32 -> Maybe PreparedWave)
+  -> (x: F32)
+  -> (z: F32)
+  -> (time: F32): Sample =>
+    if count == 0 or not (is_finite x) or not (is_finite z) or not (is_finite time):
+      return $Sample {
+        position: $Vec3 { x, y: 0.0, z },
+        normal: math.up,
+        tangent: math.right,
+        foam: 0.0,
+      }
+    let px = x
+    let py = 0.0
+    let pz = z
+    // Partial derivatives dP/dx and dP/dz initialized to flat plane basis.
+    let tx_x = 1.0
+    let tx_y = 0.0
+    let tx_z = 0.0
+    let tz_x = 0.0
+    let tz_y = 0.0
+    let tz_z = 1.0
+    for i in 0..count:
+      if let $Just wave = read i:
+        let $PreparedWave { dx, dz, k, a, q, wa, qa, rate } = wave
+        let raw_phase = k * (dx * x + dz * z) - rate * time
+        if is_finite raw_phase:
+          let phase = if abs raw_phase > 4096.0
+            then (if abs raw_phase > 1.0e7 then 0.0 else wrap two_pi raw_phase)
+            else raw_phase
+          let c = cos phase
+          let s = sin phase
+          px := self + qa * dx * c
+          py := self + a * s
+          pz := self + qa * dz * c
+          let d_horiz = q * s
+          let d_vert = wa * c
+          tx_x := self - dx * dx * d_horiz
+          tx_y := self + dx * d_vert
+          tx_z := self - dx * dz * d_horiz
+          tz_x := self - dx * dz * d_horiz
+          tz_y := self + dz * d_vert
+          tz_z := self - dz * dz * d_horiz
+    let t_x = $Vec3 { x: tx_x, y: tx_y, z: tx_z }
+    let t_z = $Vec3 { x: tz_x, y: tz_y, z: tz_z }
+    let raw_n = vector.Vec3.cross t_z t_x
+    let normal = Maybe.unwrap_or math.up (math.normalize3 raw_n)
+    let tangent = Maybe.unwrap_or math.right (math.normalize3 t_x)
+    let jacobian = tx_x * tz_z - tx_z * tz_x
+    let foam = clamp 0.0 1.0 (1.0 - jacobian)
     return $Sample {
-      position: $Vec3 { x, y: 0.0, z },
-      normal: math.up,
-      tangent: math.right,
-      foam: 0.0,
+      position: $Vec3 { x: px, y: py, z: pz },
+      normal,
+      tangent,
+      foam,
     }
-  let px = x
-  let py = 0.0
-  let pz = z
-  // Partial derivatives dP/dx and dP/dz initialized to flat plane basis.
-  let tx_x = 1.0
-  let tx_y = 0.0
-  let tx_z = 0.0
-  let tz_x = 0.0
-  let tz_y = 0.0
-  let tz_z = 1.0
-  for i in 0 .. count:
-    if let $Just wave = read i:
-      let $PreparedWave {dx, dz, k, a, q, wa, qa, rate} = wave
-      let raw_phase = k * (dx * x + dz * z) - rate * time
-      if is_finite raw_phase:
-        let phase = if abs raw_phase > 4096.0 then (if abs raw_phase > 1.0e7 then 0.0 else wrap two_pi raw_phase) else raw_phase
-        let c = cos phase
-        let s = sin phase
-        px := self + qa * dx * c
-        py := self + a * s
-        pz := self + qa * dz * c
-        let d_horiz = q * s
-        let d_vert = wa * c
-        tx_x := self - dx * dx * d_horiz
-        tx_y := self + dx * d_vert
-        tx_z := self - dx * dz * d_horiz
-        tz_x := self - dx * dz * d_horiz
-        tz_y := self + dz * d_vert
-        tz_z := self - dz * dz * d_horiz
-  let t_x = $Vec3 { x: tx_x, y: tx_y, z: tx_z }
-  let t_z = $Vec3 { x: tz_x, y: tz_y, z: tz_z }
-  let raw_n = vector.Vec3.cross t_z t_x
-  let normal = Maybe.unwrap_or math.up (math.normalize3 raw_n)
-  let tangent = Maybe.unwrap_or math.right (math.normalize3 t_x)
-  let jacobian = tx_x * tz_z - tx_z * tz_x
-  let foam = clamp 0.0 1.0 (1.0 - jacobian)
-  return $Sample {
-    position: $Vec3 { x: px, y: py, z: pz },
-    normal,
-    tangent,
-    foam,
-  }
 
 // Beer-Lambert RGB depth transmittance `exp(-extinction * max(depth, 0))`.
-pub func depth_transmittance (depth: F32) -> (extinction: Vec3) : Vec3 =>
+pub func depth_transmittance (depth: F32) -> (extinction: Vec3): Vec3 =>
   let d = if is_finite depth then max 0.0 depth else 0.0
   let ex = if is_finite extinction.x then max 0.0 extinction.x else 0.0
   let ey = if is_finite extinction.y then max 0.0 extinction.y else 0.0
@@ -142,21 +157,21 @@ pub func depth_transmittance (depth: F32) -> (extinction: Vec3) : Vec3 =>
   }
 
 // Schlick Fresnel reflection factor for a water surface (`f0` is typically 0.02).
-pub func fresnel (cos_theta: F32) -> (f0: F32) : F32 =>
+pub func fresnel (cos_theta: F32) -> (f0: F32): F32 =>
   let c = if is_finite cos_theta then clamp 0.0 1.0 cos_theta else 0.0
   let base = if is_finite f0 then clamp 0.0 1.0 f0 else 0.0
   let one_minus = 1.0 - c
   let p2 = one_minus * one_minus
   return base + (1.0 - base) * (p2 * p2 * one_minus)
 
-func fresnel_one (cos_theta: F32) -> (base: F32) -> (scale: F32) : F32 =>
+func fresnel_one (cos_theta: F32) -> (base: F32) -> (scale: F32): F32 =>
   let c = if is_finite cos_theta then clamp 0.0 1.0 cos_theta else 0.0
   let one_minus = 1.0 - c
   let p2 = one_minus * one_minus
   return base + scale * (p2 * p2 * one_minus)
 
 // Vectorized Schlick Fresnel evaluation via `spark` (4-wide Wasm SIMD).
-pub func fresnel_batch (cos_thetas: &[F32]) -> (f0: F32) : #[F32] =>
+pub func fresnel_batch (cos_thetas: &[F32]) -> (f0: F32): #[F32] =>
   let base = if is_finite f0 then clamp 0.0 1.0 f0 else 0.0
   let scale = 1.0 - base
-  return @spark #[fresnel_one cos_thetas[i] base scale | i <- 0 .. cos_thetas.length]
+  return @spark #[fresnel_one cos_thetas[i] base scale | i <- 0..cos_thetas.length]

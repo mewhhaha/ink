@@ -4,24 +4,46 @@ import * as ecs from "ink/ecs"
 import * as words from "ink/persist/words"
 import * as persist from "ink/persist"
 import * as m from "./fixtures/derived/model_derived"
+
 type Counter is data = $Counter U32
+
 func counter_encode (counter: Counter) =>
   let $Counter value = counter
   return #[value]
-func counter_decode (values: #[U32]) => if values.length == 1 then $Just ($Counter values[0]) else $Nothing
-func migrate (version: U32) -> (values: #[U32]) => if version == 0 then $Just #[values[0] + 100] else $Nothing
+
+func counter_decode (values: #[U32]) =>
+  if values.length == 1 then $Just ($Counter values[0]) else $Nothing
+
+func migrate (version: U32) -> (values: #[U32]) =>
+  if version == 0 then $Just #[values[0] + 100] else $Nothing
+
 const counter = c.saved 4294967293 4294967295 counter_encode counter_decode migrate
 const old_counter = c.saved 4294967293 0 counter_encode counter_decode c.no_migration
-func site id => $m.Site { ring: 4294967295, sector: 16777217, kind: id, age: -0.0, work: 100, impact: 0.375, delivered: 4 }
+
+func site id =>
+  $m.Site {
+    ring: 4294967295,
+    sector: 16777217,
+    kind: id,
+    age: -0.0,
+    work: 100,
+    impact: 0.375,
+    delivered: 4,
+  }
+
 const town = $m.Town { sites_start: 0, sites_count: 1, deliveries_start: 0, deliveries_count: 1 }
 const site_codec = m.site_words c.no_migration
 const delivery_codec = m.delivery_words c.no_migration
 const town_site_codec = c.saved 500 1 site_codec.encode site_codec.decode c.no_migration
 const town_delivery_codec = c.saved 501 1 delivery_codec.encode delivery_codec.decode c.no_migration
-type State = {alive: ecs.Entities, entity_meta: ecs.Metadata, current: #[Counter], previous: #[Counter], town: #[m.Town],
+
+type State = {
+  alive: ecs.Entities, entity_meta: ecs.Metadata, current: #[Counter], previous: #[Counter], town: #[m.Town],
   sites: ecs.Pool m.Site, site_meta: ecs.Metadata, previous_sites: ecs.Pool m.Site, previous_meta: ecs.Metadata,
   deliveries: ecs.Pool m.Delivery, delivery_meta: ecs.Metadata, payload_alive: ecs.Entities,
-  town_sites: ecs.Pool m.Site, town_site_meta: ecs.Metadata, town_deliveries: ecs.Pool m.Delivery, town_delivery_meta: ecs.Metadata}
+  town_sites: ecs.Pool m.Site, town_site_meta: ecs.Metadata, town_deliveries: ecs.Pool m.Delivery, town_delivery_meta: ecs.Metadata
+}
+
 func with_world (count: U32) -> run =>
   let alive = ecs.entities ()
   let entity_meta = ecs.metadata 1
@@ -37,7 +59,7 @@ func with_world (count: U32) -> run =>
   let payload_alive: ecs.Entities = ecs.entities_from #[true]
   let town_sites: ecs.Pool m.Site = ecs.pool_from #[$Just (site 4294967295)]
   let town_site_meta = ecs.metadata 1
-  let town_deliveries: ecs.Pool m.Delivery = ecs.pool_from #[$Just ($m.To {home: 4294967295, amount: $m.Positive 7})]
+  let town_deliveries: ecs.Pool m.Delivery = ecs.pool_from #[$Just ($m.To { home: 4294967295, amount: $m.Positive 7 })]
   let town_delivery_meta = ecs.metadata 1
   let (_, alive, entity_meta) = ecs.spawn_many alive entity_meta count
   let (sites, site_meta) = ecs.insert_selected alive sites site_meta (array.generate count identity) (array.generate count site)
@@ -47,11 +69,14 @@ func with_world (count: U32) -> run =>
   let (sites, site_meta) = ecs.insert_selected alive sites site_meta (array.generate count identity) (array.generate count (func i => site (i + 10)))
   if count > 0:
     let was = ecs.contains deliveries 0
-    deliveries := ecs.put_row alive self 0 ($m.To {home: 4294967295, amount: $m.Positive 9})
+    deliveries := ecs.put_row alive self 0 ($m.To { home: 4294967295, amount: $m.Positive 9 })
     delivery_meta := ecs.bump_insert was self
-  return run (own {alive, entity_meta, current, previous, town: town_owner, sites, site_meta, previous_sites, previous_meta,
-    deliveries, delivery_meta, payload_alive, town_sites, town_site_meta, town_deliveries, town_delivery_meta})
-func encode_with counter -> (state: State) -> (w: own words.Writer) : words.Writer =>
+  return run (own {
+    alive, entity_meta, current, previous, town: town_owner, sites, site_meta, previous_sites, previous_meta,
+    deliveries, delivery_meta, payload_alive, town_sites, town_site_meta, town_deliveries, town_delivery_meta
+  })
+
+func encode_with counter -> (state: State) -> (w: own words.Writer): words.Writer =>
   w := words.write_alive state.alive self
   w := words.write_snapshotted_resource counter state.current[0] state.previous[0] self
   w := words.write_resource (m.town_words c.no_migration) state.town[0] self
@@ -62,43 +87,50 @@ func encode_with counter -> (state: State) -> (w: own words.Writer) : words.Writ
   w := words.write_component town_site_codec state.town_sites self
   w := words.write_component town_delivery_codec state.town_deliveries self
   return w
-func encode_schema (state: State) -> (w: own words.Writer) : words.Writer => encode_with counter state w
-func decode_schema (state: own State) -> sections -> input -> (outcomes: own #[persist.Outcome]) : (State, #[persist.Outcome]) =>
-  let (alive, entity_meta, o0) = words.restore_alive sections input state.alive state.entity_meta
-  state.alive := alive
-  state.entity_meta := entity_meta
-  outcomes := self.push o0
-  let (current, previous, o1) = words.restore_snapshotted_resource counter ($Counter 7) state.current state.previous sections input
-  state.current := current
-  state.previous := previous
-  outcomes := self.push o1
-  let (town_val, o2) = words.restore_resource (m.town_words c.no_migration) town state.town sections input
-  state.town := town_val
-  outcomes := self.push o2
-  let (sites, site_meta, previous_sites, previous_meta, o3) = words.restore_snapshotted_component site_codec state.alive state.sites state.site_meta state.previous_sites state.previous_meta sections input
-  state.sites := sites
-  state.site_meta := site_meta
-  state.previous_sites := previous_sites
-  state.previous_meta := previous_meta
-  outcomes := self.push o3
-  let (deliveries, delivery_meta, o4) = words.restore_component delivery_codec state.alive state.deliveries state.delivery_meta sections input
-  state.deliveries := deliveries
-  state.delivery_meta := delivery_meta
-  outcomes := self.push o4
-  let (town_sites, town_site_meta, o5) = words.restore_component town_site_codec state.payload_alive state.town_sites state.town_site_meta sections input
-  state.town_sites := town_sites
-  state.town_site_meta := town_site_meta
-  outcomes := self.push o5
-  let (town_deliveries, town_delivery_meta, o6) = words.restore_component town_delivery_codec state.payload_alive state.town_deliveries state.town_delivery_meta sections input
-  state.town_deliveries := town_deliveries
-  state.town_delivery_meta := town_delivery_meta
-  outcomes := self.push o6
-  return (state, outcomes)
+
+func encode_schema (state: State) -> (w: own words.Writer): words.Writer =>
+  encode_with counter state w
+
+func decode_schema (state: own State)
+  -> sections
+  -> input
+  -> (outcomes: own #[persist.Outcome]): (State, #[persist.Outcome]) =>
+    let (alive, entity_meta, o0) = words.restore_alive sections input state.alive state.entity_meta
+    state.alive := alive
+    state.entity_meta := entity_meta
+    outcomes := self.push o0
+    let (current, previous, o1) = words.restore_snapshotted_resource counter ($Counter 7) state.current state.previous sections input
+    state.current := current
+    state.previous := previous
+    outcomes := self.push o1
+    let (town_val, o2) = words.restore_resource (m.town_words c.no_migration) town state.town sections input
+    state.town := town_val
+    outcomes := self.push o2
+    let (sites, site_meta, previous_sites, previous_meta, o3) = words.restore_snapshotted_component site_codec state.alive state.sites state.site_meta state.previous_sites state.previous_meta sections input
+    state.sites := sites
+    state.site_meta := site_meta
+    state.previous_sites := previous_sites
+    state.previous_meta := previous_meta
+    outcomes := self.push o3
+    let (deliveries, delivery_meta, o4) = words.restore_component delivery_codec state.alive state.deliveries state.delivery_meta sections input
+    state.deliveries := deliveries
+    state.delivery_meta := delivery_meta
+    outcomes := self.push o4
+    let (town_sites, town_site_meta, o5) = words.restore_component town_site_codec state.payload_alive state.town_sites state.town_site_meta sections input
+    state.town_sites := town_sites
+    state.town_site_meta := town_site_meta
+    outcomes := self.push o5
+    let (town_deliveries, town_delivery_meta, o6) = words.restore_component town_delivery_codec state.payload_alive state.town_deliveries state.town_delivery_meta sections input
+    state.town_deliveries := town_deliveries
+    state.town_delivery_meta := town_delivery_meta
+    outcomes := self.push o6
+    return (state, outcomes)
+
 func summary (state: State) =>
   let $Counter a = state.current[0]
   let $Counter b = state.previous[0]
   let sum = 0
-  for id in 0 .. state.sites.length:
+  for id in 0..state.sites.length:
     if let $Just s = ecs.read state.sites id:
       sum := self + s.kind
   let first = 0
@@ -111,11 +143,14 @@ func summary (state: State) =>
   let $Just saved_site = ecs.read state.town_sites stored.sites_start else:
     return @panic "missing town site payload"
   return #[state.alive.length, a, b, sum, first, saved_site.ring]
+
 io save (count: U32) => with_world count (func (state: own State) =>
   return words.encode_state 4294967295 encode_schema state #[])
+
 io restore (saved: #[U32]) => with_world 0 (func (state: own State) =>
   let (state, _) = words.decode_state 4294967295 saved decode_schema state #[]
   return summary state)
+
 io roundtrip (count: U32) =>
   let saved = save count
   return with_world 0 (func (state: own State) =>
@@ -123,33 +158,40 @@ io roundtrip (count: U32) =>
     let again = words.encode_state 4294967295 encode_schema state #[]
     let before = save count
     return array.concat #[if c.same_words saved again and c.same_words before saved then 1 else 0] (summary state))
-func encode_scene (state: State) -> (w: own words.Writer) : words.Writer =>
+
+func encode_scene (state: State) -> (w: own words.Writer): words.Writer =>
   w := words.write_alive state.alive self
   w := words.write_component site_codec state.sites self
   w := words.write_component delivery_codec state.deliveries self
   return w
-func decode_scene (state: own State) -> sections -> input -> (outcomes: own #[persist.Outcome]) : (State, #[persist.Outcome]) =>
-  let (alive, entity_meta, o0) = words.restore_alive sections input state.alive state.entity_meta
-  state.alive := alive
-  state.entity_meta := entity_meta
-  outcomes := self.push o0
-  let (sites, site_meta, o1) = words.restore_component site_codec state.alive state.sites state.site_meta sections input
-  state.sites := sites
-  state.site_meta := site_meta
-  outcomes := self.push o1
-  state.previous_sites := ecs.copy_into identity self state.sites
-  let (deliveries, delivery_meta, o2) = words.restore_component delivery_codec state.alive state.deliveries state.delivery_meta sections input
-  state.deliveries := deliveries
-  state.delivery_meta := delivery_meta
-  outcomes := self.push o2
-  return (state, outcomes)
+
+func decode_scene (state: own State)
+  -> sections
+  -> input
+  -> (outcomes: own #[persist.Outcome]): (State, #[persist.Outcome]) =>
+    let (alive, entity_meta, o0) = words.restore_alive sections input state.alive state.entity_meta
+    state.alive := alive
+    state.entity_meta := entity_meta
+    outcomes := self.push o0
+    let (sites, site_meta, o1) = words.restore_component site_codec state.alive state.sites state.site_meta sections input
+    state.sites := sites
+    state.site_meta := site_meta
+    outcomes := self.push o1
+    state.previous_sites := ecs.copy_into identity self state.sites
+    let (deliveries, delivery_meta, o2) = words.restore_component delivery_codec state.alive state.deliveries state.delivery_meta sections input
+    state.deliveries := deliveries
+    state.delivery_meta := delivery_meta
+    outcomes := self.push o2
+    return (state, outcomes)
+
 io scene_restore () => with_world 3 (func (state: own State) =>
   let destination = words.encode_scene 4294967295 encode_scene state #[]
   state.current[0] := $Counter 42
   let (state, _) = words.decode_scene 4294967295 destination decode_scene state #[]
   return summary state)
+
 io migration () => with_world 3 (func (original: own State) =>
-  let destination = words.encode_state 4294967295 (func (s: State) -> (w: own words.Writer) : words.Writer => encode_with old_counter s w) original #[]
+  let destination = words.encode_state 4294967295 (func (s: State) -> (w: own words.Writer): words.Writer => encode_with old_counter s w) original #[]
   return with_world 0 (func (state: own State) =>
     let (state, outcomes) = words.decode_state 4294967295 destination decode_schema state #[]
     let migrated = 0
@@ -157,32 +199,36 @@ io migration () => with_world 3 (func (original: own State) =>
       if let $persist.Migrated = outcome.fate:
         migrated := self + 1
     return array.concat #[migrated] (summary state)))
+
 io codec_roundtrips (count: U32) =>
   let codec = m.site_words c.no_migration
   let sum = 0
   let size = 0
-  for id in 0 .. count:
+  for id in 0..count:
     let saved = codec.encode (site id)
     let $Just value = codec.decode saved else:
       return #[]
     sum := self + value.kind
     size := self + saved.length
   return #[sum, size]
+
 io codec_bridge (count: U32) =>
   let codec = m.site_codec c.no_migration
   let sum = 0
   let size = 0
-  for id in 0 .. count:
+  for id in 0..count:
     let saved = codec.encode (site id)
     let value = codec.decode saved
     sum := self + value.kind
     size := self + saved.length
   return #[sum, size]
+
 const counter_bridge = c.bridge 1 1 0 counter_encode counter_decode c.no_migration
 const delivery_bridge = c.bridge 101 1 32 delivery_codec.encode delivery_codec.decode c.no_migration
 const town_site_bridge = c.bridge 500 1 32 site_codec.encode site_codec.decode c.no_migration
 const town_delivery_bridge = c.bridge 501 1 32 delivery_codec.encode delivery_codec.decode c.no_migration
-func encode_bridge (state: State) -> (w: own persist.Writer) : persist.Writer =>
+
+func encode_bridge (state: State) -> (w: own persist.Writer): persist.Writer =>
   w := persist.write_alive state.alive self
   w := persist.write_snapshotted_resource counter_bridge state.current[0] state.previous[0] self
   w := persist.write_resource (m.town_codec c.no_migration) state.town[0] self
@@ -191,37 +237,42 @@ func encode_bridge (state: State) -> (w: own persist.Writer) : persist.Writer =>
   w := persist.write_component town_site_bridge 66 state.town_sites self
   w := persist.write_component town_delivery_bridge 66 state.town_deliveries self
   return w
-func decode_bridge (state: own State) -> sections -> input -> (outcomes: own #[persist.Outcome]) : (State, #[persist.Outcome]) =>
-  let (alive, entity_meta, o0) = persist.restore_alive sections input state.alive state.entity_meta
-  state.alive := alive
-  state.entity_meta := entity_meta
-  outcomes := self.push o0
-  let (current, previous, o1) = persist.restore_snapshotted_resource counter_bridge ($Counter 7) state.current state.previous sections input
-  state.current := current
-  state.previous := previous
-  outcomes := self.push o1
-  let (town_val, o2) = persist.restore_resource (m.town_codec c.no_migration) town state.town sections input
-  state.town := town_val
-  outcomes := self.push o2
-  let (sites, site_meta, previous_sites, previous_meta, o3) = persist.restore_snapshotted_component (m.site_codec c.no_migration) 66 identity state.alive state.sites state.site_meta state.previous_sites state.previous_meta sections input
-  state.sites := sites
-  state.site_meta := site_meta
-  state.previous_sites := previous_sites
-  state.previous_meta := previous_meta
-  outcomes := self.push o3
-  let (deliveries, delivery_meta, o4) = persist.restore_component delivery_bridge 66 state.alive state.deliveries state.delivery_meta sections input
-  state.deliveries := deliveries
-  state.delivery_meta := delivery_meta
-  outcomes := self.push o4
-  let (town_sites, town_site_meta, o5) = persist.restore_component town_site_bridge 66 state.payload_alive state.town_sites state.town_site_meta sections input
-  state.town_sites := town_sites
-  state.town_site_meta := town_site_meta
-  outcomes := self.push o5
-  let (town_deliveries, town_delivery_meta, o6) = persist.restore_component town_delivery_bridge 66 state.payload_alive state.town_deliveries state.town_delivery_meta sections input
-  state.town_deliveries := town_deliveries
-  state.town_delivery_meta := town_delivery_meta
-  outcomes := self.push o6
-  return (state, outcomes)
+
+func decode_bridge (state: own State)
+  -> sections
+  -> input
+  -> (outcomes: own #[persist.Outcome]): (State, #[persist.Outcome]) =>
+    let (alive, entity_meta, o0) = persist.restore_alive sections input state.alive state.entity_meta
+    state.alive := alive
+    state.entity_meta := entity_meta
+    outcomes := self.push o0
+    let (current, previous, o1) = persist.restore_snapshotted_resource counter_bridge ($Counter 7) state.current state.previous sections input
+    state.current := current
+    state.previous := previous
+    outcomes := self.push o1
+    let (town_val, o2) = persist.restore_resource (m.town_codec c.no_migration) town state.town sections input
+    state.town := town_val
+    outcomes := self.push o2
+    let (sites, site_meta, previous_sites, previous_meta, o3) = persist.restore_snapshotted_component (m.site_codec c.no_migration) 66 identity state.alive state.sites state.site_meta state.previous_sites state.previous_meta sections input
+    state.sites := sites
+    state.site_meta := site_meta
+    state.previous_sites := previous_sites
+    state.previous_meta := previous_meta
+    outcomes := self.push o3
+    let (deliveries, delivery_meta, o4) = persist.restore_component delivery_bridge 66 state.alive state.deliveries state.delivery_meta sections input
+    state.deliveries := deliveries
+    state.delivery_meta := delivery_meta
+    outcomes := self.push o4
+    let (town_sites, town_site_meta, o5) = persist.restore_component town_site_bridge 66 state.payload_alive state.town_sites state.town_site_meta sections input
+    state.town_sites := town_sites
+    state.town_site_meta := town_site_meta
+    outcomes := self.push o5
+    let (town_deliveries, town_delivery_meta, o6) = persist.restore_component town_delivery_bridge 66 state.payload_alive state.town_deliveries state.town_delivery_meta sections input
+    state.town_deliveries := town_deliveries
+    state.town_delivery_meta := town_delivery_meta
+    outcomes := self.push o6
+    return (state, outcomes)
+
 io bridge_roundtrip (count: U32) => with_world count (func (original: own State) =>
   let saved = persist.encode_state 1 encode_bridge original #[]
   return with_world 0 (func (state: own State) =>
@@ -229,7 +280,7 @@ io bridge_roundtrip (count: U32) => with_world count (func (original: own State)
     let again = persist.encode_state 1 encode_bridge state #[]
     let before = persist.encode_state 1 encode_bridge original #[]
     let same = saved.length == again.length and saved.length == before.length
-    for i in 0 .. saved.length:
+    for i in 0..saved.length:
       if saved[i] != again[i] or saved[i] != before[i]:
         same := false
     return array.concat #[if same then 1 else 0] (summary state)))

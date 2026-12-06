@@ -19,15 +19,18 @@ import * as window from "./events"
 // The focused row, and the slider the pointer drags, plus one, or 0.
 pub type Focus is data = $Focus { row: U32, sliding: U32 }
 pub const unfocused = $Focus { row: 0, sliding: 0 }
+
 pub const Focus.LaneEncode: codec.LaneEncode Focus = {
   to_lanes: codec.encode_lanes,
 }
+
 pub func read_focus_lanes (values: &[F32]) -> (at: U32): Maybe (Focus, U32) => do try:
   use first <- codec.read_lane_u32 values at
   let (row, next) = first
   use second <- codec.read_lane_u32 values next
   let (sliding, end) = second
   return $Just ($Focus { row, sliding }, end)
+
 pub const Focus.LaneDecode: codec.LaneDecode Focus = {
   lane_width: always 2,
   from_lanes: read_focus_lanes,
@@ -36,30 +39,44 @@ pub const Focus.LaneDecode: codec.LaneDecode Focus = {
 // Where the rows lie, top to bottom; the value column, from `values` to
 // `right`; how high their text is; and the screen's scale, its height over
 // 720 lines.
-pub type Layout is data = $Layout { rows: #[ui.Rect], values: F32, right: F32, size: F32, scale: F32 }
+pub type Layout is data = $Layout {
+  rows: #[ui.Rect],
+  values: F32,
+  right: F32,
+  size: F32,
+  scale: F32,
+}
 
 // `count` rows, each `row` high, in a panel `width` wide centred on a screen
 // `screen` wide, from `top` down, their text `size` high; all in pixels at
 // `scale`.
-pub func column_into (destination: own #[ui.Rect]) -> (count: U32) => func (top: F32) => func (width: F32) => func (row: F32) => func (size: F32) => func (scale: F32) => func (screen: F32) : Layout =>
-  let left = (screen - width) * 0.5
-  destination := self.truncate 0
-  for index in 0 .. count:
-    destination := self.push ($ui.Rect { x: left, y: top + U32.to_f32 index * row, width, height: row })
-  return $Layout {
-    rows: destination,
-    values: left + width * 0.55,
-    right: left + width - 16.0 * scale,
-    size,
-    scale,
-  }
+pub func column_into (destination: own #[ui.Rect]) -> (count: U32) =>
+  func (top: F32) =>
+    func (width: F32) =>
+      func (row: F32) => func (size: F32) => func (scale: F32) => func (screen: F32): Layout =>
+        let left = (screen - width) * 0.5
+        destination := self.truncate 0
+        for index in 0..count:
+          destination := self.push ($ui.Rect { x: left, y: top + U32.to_f32 index * row, width, height: row })
+        return $Layout {
+          rows: destination,
+          values: left + width * 0.55,
+          right: left + width - 16.0 * scale,
+          size,
+          scale,
+        }
 
 // A slider's bar in `row`, at the end of the row, before its value.
 pub func bar (shape: Layout) => func (row: ui.Rect) => return
-  $ui.Rect { x: shape.right - 220.0 * shape.scale, y: row.y + row.height * 0.5 - 4.0 * shape.scale, width: 150.0 * shape.scale, height: 8.0 * shape.scale }
+  $ui.Rect {
+    x: shape.right - 220.0 * shape.scale,
+    y: row.y + row.height * 0.5 - 4.0 * shape.scale,
+    width: 150.0 * shape.scale,
+    height: 8.0 * shape.scale,
+  }
 
 // Direction-aware slider bar: mirrored onto the inline-end (left) side in RTL.
-pub func bar_rtl (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect) : ui.Rect =>
+pub func bar_rtl (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect): ui.Rect =>
   if not rtl:
     return bar shape row
   return $ui.Rect {
@@ -71,7 +88,7 @@ pub func bar_rtl (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect) : ui.Rect =>
 
 // The row at (x, y), if any.
 pub func row_at (shape: Layout) => func (x: F32) => func (y: F32) =>
-  for index in 0 .. shape.rows.length:
+  for index in 0..shape.rows.length:
     if ui.inside shape.rows[index] x y:
       return $Just index
   return $Nothing
@@ -81,57 +98,74 @@ pub func row_at (shape: Layout) => func (x: F32) => func (y: F32) =>
 // is over; a click presses a button, steps a toggle, steps a choice back on
 // the left half of its value and on on the right, and sets a slider where it
 // falls on its bar, which then follows the pointer until the button is let go.
-func slider_frac (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect) -> (x: F32) : F32 =>
+func slider_frac (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect) -> (x: F32): F32 =>
   let along = bar_rtl rtl shape row
-  let raw = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
+  let raw = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001
+    then (x - along.x) / along.width
+    else 0.0
   return if rtl then 1.0 - raw else raw
 
-pub func receive (focus: Focus) => func (shape: Layout) => func (controls: #[ui.Control]) => func (event: window.Event) =>
-  return receive_rtl false focus shape controls event
+pub func receive (focus: Focus) =>
+  func (shape: Layout) => func (controls: #[ui.Control]) => func (event: window.Event) =>
+    return receive_rtl false focus shape controls event
 
 // Direction-aware input handling: in RTL, Left steps forward (+1) and Right
 // steps back (-1), slider tracks fill right-to-left, and choice halves mirror.
-pub func receive_rtl (rtl: Bool) -> (focus: Focus) -> (shape: Layout) -> (controls: #[ui.Control]) -> (event: window.Event) =>
-  if controls.is_empty or shape.rows.length < controls.length:
-    return ($Focus { row: 0, sliding: 0 }, $ui.Ignored)
-  if focus.sliding > controls.length:
-    focus.sliding := 0
-  return case event of
-    $window.KeyDown code => do:
-      let mapped = if not rtl then code else if code == 0x110100 then 0x110101 else if code == 0x110101 then 0x110100 else code
-      break (focus, ui.key controls focus.row mapped)
-    $window.PointerMove { x, y } => do:
-      if focus.sliding > 0:
-        let index = focus.sliding - 1
-        if index >= controls.length or index >= shape.rows.length:
-          break ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-        let frac = slider_frac rtl shape shape.rows[index] x
-        break (focus, $ui.Changed { index, control: ui.slide controls[index] frac })
-      let $Just index = row_at shape x y else:
-        break (focus, $ui.Ignored)
-      if index >= controls.length or index == focus.row:
-        break (focus, $ui.Ignored)
-      break (focus, $ui.Moved index)
-    $window.PointerDown { button: 0, x, y } => do:
-      let $Just index = row_at shape x y else:
-        break (focus, $ui.Ignored)
-      if index >= controls.length:
-        break (focus, $ui.Ignored)
-      let control = controls[index]
-      let row = shape.rows[index]
-      break case control of
-        $ui.Button _ => (focus, $ui.Pressed index)
-        $ui.Slider _ => do:
-          let frac = slider_frac rtl shape row x
-          break ($Focus { row: index, sliding: index + 1 }, $ui.Changed { index, control: ui.slide control frac })
-        $ui.Choice _ => do:
-          let mid = if rtl then (row.x + 16.0 * shape.scale + row.x + row.width * 0.45) * 0.5 else (shape.values + shape.right) * 0.5
-          let direction = if x < mid then (if rtl then 1.0 else -1.0) else (if rtl then -1.0 else 1.0)
-          break (focus, $ui.Changed { index, control: ui.step control direction })
-        $ui.Toggle _ => (focus, $ui.Changed { index, control: ui.step control 1.0 })
-    $window.FocusLost => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-    $window.PointerUp _ => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-    _ => (focus, $ui.Ignored)
+pub func receive_rtl (rtl: Bool)
+  -> (focus: Focus)
+  -> (shape: Layout)
+  -> (controls: #[ui.Control])
+  -> (event: window.Event) =>
+    if controls.is_empty or shape.rows.length < controls.length:
+      return ($Focus { row: 0, sliding: 0 }, $ui.Ignored)
+    if focus.sliding > controls.length:
+      focus.sliding := 0
+    return case event of
+      $window.KeyDown code => do:
+        let mapped = if not rtl
+          then code
+          else if code == 0x110100
+          then 0x110101
+          else if code == 0x110101
+          then 0x110100
+          else code
+        break (focus, ui.key controls focus.row mapped)
+      $window.PointerMove { x, y } => do:
+        if focus.sliding > 0:
+          let index = focus.sliding - 1
+          if index >= controls.length or index >= shape.rows.length:
+            break ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
+          let frac = slider_frac rtl shape shape.rows[index] x
+          break (focus, $ui.Changed { index, control: ui.slide controls[index] frac })
+        let $Just index = row_at shape x y else:
+          break (focus, $ui.Ignored)
+        if index >= controls.length or index == focus.row:
+          break (focus, $ui.Ignored)
+        break (focus, $ui.Moved index)
+      $window.PointerDown { button: 0, x, y } => do:
+        let $Just index = row_at shape x y else:
+          break (focus, $ui.Ignored)
+        if index >= controls.length:
+          break (focus, $ui.Ignored)
+        let control = controls[index]
+        let row = shape.rows[index]
+        break case control of
+          $ui.Button _ => (focus, $ui.Pressed index)
+          $ui.Slider _ => do:
+            let frac = slider_frac rtl shape row x
+            break ($Focus { row: index, sliding: index + 1 }, $ui.Changed { index, control: ui.slide control frac })
+          $ui.Choice _ => do:
+            let mid = if rtl
+              then (row.x + 16.0 * shape.scale + row.x + row.width * 0.45) * 0.5
+              else (shape.values + shape.right) * 0.5
+            let direction = if x < mid
+              then (if rtl then 1.0 else -1.0)
+              else (if rtl then -1.0 else 1.0)
+            break (focus, $ui.Changed { index, control: ui.step control direction })
+          $ui.Toggle _ => (focus, $ui.Changed { index, control: ui.step control 1.0 })
+      $window.FocusLost => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
+      $window.PointerUp _ => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
+      _ => (focus, $ui.Ignored)
 
 // The words a menu shows for values: a toggle's two, and the sign after a
 // slider's percentage.
@@ -155,96 +189,137 @@ pub func plain (font: font.Font) => func (fill: U32) => $Style {
 }
 
 pub func percent_of (words: Words) => func (value: F32) =>
-  let rounded = if is_finite value then clamp 0.0 4294967040.0 (floor (value * 100.0 + 0.5)) else 0.0
+  let rounded = if is_finite value
+    then clamp 0.0 4294967040.0 (floor (value * 100.0 + 0.5))
+    else 0.0
   return array.concat (ui.digits (F32.to_u32 rounded)) (array.map identity words.percent)
 
 // What a control shows as its value: on or off; the chosen option between
 // arrows (a choice of one, a fact, without them); a slider's place in its
 // range as a percentage, or off at its foot; nothing for a button.
-pub func value_of (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (words: Words) -> (control: ui.Control) => case control of
-  $ui.Toggle { on } => do:
-    if on:
-      break array.map identity words.on
-    break array.map identity words.off
-  $ui.Choice { options, chosen } => do:
-    if options.count == 0 or options.start >= options_pool.length:
-      break #[]
-    if options.count == 1:
-      break array.map identity (tree.text labels options_pool[options.start])
-    let offset = min chosen (options.count - 1)
-    if offset >= options_pool.length - options.start:
-      break #[]
-    let selected = tree.text labels options_pool[options.start + offset]
-    break array.concat (array.concat #[8249, 32] (array.map identity selected)) #[32, 8250]
-  $ui.Slider _ => do:
-    let at = ui.fraction control
-    if at < 0.025:
-      break array.map identity words.off
-    break percent_of words at
-  $ui.Button _ => #[]
+pub func value_of (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (words: Words)
+  -> (control: ui.Control) =>
+    case control of
+      $ui.Toggle { on } => do:
+        if on:
+          break array.map identity words.on
+        break array.map identity words.off
+      $ui.Choice { options, chosen } => do:
+        if options.count == 0 or options.start >= options_pool.length:
+          break #[]
+        if options.count == 1:
+          break array.map identity (tree.text labels options_pool[options.start])
+        let offset = min chosen (options.count - 1)
+        if offset >= options_pool.length - options.start:
+          break #[]
+        let selected = tree.text labels options_pool[options.start + offset]
+        break array.concat (array.concat #[8249, 32] (array.map identity selected)) #[32, 8250]
+      $ui.Slider _ => do:
+        let at = ui.fraction control
+        if at < 0.025:
+          break array.map identity words.off
+        break percent_of words at
+      $ui.Button _ => #[]
 
-pub func faded (color: Vec4) => func (alpha: F32) => math.vec4 color.x color.y color.z (color.w * alpha)
+pub func faded (color: Vec4) =>
+  func (alpha: F32) => math.vec4 color.x color.y color.z (color.w * alpha)
 
 // Choice arrows bracket the value column. Its hovered half is the same half
 // that a click steps, with a small highlight around that arrow alone.
-pub func choice_sprites (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (style: Style) -> (shape: Layout) -> (row: ui.Rect) -> (options: tree.Span) -> (chosen: U32) -> (color: Vec4) -> (pointer: Vec2) -> (lift: F32) -> (alpha: F32) =>
-  if options.count == 0 or options.start >= options_pool.length:
-    let none: #[render.Sprite] = #[]
-    return none
-  let offset = min chosen (options.count - 1)
-  if offset >= options_pool.length - options.start:
-    let none: #[render.Sprite] = #[]
-    return none
-  let width = min (32.0 * shape.scale) ((shape.right - shape.values) * 0.25)
-  let middle = (shape.values + shape.right) * 0.5
-  let hovered = 0
-  if ui.inside row pointer.x pointer.y and pointer.x >= shape.values:
-    hovered := 2
-    if pointer.x < middle:
-      hovered := 1
-  let baseline = row.y + lift + row.height * 0.5 + shape.size * 0.34
-  let value = tree.text labels options_pool[options.start + offset]
-  let room = max 1.0 (shape.right - shape.values - width * 2.0 - 8.0 * shape.scale)
-  let size = min shape.size (room / max 1.0 (ui.measure style.font value 1.0))
-  let drawn: #[render.Sprite] = ui.centred style.font value middle baseline size color
-  for side in 1 .. 3:
-    let left = shape.values
-    let arrow = #[8249]
-    if side == 2:
-      left := shape.right - width
-      arrow := #[8250]
-    let ink = faded style.value alpha
-    if hovered == side:
-      ink := faded style.focused_value alpha
-      let tint = style.focused_value
-      drawn := self.push (ui.image style.fill $ui.Rect { x: left, y: row.y + lift, width, height: row.height }
-        0.0 0.0 1.0 1.0 (math.vec4 tint.x tint.y tint.z (0.2 * alpha)))
-    for sprite in ui.centred style.font (&arrow[0..arrow.length]) (left + width * 0.5) baseline shape.size ink:
-      drawn := self.push sprite
-  return drawn
+pub func choice_sprites (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (style: Style)
+  -> (shape: Layout)
+  -> (row: ui.Rect)
+  -> (options: tree.Span)
+  -> (chosen: U32)
+  -> (color: Vec4)
+  -> (pointer: Vec2)
+  -> (lift: F32)
+  -> (alpha: F32) =>
+    if options.count == 0 or options.start >= options_pool.length:
+      let none: #[render.Sprite] = #[]
+      return none
+    let offset = min chosen (options.count - 1)
+    if offset >= options_pool.length - options.start:
+      let none: #[render.Sprite] = #[]
+      return none
+    let width = min (32.0 * shape.scale) ((shape.right - shape.values) * 0.25)
+    let middle = (shape.values + shape.right) * 0.5
+    let hovered = 0
+    if ui.inside row pointer.x pointer.y and pointer.x >= shape.values:
+      hovered := 2
+      if pointer.x < middle:
+        hovered := 1
+    let baseline = row.y + lift + row.height * 0.5 + shape.size * 0.34
+    let value = tree.text labels options_pool[options.start + offset]
+    let room = max 1.0 (shape.right - shape.values - width * 2.0 - 8.0 * shape.scale)
+    let size = min shape.size (room / max 1.0 (ui.measure style.font value 1.0))
+    let drawn: #[render.Sprite] = ui.centred style.font value middle baseline size color
+    for side in 1..3:
+      let left = shape.values
+      let arrow = #[8249]
+      if side == 2:
+        left := shape.right - width
+        arrow := #[8250]
+      let ink = faded style.value alpha
+      if hovered == side:
+        ink := faded style.focused_value alpha
+        let tint = style.focused_value
+        drawn := self.push (ui.image style.fill $ui.Rect { x: left, y: row.y + lift, width, height: row.height }
+          0.0 0.0 1.0 1.0 (math.vec4 tint.x tint.y tint.z (0.2 * alpha)))
+      for sprite in ui.centred style.font (&arrow[0..arrow.length]) (left + width * 0.5) baseline shape.size ink:
+        drawn := self.push sprite
+    return drawn
 
 // The sprites of row `index`, `lift` pixels below its place and `alpha` of
 // the way faded in: a highlight when focused, its label, `indent` in, its
 // value at the right, and a slider's bar.
-pub func row_sprites (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (style: Style) -> (words: Words) -> (focus: Focus) -> (shape: Layout) -> (controls: #[ui.Control]) -> (indent: F32) -> (lift: F32) -> (alpha: F32) -> (pointer: Vec2) -> (index: U32) =>
-  return row_sprites_rtl false labels options_pool style words focus shape controls indent lift alpha pointer index
+pub func row_sprites (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (style: Style)
+  -> (words: Words)
+  -> (focus: Focus)
+  -> (shape: Layout)
+  -> (controls: #[ui.Control])
+  -> (indent: F32)
+  -> (lift: F32)
+  -> (alpha: F32)
+  -> (pointer: Vec2)
+  -> (index: U32) =>
+    return row_sprites_rtl false labels options_pool style words focus shape controls indent lift alpha pointer index
 
 // All the rows' sprites, each row's generated, then joined once. The pointer
 // uses the same screen pixels as receive; outside the column nothing hovers.
-pub func sprites (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (style: Style) -> (words: Words) -> (focus: Focus) -> (shape: Layout) -> controls -> (indent: F32) -> (lift: F32) -> (alpha: F32) -> (pointer: Vec2) -> (output: own #[render.Sprite]) : #[render.Sprite] =>
-  return sprites_rtl false labels options_pool style words focus shape controls indent lift alpha pointer output
+pub func sprites (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (style: Style)
+  -> (words: Words)
+  -> (focus: Focus)
+  -> (shape: Layout)
+  -> controls
+  -> (indent: F32)
+  -> (lift: F32)
+  -> (alpha: F32)
+  -> (pointer: Vec2)
+  -> (output: own #[render.Sprite]): #[render.Sprite] =>
+    return sprites_rtl false labels options_pool style words focus shape controls indent lift alpha pointer output
 
 // Equal tabs above a column. The game owns the selected tab and its pages.
 pub func tabs (shape: Layout) => func (count: U32) => tabs_rtl false shape count
 
 // Direction-aware equal tabs above a column: in RTL, tab 0 sits on the right.
-pub func tabs_rtl (rtl: Bool) -> (shape: Layout) -> (count: U32) : #[ui.Rect] =>
+pub func tabs_rtl (rtl: Bool) -> (shape: Layout) -> (count: U32): #[ui.Rect] =>
   if count == 0 or shape.rows.length == 0:
     return #[]
   let first = shape.rows[0]
   let width = first.width / U32.to_f32 count
   return array.generate count (func index => $ui.Rect {
-    x: if rtl then first.x + first.width - U32.to_f32 (index + 1) * width else first.x + U32.to_f32 index * width,
+    x: if rtl
+    then first.x + first.width - U32.to_f32 (index + 1) * width
+    else first.x + U32.to_f32 index * width,
     y: first.y - 54.0 * shape.scale,
     width,
     height: 38.0 * shape.scale,
@@ -252,67 +327,109 @@ pub func tabs_rtl (rtl: Bool) -> (shape: Layout) -> (count: U32) : #[ui.Rect] =>
 
 // Direction-aware row sprites: in RTL, labels align to the right edge, values
 // sit on the left side, and slider fills grow right-to-left.
-pub func row_sprites_rtl (rtl: Bool) -> (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (style: Style) -> (words: Words) -> (focus: Focus) -> (shape: Layout) -> (controls: #[ui.Control]) -> (indent: F32) -> (lift: F32) -> (alpha: F32) -> (pointer: Vec2) -> (index: U32) : #[render.Sprite] =>
-  if index >= controls.length or index >= shape.rows.length:
-    let none: #[render.Sprite] = #[]
-    return none
-  let control = controls[index]
-  let row = shape.rows[index]
-  let placed = $ui.Rect { x: row.x, y: row.y + lift, width: row.width, height: row.height }
-  let focused = index == focus.row
-  let label_color = faded (if focused then style.focused_label else style.label) alpha
-  let value_color = faded (if focused then style.focused_value else style.value) alpha
-  let baseline = placed.y + placed.height * 0.5 + shape.size * 0.34
-  let fill = func (rect: ui.Rect) => func (color: Vec4) => ui.image style.fill rect 0.0 0.0 1.0 1.0 color
-  let highlight: #[render.Sprite] = if focused then #[fill placed (faded style.highlight alpha)] else #[]
-  let label_codes = tree.text labels (ui.label control)
-  let label_x = if rtl then placed.x + placed.width - indent - ui.measure style.font label_codes shape.size else placed.x + indent
-  let label = ui.text style.font label_codes label_x baseline shape.size label_color
-  let value = value_of labels options_pool words control
-  let value_text = if rtl
-    then ui.text style.font (&value[0..value.length]) (placed.x + 16.0 * shape.scale) baseline shape.size value_color
-    else case control of
-      $ui.Choice { options, chosen } if options.count > 1 => choice_sprites labels options_pool style shape row options chosen value_color pointer lift alpha
-      _ => ui.text style.font (&value[0..value.length]) (shape.right - ui.measure style.font (&value[0..value.length]) shape.size) baseline shape.size value_color
-  let slider: #[render.Sprite] = #[]
-  if let $ui.Slider _ = control:
-    let along = bar_rtl rtl shape placed
-    let fill_w = along.width * ui.fraction control
-    let fill_x = if rtl then along.x + along.width - fill_w else along.x
-    slider := #[
-      fill along (faded style.track alpha),
-      fill $ui.Rect { x: fill_x, y: along.y, width: fill_w, height: along.height } value_color,
-    ]
-  return array.concat (array.concat highlight label) (array.concat value_text slider)
+pub func row_sprites_rtl (rtl: Bool)
+  -> (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (style: Style)
+  -> (words: Words)
+  -> (focus: Focus)
+  -> (shape: Layout)
+  -> (controls: #[ui.Control])
+  -> (indent: F32)
+  -> (lift: F32)
+  -> (alpha: F32)
+  -> (pointer: Vec2)
+  -> (index: U32): #[render.Sprite] =>
+    if index >= controls.length or index >= shape.rows.length:
+      let none: #[render.Sprite] = #[]
+      return none
+    let control = controls[index]
+    let row = shape.rows[index]
+    let placed = $ui.Rect { x: row.x, y: row.y + lift, width: row.width, height: row.height }
+    let focused = index == focus.row
+    let label_color = faded (if focused then style.focused_label else style.label) alpha
+    let value_color = faded (if focused then style.focused_value else style.value) alpha
+    let baseline = placed.y + placed.height * 0.5 + shape.size * 0.34
+    let fill = func (rect: ui.Rect) => func (color: Vec4) => ui.image style.fill rect 0.0 0.0 1.0 1.0 color
+    let highlight: #[render.Sprite] = if focused
+      then #[fill placed (faded style.highlight alpha)]
+      else #[]
+    let label_codes = tree.text labels (ui.label control)
+    let label_x = if rtl
+      then placed.x + placed.width - indent - ui.measure style.font label_codes shape.size
+      else placed.x + indent
+    let label = ui.text style.font label_codes label_x baseline shape.size label_color
+    let value = value_of labels options_pool words control
+    let value_text = if rtl
+      then ui.text style.font (&value[0..value.length]) (placed.x + 16.0 * shape.scale) baseline shape.size value_color
+      else case control of
+        $ui.Choice {
+          options,
+          chosen,
+        } if options.count > 1 => choice_sprites labels options_pool style shape row options chosen value_color pointer lift alpha
+        _ => ui.text style.font (&value[0..value.length]) (shape.right - ui.measure style.font (&value[0..value.length]) shape.size) baseline shape.size value_color
+    let slider: #[render.Sprite] = #[]
+    if let $ui.Slider _ = control:
+      let along = bar_rtl rtl shape placed
+      let fill_w = along.width * ui.fraction control
+      let fill_x = if rtl then along.x + along.width - fill_w else along.x
+      slider := #[
+        fill along (faded style.track alpha),
+        fill $ui.Rect { x: fill_x, y: along.y, width: fill_w, height: along.height } value_color,
+      ]
+    return array.concat (array.concat highlight label) (array.concat value_text slider)
 
-pub func sprites_rtl (rtl: Bool) -> (labels: &[U32]) -> (options_pool: &[tree.Span]) -> (style: Style) -> (words: Words) -> (focus: Focus) -> (shape: Layout) -> controls -> (indent: F32) -> (lift: F32) -> (alpha: F32) -> (pointer: Vec2) -> (output: own #[render.Sprite]) : #[render.Sprite] =>
-  let count = min controls.length shape.rows.length
-  for index in 0 .. count:
-    let row = row_sprites_rtl rtl labels options_pool style words focus shape controls indent lift alpha pointer index
-    output := self.extend row
-  return output
+pub func sprites_rtl (rtl: Bool)
+  -> (labels: &[U32])
+  -> (options_pool: &[tree.Span])
+  -> (style: Style)
+  -> (words: Words)
+  -> (focus: Focus)
+  -> (shape: Layout)
+  -> controls
+  -> (indent: F32)
+  -> (lift: F32)
+  -> (alpha: F32)
+  -> (pointer: Vec2)
+  -> (output: own #[render.Sprite]): #[render.Sprite] =>
+    let count = min controls.length shape.rows.length
+    for index in 0..count:
+      let row = row_sprites_rtl rtl labels options_pool style words focus shape controls indent lift alpha pointer index
+      output := self.extend row
+    return output
 
 pub func tab_at (tabs: #[ui.Rect]) => func (x: F32) => func (y: F32) =>
-  for index in 0 .. tabs.length:
+  for index in 0..tabs.length:
     if ui.inside tabs[index] x y:
       return $Just index
   return $Nothing
 
-pub func tab_sprites (style: Style) -> (shape: Layout) -> (labels: &[&[U32]]) -> (selected: U32) -> (lift: F32) -> (alpha: F32) -> (output: own #[render.Sprite]) : #[render.Sprite] =>
-  let rectangles = tabs shape labels.length
-  let count = min labels.length rectangles.length
-  for index in 0 .. count:
-    let rect = rectangles[index]
-    let color = faded style.value alpha
-    let line_color = faded style.track alpha
-    let thickness = shape.scale
-    if index == selected:
-      color := faded style.focused_label alpha
-      line_color := color
-      thickness := 2.0 * shape.scale
-    let label = ui.centred style.font labels[index] (rect.x + rect.width * 0.5) (rect.y + lift + 24.0 * shape.scale) (20.0 * shape.scale) color
-    let line = $ui.Rect {x: rect.x + 8.0 * shape.scale, y: rect.y + lift + rect.height, width: rect.width - 16.0 * shape.scale, height: thickness}
-    for sprite in label:
-      output := self.push sprite
-    output := self.push (ui.image style.fill line 0.0 0.0 1.0 1.0 line_color)
-  return output
+pub func tab_sprites (style: Style)
+  -> (shape: Layout)
+  -> (labels: &[&[U32]])
+  -> (selected: U32)
+  -> (lift: F32)
+  -> (alpha: F32)
+  -> (output: own #[render.Sprite]): #[render.Sprite] =>
+    let rectangles = tabs shape labels.length
+    let count = min labels.length rectangles.length
+    for index in 0..count:
+      let rect = rectangles[index]
+      let color = faded style.value alpha
+      let line_color = faded style.track alpha
+      let thickness = shape.scale
+      if index == selected:
+        color := faded style.focused_label alpha
+        line_color := color
+        thickness := 2.0 * shape.scale
+      let label = ui.centred style.font labels[index] (rect.x + rect.width * 0.5) (rect.y + lift + 24.0 * shape.scale) (20.0 * shape.scale) color
+      let line = $ui.Rect {
+        x: rect.x + 8.0 * shape.scale,
+        y: rect.y + lift + rect.height,
+        width: rect.width - 16.0 * shape.scale,
+        height: thickness,
+      }
+      for sprite in label:
+        output := self.push sprite
+      output := self.push (ui.image style.fill line 0.0 0.0 1.0 1.0 line_color)
+    return output

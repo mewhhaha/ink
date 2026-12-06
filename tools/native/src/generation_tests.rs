@@ -192,8 +192,8 @@ fn codec_generation_reproducible_layout_stable_and_reordering_preserves_words() 
     ));
     let expected = f.words("encoded", u32::MAX);
     let reordered = source.replace(
-        "ring: U32, sector: U32, kind: U32, age: F32, work: U32, impact: F32, delivered: U32",
-        "delivered: U32, impact: F32, work: U32, age: F32, kind: U32, sector: U32, ring: U32",
+        "  ring: U32,\n  sector: U32,\n  kind: U32,\n  age: F32,\n  work: U32,\n  impact: F32,\n  delivered: U32,",
+        "  delivered: U32,\n  impact: F32,\n  work: U32,\n  age: F32,\n  kind: U32,\n  sector: U32,\n  ring: U32,",
     );
     assert_ne!(reordered, source);
     let (code, _) = c::generate(&reordered, &plan, &previous, true).unwrap();

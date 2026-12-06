@@ -17,18 +17,24 @@ import * as map from "./map"
 // The forward rows and buckets remain readable by map.count/entries/values.
 // While all rows are live, targets is a compact parallel column. An unlink
 // drops that column until row compaction makes the forward rows dense again.
-pub type Relations [s, t] is data = $Relations {rows: #[map.Entry [s, t]], buckets: #[U32], targets: #[t]}
-pub func empty () : Relations [s, t] =>
+pub type Relations [s, t] is data = $Relations {
+  rows: #[map.Entry [s, t]],
+  buckets: #[U32],
+  targets: #[t],
+}
+
+pub func empty (): Relations [s, t] =>
   let forward: map.Map [s, t] = map.empty ()
   let targets: #[t] = #[]
-  return $Relations {rows: forward.rows, buckets: forward.buckets, targets}
-pub func target policy -> source -> (edges: Relations [s, t]) =>
-  return map.get policy source ($map.Map {rows: edges.rows, buckets: edges.buckets})
+  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
 
-pub func link policy -> source -> target -> (edges: own Relations [s, t]) : Relations [s, t] =>
-  let $Relations {rows, buckets, targets} = edges
+pub func target policy -> source -> (edges: Relations [s, t]) =>
+  return map.get policy source ($map.Map { rows: edges.rows, buckets: edges.buckets })
+
+pub func link policy -> source -> target -> (edges: own Relations [s, t]): Relations [s, t] =>
+  let $Relations { rows, buckets, targets } = edges
   let before = rows.length
-  let forward = $map.Map {rows, buckets}
+  let forward = $map.Map { rows, buckets }
   let hashed = policy.hash source
   let (existing, tomb, slot) = map.probe_set_raw policy source hashed forward
   if existing != map.tombstone:
@@ -43,23 +49,23 @@ pub func link policy -> source -> target -> (edges: own Relations [s, t]) : Rela
       for row in forward.rows:
         if let $Just (_, value) = row.item:
           targets := self.push value
-  return $Relations {rows: forward.rows, buckets: forward.buckets, targets}
+  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
 
-pub func unlink policy -> source -> (edges: own Relations [s, t]) : Relations [s, t] =>
-  let $Relations {rows, buckets, targets} = edges
+pub func unlink policy -> source -> (edges: own Relations [s, t]): Relations [s, t] =>
+  let $Relations { rows, buckets, targets } = edges
   let before = buckets[0]
-  let forward = map.remove policy source ($map.Map {rows, buckets})
+  let forward = map.remove policy source ($map.Map { rows, buckets })
   if forward.buckets[0] != before:
     targets := self.truncate 0
-  return $Relations {rows: forward.rows, buckets: forward.buckets, targets}
+  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
 
-pub func sources (equal_target: t -> t -> Bool) -> (target: t) -> (edges: Relations [s, t]) : #[s] =>
+pub func sources (equal_target: t -> t -> Bool) -> (target: t) -> (edges: Relations [s, t]): #[s] =>
   let found: #[s] = #[]
   let equal = equal_target target
   let rows = edges.rows
   let targets = edges.targets
   if targets.length == rows.length:
-    for i in 0 .. targets.length:
+    for i in 0..targets.length:
       if equal targets[i]:
         if let $Just (source, _) = rows[i].item:
           found := self.push source
@@ -78,13 +84,13 @@ pub func fold_sources equal_target -> reduce -> initial -> target -> (edges: Rel
   if targets.length == rows.length:
     let n = targets.length
     let groups = n >> 3
-    for group in 0 .. groups:
+    for group in 0..groups:
       let base = group << 3
       #for k in 0..8:
         if equal targets[base + k]:
           if let $Just (source, _) = rows[base + k].item:
             result := reduce self source
-    for at in (groups << 3) .. n:
+    for at in (groups << 3)..n:
       if equal targets[at]:
         if let $Just (source, _) = rows[at].item:
           result := reduce self source
@@ -96,80 +102,102 @@ pub func fold_sources equal_target -> reduce -> initial -> target -> (edges: Rel
   return result
 
 // Snapshot incoming source IDs in forward insertion order. Prepare again after edits.
-pub func prepare_incoming (count: U32) -> (edges: Relations [s, U32]) -> (starts: own #[U32]) -> (members: own #[s]) : (#[U32], #[s]) =>
-  if count == 0xFFFFFFFF:
-    return @panic "incoming target count overflows"
-  members := self.truncate 0
-  let cursor = Array.create count 0
-  let rows = edges.rows
-  members := self.reserve rows.length
-  for row in rows:
-    if let $Just (source, target) = row.item:
-      if target >= count:
-        return @panic "incoming target outside domain"
-      cursor[target] := self + 1
-      members := self.push source
-  starts := self.truncate 0
-  starts := self.reserve (count + 1)
-  starts := self.push 0
-  let total: U32 = 0
-  for i in 0 .. count:
-    let size = cursor[i]
-    cursor[i] := total
-    total := self + size
-    starts := self.push total
-  for row in rows:
-    if let $Just (source, target) = row.item:
-      members[cursor[target]] := source
-      cursor[target] := self + 1
-  return (starts, members)
+pub func prepare_incoming (count: U32)
+  -> (edges: Relations [s, U32])
+  -> (starts: own #[U32])
+  -> (members: own #[s]): (#[U32], #[s]) =>
+    if count == 0xFFFFFFFF:
+      return @panic "incoming target count overflows"
+    members := self.truncate 0
+    let cursor = Array.create count 0
+    let rows = edges.rows
+    members := self.reserve rows.length
+    for row in rows:
+      if let $Just (source, target) = row.item:
+        if target >= count:
+          return @panic "incoming target outside domain"
+        cursor[target] := self + 1
+        members := self.push source
+    starts := self.truncate 0
+    starts := self.reserve (count + 1)
+    starts := self.push 0
+    let total: U32 = 0
+    for i in 0..count:
+      let size = cursor[i]
+      cursor[i] := total
+      total := self + size
+      starts := self.push total
+    for row in rows:
+      if let $Just (source, target) = row.item:
+        members[cursor[target]] := source
+        cursor[target] := self + 1
+    return (starts, members)
+
 pub func fold_incoming reduce -> initial -> (target: U32) -> starts -> members =>
   let result = initial
   if starts.length == 0 or target >= starts.length - 1:
     return result
-  for i in starts.at target .. starts.at (target + 1):
+  for i in starts.at target..starts.at (target + 1):
     result := reduce self (members.at i)
   return result
-pub func remove_target _source_policy -> equal_target -> target -> (edges: own Relations [s, t]) : Relations [s, t] =>
-  let $Relations {rows, buckets, targets} = edges
-  let eq = equal_target target
-  let removed: U32 = 0
-  for i in 0 .. rows.length:
-    if let $Just (_, selected) = rows[i].item:
-      if eq selected:
-        rows[i].item := $Nothing
-        removed := self + 1
-  if removed == 0:
-    return $Relations {rows, buckets, targets}
-  let kept = buckets[0] - removed
-  let old_cap: U32 = buckets.length - 2
-  let capacity: U32 = if kept <= 8 then 16 else if kept >= 0x40000000 then old_cap else min old_cap (1 << (31 - U32.leading_zeros (kept * 4 - 1)))
-  let forward = map.rehash capacity ($map.Map {rows, buckets})
-  targets := self.truncate 0
-  targets := self.reserve forward.rows.length
-  for row in forward.rows:
-    if let $Just (_, value) = row.item:
-      targets := self.push value
-  return $Relations {rows: forward.rows, buckets: forward.buckets, targets}
-pub func is_acyclic policy -> source -> target -> (edges: Relations [k, k]) : Bool =>
+
+pub func remove_target _source_policy
+  -> equal_target
+  -> target
+  -> (edges: own Relations [s, t]): Relations [s, t] =>
+    let $Relations { rows, buckets, targets } = edges
+    let eq = equal_target target
+    let removed: U32 = 0
+    for i in 0..rows.length:
+      if let $Just (_, selected) = rows[i].item:
+        if eq selected:
+          rows[i].item := $Nothing
+          removed := self + 1
+    if removed == 0:
+      return $Relations { rows, buckets, targets }
+    let kept = buckets[0] - removed
+    let old_cap: U32 = buckets.length - 2
+    let capacity: U32 = if kept <= 8
+      then 16
+      else if kept >= 0x40000000
+      then old_cap
+      else min old_cap (1 << (31 - U32.leading_zeros (kept * 4 - 1)))
+    let forward = map.rehash capacity ($map.Map { rows, buckets })
+    targets := self.truncate 0
+    targets := self.reserve forward.rows.length
+    for row in forward.rows:
+      if let $Just (_, value) = row.item:
+        targets := self.push value
+    return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+
+pub func is_acyclic policy -> source -> target -> (edges: Relations [k, k]): Bool =>
   let at = target
-  for 0 .. edges.rows.length + 1:
+  for 0..edges.rows.length + 1:
     if policy.equal source at:
       return false
-    let $Just next = map.get policy at ($map.Map {rows: edges.rows, buckets: edges.buckets}) else:
+    let $Just next = map.get policy at ($map.Map { rows: edges.rows, buckets: edges.buckets }) else:
       return true
     at := next
   return false
-pub func link_acyclic policy -> source -> target -> (edges: own Relations [k, k]) : (Bool, Relations [k, k]) =>
-  if not (is_acyclic policy source target edges):
-    return (false, edges)
-  return (true, link policy source target edges)
-pub func copy_into policy -> copy_key -> copy_value -> (destination: own Relations [s, t]) -> (source: Relations [k, v]) : Relations [s, t] =>
-  let $Relations {rows, buckets, targets} = destination
-  let forward = map.copy_into policy copy_key copy_value ($map.Map {rows, buckets}) ($map.Map {rows: source.rows, buckets: source.buckets})
-  targets := self.truncate 0
-  targets := self.reserve forward.rows.length
-  for row in forward.rows:
-    if let $Just (_, value) = row.item:
-      targets := self.push value
-  return $Relations {rows: forward.rows, buckets: forward.buckets, targets}
+
+pub func link_acyclic policy
+  -> source
+  -> target
+  -> (edges: own Relations [k, k]): (Bool, Relations [k, k]) =>
+    if not (is_acyclic policy source target edges):
+      return (false, edges)
+    return (true, link policy source target edges)
+
+pub func copy_into policy
+  -> copy_key
+  -> copy_value
+  -> (destination: own Relations [s, t])
+  -> (source: Relations [k, v]): Relations [s, t] =>
+    let $Relations { rows, buckets, targets } = destination
+    let forward = map.copy_into policy copy_key copy_value ($map.Map { rows, buckets }) ($map.Map { rows: source.rows, buckets: source.buckets })
+    targets := self.truncate 0
+    targets := self.reserve forward.rows.length
+    for row in forward.rows:
+      if let $Just (_, value) = row.item:
+        targets := self.push value
+    return $Relations { rows: forward.rows, buckets: forward.buckets, targets }

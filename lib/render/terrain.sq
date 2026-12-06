@@ -31,7 +31,7 @@ type StackItem is data = $StackItem {
   range_end: F32,
 }
 
-pub func default_config () : Config => return $Config {
+pub func default_config (): Config => return $Config {
   world_size: 256.0,
   min_node_size: 16.0,
   max_level: 4,
@@ -39,16 +39,16 @@ pub func default_config () : Config => return $Config {
   morph_start: 0.65,
 }
 
-func pow2 (level: U32) : F32 =>
+func pow2 (level: U32): F32 =>
   return U32.to_f32 (1 << min level 20)
 
 // Visibility range for a CDLOD quadtree level: `min_node_size * range_scale * 2^level`.
-pub func level_range (cfg: Config) -> (level: U32) : F32 =>
+pub func level_range (cfg: Config) -> (level: U32): F32 =>
   let base = max cfg.min_node_size 0.001 * max cfg.range_scale 0.5
   return base * pow2 level
 
 // Smooth 0..1 vertex morph factor over `[morph_start * range_end, range_end]`.
-pub func morph_factor (distance: F32) -> (range_end: F32) -> (morph_start: F32) : F32 =>
+pub func morph_factor (distance: F32) -> (range_end: F32) -> (morph_start: F32): F32 =>
   if not (is_finite distance and is_finite range_end and is_finite morph_start) or range_end <= 0.0:
     return 0.0
   let start_frac = clamp 0.05 0.99 morph_start
@@ -57,33 +57,35 @@ pub func morph_factor (distance: F32) -> (range_end: F32) -> (morph_start: F32) 
   return clamp 0.0 1.0 ((distance - lo) / span)
 
 // Vectorized CDLOD morph factor evaluation over a distance slice via `spark` (4-wide Wasm SIMD).
-pub func morph_factors_batch (distances: &[F32]) -> (range_end: F32) -> (morph_start: F32) : #[F32] =>
-  if not (is_finite range_end and is_finite morph_start) or range_end <= 0.0:
-    return Array.create distances.length 0.0
-  let start_frac = clamp 0.05 0.99 morph_start
-  let lo = range_end * start_frac
-  let inv_span = 1.0 / max (range_end - lo) 0.000001
-  return @spark #[if is_finite distances[i] then clamp 0.0 1.0 ((distances[i] - lo) * inv_span) else 0.0 | i <- 0 .. distances.length]
+pub func morph_factors_batch (distances: &[F32])
+  -> (range_end: F32)
+  -> (morph_start: F32): #[F32] =>
+    if not (is_finite range_end and is_finite morph_start) or range_end <= 0.0:
+      return Array.create distances.length 0.0
+    let start_frac = clamp 0.05 0.99 morph_start
+    let lo = range_end * start_frac
+    let inv_span = 1.0 / max (range_end - lo) 0.000001
+    return @spark #[if is_finite distances[i] then clamp 0.0 1.0 ((distances[i] - lo) * inv_span) else 0.0 | i <- 0..distances.length]
 
-func morph_coord_one (coord: F32) -> (inv: F32) -> (offset: F32) : F32 =>
+func morph_coord_one (coord: F32) -> (inv: F32) -> (offset: F32): F32 =>
   if not (is_finite coord):
     return coord
   let frac = coord * inv - floor (coord * inv * 0.5) * 2.0
   return if frac >= 0.5 and frac < 1.5 then coord - offset else coord
 
 // Vectorized 1D CDLOD vertex coordinate snap/morph pass via `spark` (4-wide Wasm SIMD).
-pub func morph_grid_coords (coords: &[F32]) -> (step: F32) -> (morph: F32) : #[F32] =>
+pub func morph_grid_coords (coords: &[F32]) -> (step: F32) -> (morph: F32): #[F32] =>
   if not (is_finite step and is_finite morph) or step <= 0.0:
     return @spark #[c | c <- coords]
   let m = clamp 0.0 1.0 morph
   let inv = 1.0 / step
   let offset = step * m
-  return @spark #[morph_coord_one coords[i] inv offset | i <- 0 .. coords.length]
+  return @spark #[morph_coord_one coords[i] inv offset | i <- 0..coords.length]
 
 // Morphs a patch vertex `(grid_x, grid_z)` smoothly toward its coarser parent
 // grid position (`step` is one cell width on the fine patch) so adjacent LOD
 // nodes meet cleanly without cracks or T-junctions.
-pub func morph_vertex (grid_x: F32) -> (grid_z: F32) -> (step: F32) -> (morph: F32) : Vec2 =>
+pub func morph_vertex (grid_x: F32) -> (grid_z: F32) -> (step: F32) -> (morph: F32): Vec2 =>
   if not (is_finite grid_x and is_finite grid_z and is_finite step and is_finite morph) or step <= 0.0:
     return $Vec2 { x: grid_x, y: grid_z }
   let m = clamp 0.0 1.0 morph
@@ -94,7 +96,7 @@ pub func morph_vertex (grid_x: F32) -> (grid_z: F32) -> (step: F32) -> (morph: F
   let snap_z = if frac_z >= 0.5 and frac_z < 1.5 then step else 0.0
   return $Vec2 { x: grid_x - snap_x * m, y: grid_z - snap_z * m }
 
-func box_distance_xz (px: F32) -> (pz: F32) -> (min_x: F32) -> (min_z: F32) -> (size: F32) : F32 =>
+func box_distance_xz (px: F32) -> (pz: F32) -> (min_x: F32) -> (min_z: F32) -> (size: F32): F32 =>
   let cx = clamp min_x (min_x + size) px
   let cz = clamp min_z (min_z + size) pz
   let dx = px - cx
@@ -103,81 +105,123 @@ func box_distance_xz (px: F32) -> (pz: F32) -> (min_x: F32) -> (min_z: F32) -> (
 
 // Iterative CDLOD quadtree node selection covering `[origin_x, origin_x + world_size]`
 // x `[origin_z, origin_z + world_size]` around `(camera_x, camera_z)`.
-pub func select_nodes (cfg: Config) -> (camera_x: F32) -> (camera_z: F32) -> (origin_x: F32) -> (origin_z: F32) : #[Node] =>
-  if not (is_finite cfg.world_size and is_finite cfg.min_node_size and is_finite cfg.range_scale and is_finite cfg.morph_start) or cfg.world_size <= 0.0 or cfg.min_node_size <= 0.0:
-    return #[]
-  if not (is_finite camera_x and is_finite camera_z and is_finite origin_x and is_finite origin_z):
-    return #[]
-  let min_split = cfg.min_node_size * 0.999
-  let start_frac = clamp 0.05 0.99 cfg.morph_start
-  let root_range = level_range cfg cfg.max_level
-  let stack = Array.create 128 ($StackItem { x: 0.0, z: 0.0, size: 0.0, level: 0, range_end: 0.0 })
-  let sp: U32 = 1
-  stack[0] := $StackItem { x: origin_x, z: origin_z, size: cfg.world_size, level: cfg.max_level, range_end: root_range }
-  let out: #[Node] = #[]
-  for _ in 0 .. 4096:
-    if sp == 0:
-      break
-    sp := self - 1
-    let item = stack[sp]
-    let cx = clamp item.x (item.x + item.size) camera_x
-    let cz = clamp item.z (item.z + item.size) camera_z
-    let dx = camera_x - cx
-    let dz = camera_z - cz
-    let d2 = dx * dx + dz * dz
-    let child_range = item.range_end * 0.5
-    let can_split = item.level > 0 and item.size * 0.5 >= min_split and sp + 4 <= 128
-    if can_split and d2 < child_range * child_range:
-      let half = item.size * 0.5
-      let next_level = item.level - 1
-      stack[sp] := $StackItem { x: item.x + half, z: item.z + half, size: half, level: next_level, range_end: child_range }
-      stack[sp + 1] := $StackItem { x: item.x, z: item.z + half, size: half, level: next_level, range_end: child_range }
-      stack[sp + 2] := $StackItem { x: item.x + half, z: item.z, size: half, level: next_level, range_end: child_range }
-      stack[sp + 3] := $StackItem { x: item.x, z: item.z, size: half, level: next_level, range_end: child_range }
-      sp := self + 4
-    else:
-      let dist = sqrt d2
-      let lo = item.range_end * start_frac
-      let span = max (item.range_end - lo) 0.000001
-      let morph = if item.range_end > 0.0 then clamp 0.0 1.0 ((dist - lo) / span) else 0.0
+pub func select_nodes (cfg: Config)
+  -> (camera_x: F32)
+  -> (camera_z: F32)
+  -> (origin_x: F32)
+  -> (origin_z: F32): #[Node] =>
+    if not (is_finite cfg.world_size and is_finite cfg.min_node_size and is_finite cfg.range_scale and is_finite cfg.morph_start) or cfg.world_size <= 0.0 or cfg.min_node_size <= 0.0:
+      return #[]
+    if not (is_finite camera_x and is_finite camera_z and is_finite origin_x and is_finite origin_z):
+      return #[]
+    let min_split = cfg.min_node_size * 0.999
+    let start_frac = clamp 0.05 0.99 cfg.morph_start
+    let root_range = level_range cfg cfg.max_level
+    let stack = Array.create 128 ($StackItem { x: 0.0, z: 0.0, size: 0.0, level: 0, range_end: 0.0 })
+    let sp: U32 = 1
+    stack[0] := $StackItem {
+      x: origin_x,
+      z: origin_z,
+      size: cfg.world_size,
+      level: cfg.max_level,
+      range_end: root_range,
+    }
+    let out: #[Node] = #[]
+    for _ in 0..4096:
+      if sp == 0:
+        break
+      sp := self - 1
+      let item = stack[sp]
+      let cx = clamp item.x (item.x + item.size) camera_x
+      let cz = clamp item.z (item.z + item.size) camera_z
+      let dx = camera_x - cx
+      let dz = camera_z - cz
+      let d2 = dx * dx + dz * dz
+      let child_range = item.range_end * 0.5
+      let can_split = item.level > 0 and item.size * 0.5 >= min_split and sp + 4 <= 128
+      if can_split and d2 < child_range * child_range:
+        let half = item.size * 0.5
+        let next_level = item.level - 1
+        stack[sp] := $StackItem {
+          x: item.x + half,
+          z: item.z + half,
+          size: half,
+          level: next_level,
+          range_end: child_range,
+        }
+        stack[sp + 1] := $StackItem {
+          x: item.x,
+          z: item.z + half,
+          size: half,
+          level: next_level,
+          range_end: child_range,
+        }
+        stack[sp + 2] := $StackItem {
+          x: item.x + half,
+          z: item.z,
+          size: half,
+          level: next_level,
+          range_end: child_range,
+        }
+        stack[sp + 3] := $StackItem {
+          x: item.x,
+          z: item.z,
+          size: half,
+          level: next_level,
+          range_end: child_range,
+        }
+        sp := self + 4
+      else:
+        let dist = sqrt d2
+        let lo = item.range_end * start_frac
+        let span = max (item.range_end - lo) 0.000001
+        let morph = if item.range_end > 0.0 then clamp 0.0 1.0 ((dist - lo) / span) else 0.0
+        out := self.push ($Node { x: item.x, z: item.z, size: item.size, level: item.level, morph })
+    // Flush any remaining stack items as coarse nodes so no terrain region is dropped on budget exhaustion.
+    for i in 0..sp:
+      let item = stack[sp - 1 - i]
+      let dist = box_distance_xz camera_x camera_z item.x item.z item.size
+      let morph = morph_factor dist item.range_end cfg.morph_start
       out := self.push ($Node { x: item.x, z: item.z, size: item.size, level: item.level, morph })
-  // Flush any remaining stack items as coarse nodes so no terrain region is dropped on budget exhaustion.
-  for i in 0 .. sp:
-    let item = stack[sp - 1 - i]
-    let dist = box_distance_xz camera_x camera_z item.x item.z item.size
-    let morph = morph_factor dist item.range_end cfg.morph_start
-    out := self.push ($Node { x: item.x, z: item.z, size: item.size, level: item.level, morph })
-  return out
+    return out
 
 // Height-blended 4-channel terrain splat weights. Layers with higher
 // `weight + height` dominate over a transition band of width `depth`;
 // output channels are nonnegative and sum to 1.0.
-pub func splat_weights (w0: F32) -> (w1: F32) -> (w2: F32) -> (w3: F32) -> (h0: F32) -> (h1: F32) -> (h2: F32) -> (h3: F32) -> (depth: F32) : Vec4 =>
-  let a0 = if is_finite w0 then max 0.0 w0 else 0.0
-  let a1 = if is_finite w1 then max 0.0 w1 else 0.0
-  let a2 = if is_finite w2 then max 0.0 w2 else 0.0
-  let a3 = if is_finite w3 then max 0.0 w3 else 0.0
-  let d = if is_finite depth then max 0.0001 depth else 0.0001
-  let s0 = if a0 > 0.0 and is_finite h0 then a0 + h0 else (-1000000.0)
-  let s1 = if a1 > 0.0 and is_finite h1 then a1 + h1 else (-1000000.0)
-  let s2 = if a2 > 0.0 and is_finite h2 then a2 + h2 else (-1000000.0)
-  let s3 = if a3 > 0.0 and is_finite h3 then a3 + h3 else (-1000000.0)
-  let top = max (max s0 s1) (max s2 s3)
-  if not (is_finite top) or top <= (-999999.0):
-    return math.vec4 1.0 0.0 0.0 0.0
-  let floor_val = top - d
-  let b0 = max 0.0 (s0 - floor_val)
-  let b1 = max 0.0 (s1 - floor_val)
-  let b2 = max 0.0 (s2 - floor_val)
-  let b3 = max 0.0 (s3 - floor_val)
-  let sum = b0 + b1 + b2 + b3
-  if not (is_finite sum) or sum <= 0.000001:
-    return math.vec4 1.0 0.0 0.0 0.0
-  let inv = 1.0 / sum
-  return math.vec4 (b0 * inv) (b1 * inv) (b2 * inv) (b3 * inv)
+pub func splat_weights (w0: F32)
+  -> (w1: F32)
+  -> (w2: F32)
+  -> (w3: F32)
+  -> (h0: F32)
+  -> (h1: F32)
+  -> (h2: F32)
+  -> (h3: F32)
+  -> (depth: F32): Vec4 =>
+    let a0 = if is_finite w0 then max 0.0 w0 else 0.0
+    let a1 = if is_finite w1 then max 0.0 w1 else 0.0
+    let a2 = if is_finite w2 then max 0.0 w2 else 0.0
+    let a3 = if is_finite w3 then max 0.0 w3 else 0.0
+    let d = if is_finite depth then max 0.0001 depth else 0.0001
+    let s0 = if a0 > 0.0 and is_finite h0 then a0 + h0 else (-1000000.0)
+    let s1 = if a1 > 0.0 and is_finite h1 then a1 + h1 else (-1000000.0)
+    let s2 = if a2 > 0.0 and is_finite h2 then a2 + h2 else (-1000000.0)
+    let s3 = if a3 > 0.0 and is_finite h3 then a3 + h3 else (-1000000.0)
+    let top = max (max s0 s1) (max s2 s3)
+    if not (is_finite top) or top <= (-999999.0):
+      return math.vec4 1.0 0.0 0.0 0.0
+    let floor_val = top - d
+    let b0 = max 0.0 (s0 - floor_val)
+    let b1 = max 0.0 (s1 - floor_val)
+    let b2 = max 0.0 (s2 - floor_val)
+    let b3 = max 0.0 (s3 - floor_val)
+    let sum = b0 + b1 + b2 + b3
+    if not (is_finite sum) or sum <= 0.000001:
+      return math.vec4 1.0 0.0 0.0 0.0
+    let inv = 1.0 / sum
+    return math.vec4 (b0 * inv) (b1 * inv) (b2 * inv) (b3 * inv)
 
 // Triplanar projection blend weights from a surface normal and power sharpness.
-pub func triplanar_weights (normal: Vec3) -> (sharpness: F32) : Vec3 =>
+pub func triplanar_weights (normal: Vec3) -> (sharpness: F32): Vec3 =>
   if not (math.finite3 normal and is_finite sharpness):
     return $Vec3 { x: 0.0, y: 1.0, z: 0.0 }
   let p = clamp 1.0 32.0 sharpness

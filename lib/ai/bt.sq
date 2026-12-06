@@ -39,27 +39,35 @@ pub type Frame is data = $Frame {
 }
 
 pub const empty_slot = $Slot { status: $Idle, progress: 0, timer: 0.0 }
-pub const empty_frame = $Frame { node: 0, cursor: 0, successes: 0, failures: 0, rem_timer: 0.0, entered: false }
 
-pub func memory (node_count: U32) : #[Slot] => Array.create node_count empty_slot
+pub const empty_frame = $Frame {
+  node: 0,
+  cursor: 0,
+  successes: 0,
+  failures: 0,
+  rem_timer: 0.0,
+  entered: false,
+}
 
-func is_running (s: Status) : Bool =>
+pub func memory (node_count: U32): #[Slot] => Array.create node_count empty_slot
+
+func is_running (s: Status): Bool =>
   return case s of
     $Running => true
     _ => false
 
-func is_success (s: Status) : Bool =>
+func is_success (s: Status): Bool =>
   return case s of
     $Success => true
     _ => false
 
-func is_failure (s: Status) : Bool =>
+func is_failure (s: Status): Bool =>
   return case s of
     $Failure => true
     _ => false
 
 // Validate tree structure (bounded indices and valid child spans).
-pub func valid (tree: Tree) : Bool =>
+pub func valid (tree: Tree): Bool =>
   let nodes = tree.nodes
   let children = tree.children
   let n = nodes.length
@@ -68,7 +76,7 @@ pub func valid (tree: Tree) : Bool =>
     return false
   let total_edges = 0
   let forward_only = true
-  for u in 0 .. n:
+  for u in 0..n:
     let node = nodes[u]
     let ok = true
     let deg = 0
@@ -77,7 +85,7 @@ pub func valid (tree: Tree) : Bool =>
         ok := first <= c_len and count <= c_len - first
         deg := count
         if ok and forward_only:
-          for k in 0 .. count:
+          for k in 0..count:
             if children[first + k] <= u:
               forward_only := false
               break
@@ -85,7 +93,7 @@ pub func valid (tree: Tree) : Bool =>
         ok := first <= c_len and count <= c_len - first
         deg := count
         if ok and forward_only:
-          for k in 0 .. count:
+          for k in 0..count:
             if children[first + k] <= u:
               forward_only := false
               break
@@ -93,7 +101,7 @@ pub func valid (tree: Tree) : Bool =>
         ok := first <= c_len and count <= c_len - first and required <= count
         deg := count
         if ok and forward_only:
-          for k in 0 .. count:
+          for k in 0..count:
             if children[first + k] <= u:
               forward_only := false
               break
@@ -129,22 +137,28 @@ pub func valid (tree: Tree) : Bool =>
   let dfs_node = Array.create n 0
   let dfs_cur = Array.create n 0
   let budget = n * 2 + total_edges + 1
-  for start in 0 .. n:
+  for start in 0..n:
     if color[start] == 0:
       color[start] := 1
       dfs_node[0] := start
       dfs_cur[0] := 0
       let sp = 1
-      for _ in 0 .. budget:
+      for _ in 0..budget:
         if sp == 0:
           break
         let top = sp - 1
         let u = dfs_node[top]
         let cur = dfs_cur[top]
         let (has_next, next_c) = case nodes[u] of
-          $Sequence { first, count } => if cur < count then (true, children[first + cur]) else (false, 0)
-          $Selector { first, count } => if cur < count then (true, children[first + cur]) else (false, 0)
-          $Parallel { first, count } => if cur < count then (true, children[first + cur]) else (false, 0)
+          $Sequence { first, count } => if cur < count
+            then (true, children[first + cur])
+            else (false, 0)
+          $Selector { first, count } => if cur < count
+            then (true, children[first + cur])
+            else (false, 0)
+          $Parallel { first, count } => if cur < count
+            then (true, children[first + cur])
+            else (false, 0)
           $Invert { child } => if cur == 0 then (true, child) else (false, 0)
           $Repeat { child } => if cur == 0 then (true, child) else (false, 0)
           $Cooldown { child } => if cur == 0 then (true, child) else (false, 0)
@@ -166,128 +180,175 @@ pub func valid (tree: Tree) : Bool =>
   return true
 
 // Tick the behavior tree once with elapsed `dt` seconds.
-pub func tick (tree: Tree) -> (dt: F32) -> (check_fn: U32 -> Bool) -> (act_fn: U32 -> Status) -> (mem: own #[Slot]) : (Status, #[Slot]) =>
-  if not (valid tree) or mem.length != tree.nodes.length or not (is_finite dt) or dt < 0.0:
-    return ($Failure, mem)
-  let max_depth = 32
-  let stack = Array.create max_depth empty_frame
-  let sp = 1
-  stack[0] := $Frame { node: tree.root, cursor: 0, successes: 0, failures: 0, rem_timer: 0.0, entered: false }
-  let child_res = $Failure
-  let root_res = $Failure
-  for 0 .. 1024:
-    if sp == 0:
-      break
-    let top = sp - 1
-    let fr = stack[top]
-    let idx = fr.node
-    let slot = mem[idx]
-    let kind = tree.nodes[idx]
-    if not fr.entered:
-      // First visit to this frame: dispatch leaf or push first child.
-      let (finished, leaf_st, push_child, next_cursor, rem_t) = case kind of
-        $Condition { id } => (true, if check_fn id then $Success else $Failure, 0, 0, 0.0)
-        $Action { id } => (true, act_fn id, 0, 0, 0.0)
-        $Invert { child } => (false, $Idle, child, 0, 0.0)
-        $Repeat { child, times } => do:
-          let done_c = if is_running slot.status then slot.progress else 0
-          if times > 0 and done_c >= times:
-            break (true, $Success, 0, done_c, 0.0)
-          break (false, $Idle, child, done_c, 0.0)
-        $Cooldown { child, duration } => do:
-          let rem = max 0.0 (slot.timer - dt)
-          if not (is_running slot.status) and rem > 0.0:
-            break (true, $Failure, 0, 0, rem)
-          break (false, $Idle, child, 0, rem)
-        $Sequence { first, count } => do:
-          let start = if is_running slot.status then slot.progress else 0
-          if start >= count:
-            break (true, $Success, 0, start, 0.0)
-          break (false, $Idle, tree.children[first + start], start, 0.0)
-        $Selector { first, count } => do:
-          let start = if is_running slot.status then slot.progress else 0
-          if start >= count:
-            break (true, $Failure, 0, start, 0.0)
-          break (false, $Idle, tree.children[first + start], start, 0.0)
-        $Parallel { first, count, required } => do:
-          if count == 0:
-            break (true, if required == 0 then $Success else $Failure, 0, 0, 0.0)
-          break (false, $Idle, tree.children[first], 0, 0.0)
-      if finished:
-        mem[idx] := $Slot { status: leaf_st, progress: 0, timer: rem_t }
-        sp := self - 1
-        if sp == 0:
-          root_res := leaf_st
-          break
-        child_res := leaf_st
-      else sp >= max_depth:
-        mem[idx] := $Slot { status: $Failure, progress: 0, timer: rem_t }
-        sp := self - 1
-        child_res := $Failure
+pub func tick (tree: Tree)
+  -> (dt: F32)
+  -> (check_fn: U32 -> Bool)
+  -> (act_fn: U32 -> Status)
+  -> (mem: own #[Slot]): (Status, #[Slot]) =>
+    if not (valid tree) or mem.length != tree.nodes.length or not (is_finite dt) or dt < 0.0:
+      return ($Failure, mem)
+    let max_depth = 32
+    let stack = Array.create max_depth empty_frame
+    let sp = 1
+    stack[0] := $Frame {
+      node: tree.root,
+      cursor: 0,
+      successes: 0,
+      failures: 0,
+      rem_timer: 0.0,
+      entered: false,
+    }
+    let child_res = $Failure
+    let root_res = $Failure
+    for 0..1024:
+      if sp == 0:
+        break
+      let top = sp - 1
+      let fr = stack[top]
+      let idx = fr.node
+      let slot = mem[idx]
+      let kind = tree.nodes[idx]
+      if not fr.entered:
+        // First visit to this frame: dispatch leaf or push first child.
+        let (finished, leaf_st, push_child, next_cursor, rem_t) = case kind of
+          $Condition { id } => (true, if check_fn id then $Success else $Failure, 0, 0, 0.0)
+          $Action { id } => (true, act_fn id, 0, 0, 0.0)
+          $Invert { child } => (false, $Idle, child, 0, 0.0)
+          $Repeat { child, times } => do:
+            let done_c = if is_running slot.status then slot.progress else 0
+            if times > 0 and done_c >= times:
+              break (true, $Success, 0, done_c, 0.0)
+            break (false, $Idle, child, done_c, 0.0)
+          $Cooldown { child, duration } => do:
+            let rem = max 0.0 (slot.timer - dt)
+            if not (is_running slot.status) and rem > 0.0:
+              break (true, $Failure, 0, 0, rem)
+            break (false, $Idle, child, 0, rem)
+          $Sequence { first, count } => do:
+            let start = if is_running slot.status then slot.progress else 0
+            if start >= count:
+              break (true, $Success, 0, start, 0.0)
+            break (false, $Idle, tree.children[first + start], start, 0.0)
+          $Selector { first, count } => do:
+            let start = if is_running slot.status then slot.progress else 0
+            if start >= count:
+              break (true, $Failure, 0, start, 0.0)
+            break (false, $Idle, tree.children[first + start], start, 0.0)
+          $Parallel { first, count, required } => do:
+            if count == 0:
+              break (true, if required == 0 then $Success else $Failure, 0, 0, 0.0)
+            break (false, $Idle, tree.children[first], 0, 0.0)
+        if finished:
+          mem[idx] := $Slot { status: leaf_st, progress: 0, timer: rem_t }
+          sp := self - 1
+          if sp == 0:
+            root_res := leaf_st
+            break
+          child_res := leaf_st
+        else sp >= max_depth:
+          mem[idx] := $Slot { status: $Failure, progress: 0, timer: rem_t }
+          sp := self - 1
+          child_res := $Failure
+        else:
+          stack[top] := $Frame {
+            node: idx,
+            cursor: next_cursor,
+            successes: 0,
+            failures: 0,
+            rem_timer: rem_t,
+            entered: true,
+          }
+          stack[sp] := $Frame {
+            node: push_child,
+            cursor: 0,
+            successes: 0,
+            failures: 0,
+            rem_timer: 0.0,
+            entered: false,
+          }
+          sp := self + 1
       else:
-        stack[top] := $Frame { node: idx, cursor: next_cursor, successes: 0, failures: 0, rem_timer: rem_t, entered: true }
-        stack[sp] := $Frame { node: push_child, cursor: 0, successes: 0, failures: 0, rem_timer: 0.0, entered: false }
-        sp := self + 1
-    else:
-      // Resuming frame after child completed with `child_res`.
-      let (finished, out_st, save_p, save_t, push_child, next_cursor, next_s, next_f) = case kind of
-        $Invert _ => do:
-          let inv = if is_success child_res then $Failure else if is_failure child_res then $Success else child_res
-          break (true, inv, 0, 0.0, 0, 0, 0, 0)
-        $Cooldown { duration } => do:
-          let nt = if is_success child_res then duration else fr.rem_timer
-          break (true, child_res, 0, nt, 0, 0, 0, 0)
-        $Repeat { child, times } => do:
-          if is_running child_res:
-            break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
-          if is_failure child_res:
-            break (true, $Failure, 0, 0.0, 0, 0, 0, 0)
-          let nc = fr.cursor + 1
-          if times > 0 and nc >= times:
-            break (true, $Success, 0, 0.0, 0, nc, 0, 0)
-          if times == 0:
-            break (true, $Running, nc, 0.0, 0, nc, 0, 0)
-          break (false, $Idle, nc, 0.0, child, nc, 0, 0)
-        $Sequence { first, count } => do:
-          if is_running child_res:
-            break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
-          if is_failure child_res:
-            break (true, $Failure, 0, 0.0, 0, 0, 0, 0)
-          let nc = fr.cursor + 1
-          if nc >= count:
-            break (true, $Success, 0, 0.0, 0, nc, 0, 0)
-          break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, 0, 0)
-        $Selector { first, count } => do:
-          if is_running child_res:
-            break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
-          if is_success child_res:
-            break (true, $Success, 0, 0.0, 0, 0, 0, 0)
-          let nc = fr.cursor + 1
-          if nc >= count:
-            break (true, $Failure, 0, 0.0, 0, nc, 0, 0)
-          break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, 0, 0)
-        $Parallel { first, count, required } => do:
-          let ns = fr.successes + (if is_success child_res then 1 else 0)
-          let nf = fr.failures + (if is_failure child_res then 1 else 0)
-          let nc = fr.cursor + 1
-          if nc >= count:
-            let pst = if ns >= required then $Success else if nf > count - required then $Failure else $Running
-            break (true, pst, 0, 0.0, 0, nc, ns, nf)
-          break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, ns, nf)
-        _ => (true, child_res, 0, 0.0, 0, 0, 0, 0)
-      if finished:
-        mem[idx] := $Slot { status: out_st, progress: save_p, timer: save_t }
-        sp := self - 1
-        if sp == 0:
-          root_res := out_st
-          break
-        child_res := out_st
-      else sp >= max_depth:
-        mem[idx] := $Slot { status: $Failure, progress: 0, timer: fr.rem_timer }
-        sp := self - 1
-        child_res := $Failure
-      else:
-        stack[top] := $Frame { node: idx, cursor: next_cursor, successes: next_s, failures: next_f, rem_timer: fr.rem_timer, entered: true }
-        stack[sp] := $Frame { node: push_child, cursor: 0, successes: 0, failures: 0, rem_timer: 0.0, entered: false }
-        sp := self + 1
-  return (root_res, mem)
+        // Resuming frame after child completed with `child_res`.
+        let (finished, out_st, save_p, save_t, push_child, next_cursor, next_s, next_f) = case kind of
+          $Invert _ => do:
+            let inv = if is_success child_res
+              then $Failure
+              else if is_failure child_res
+              then $Success
+              else child_res
+            break (true, inv, 0, 0.0, 0, 0, 0, 0)
+          $Cooldown { duration } => do:
+            let nt = if is_success child_res then duration else fr.rem_timer
+            break (true, child_res, 0, nt, 0, 0, 0, 0)
+          $Repeat { child, times } => do:
+            if is_running child_res:
+              break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
+            if is_failure child_res:
+              break (true, $Failure, 0, 0.0, 0, 0, 0, 0)
+            let nc = fr.cursor + 1
+            if times > 0 and nc >= times:
+              break (true, $Success, 0, 0.0, 0, nc, 0, 0)
+            if times == 0:
+              break (true, $Running, nc, 0.0, 0, nc, 0, 0)
+            break (false, $Idle, nc, 0.0, child, nc, 0, 0)
+          $Sequence { first, count } => do:
+            if is_running child_res:
+              break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
+            if is_failure child_res:
+              break (true, $Failure, 0, 0.0, 0, 0, 0, 0)
+            let nc = fr.cursor + 1
+            if nc >= count:
+              break (true, $Success, 0, 0.0, 0, nc, 0, 0)
+            break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, 0, 0)
+          $Selector { first, count } => do:
+            if is_running child_res:
+              break (true, $Running, fr.cursor, 0.0, 0, fr.cursor, 0, 0)
+            if is_success child_res:
+              break (true, $Success, 0, 0.0, 0, 0, 0, 0)
+            let nc = fr.cursor + 1
+            if nc >= count:
+              break (true, $Failure, 0, 0.0, 0, nc, 0, 0)
+            break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, 0, 0)
+          $Parallel { first, count, required } => do:
+            let ns = fr.successes + (if is_success child_res then 1 else 0)
+            let nf = fr.failures + (if is_failure child_res then 1 else 0)
+            let nc = fr.cursor + 1
+            if nc >= count:
+              let pst = if ns >= required
+                then $Success
+                else if nf > count - required
+                then $Failure
+                else $Running
+              break (true, pst, 0, 0.0, 0, nc, ns, nf)
+            break (false, $Idle, nc, 0.0, tree.children[first + nc], nc, ns, nf)
+          _ => (true, child_res, 0, 0.0, 0, 0, 0, 0)
+        if finished:
+          mem[idx] := $Slot { status: out_st, progress: save_p, timer: save_t }
+          sp := self - 1
+          if sp == 0:
+            root_res := out_st
+            break
+          child_res := out_st
+        else sp >= max_depth:
+          mem[idx] := $Slot { status: $Failure, progress: 0, timer: fr.rem_timer }
+          sp := self - 1
+          child_res := $Failure
+        else:
+          stack[top] := $Frame {
+            node: idx,
+            cursor: next_cursor,
+            successes: next_s,
+            failures: next_f,
+            rem_timer: fr.rem_timer,
+            entered: true,
+          }
+          stack[sp] := $Frame {
+            node: push_child,
+            cursor: 0,
+            successes: 0,
+            failures: 0,
+            rem_timer: 0.0,
+            entered: false,
+          }
+          sp := self + 1
+    return (root_res, mem)

@@ -14,12 +14,30 @@ import * as math from "./math"
 import * as window from "./events"
 
 pub type Orbit is data = $Orbit { focus: Vec3, yaw: F32, pitch: F32, distance: F32 }
+
 // Where the camera starts, how near and far it zooms, how low and how steeply
 // it may look down (its pitch), and how far the camera itself may go from
 // the origin along the floor. The focus may look beyond that boundary.
 // `overlook` also allows backing outside while the view still reaches the room.
-pub type Bindings is data = $Bindings { ahead: U32, back: U32, left: U32, right: U32, fast: U32, button: U32 }
-pub type Settings is data = $Settings { start: Orbit, nearest: F32, farthest: F32, lowest: F32, steepest: F32, room: F32, overlook: Bool, bindings: Bindings }
+pub type Bindings is data = $Bindings {
+  ahead: U32,
+  back: U32,
+  left: U32,
+  right: U32,
+  fast: U32,
+  button: U32,
+}
+
+pub type Settings is data = $Settings {
+  start: Orbit,
+  nearest: F32,
+  farthest: F32,
+  lowest: F32,
+  steepest: F32,
+  room: F32,
+  overlook: Bool,
+  bindings: Bindings,
+}
 
 // How far a wheel unit zooms, as a share of the distance, and how fast WASD
 // pan, in camera distances per second: the game says as they are used, so it
@@ -97,36 +115,46 @@ pub func panned (settings: Settings) => func (orbit: Orbit) => func (movement: V
 pub func show (settings: Settings) -> (orbit: Orbit): (Orbit, camera.Camera, camera.Camera) =>
   let seen = view settings orbit
   return (orbit, seen, seen)
-pub func turned (settings: Settings) => func (speed: F32) => func (orbit: Orbit) => func (dx: F32) => func (dy: F32) =>
-  if not (is_finite speed and is_finite dx and is_finite dy and is_finite orbit.yaw and is_finite orbit.pitch and is_finite settings.lowest and is_finite settings.steepest):
-    return orbit
-  let next_yaw = orbit.yaw - dx * speed
-  if is_finite next_yaw and abs next_yaw <= 1.0e7:
-    orbit.yaw := wrap tau next_yaw
-  let next_pitch = orbit.pitch + dy * speed
-  if is_finite next_pitch:
-    orbit.pitch := clamp settings.lowest settings.steepest next_pitch
-  return orbit
 
-pub func zoomed (settings: Settings) => func (speed: F32) => func (orbit: Orbit) => func (delta: F32) =>
-  if not (is_finite speed and is_finite delta and is_finite orbit.distance and is_finite settings.nearest and is_finite settings.farthest):
+pub func turned (settings: Settings) =>
+  func (speed: F32) => func (orbit: Orbit) => func (dx: F32) => func (dy: F32) =>
+    if not (is_finite speed and is_finite dx and is_finite dy and is_finite orbit.yaw and is_finite orbit.pitch and is_finite settings.lowest and is_finite settings.steepest):
+      return orbit
+    let next_yaw = orbit.yaw - dx * speed
+    if is_finite next_yaw and abs next_yaw <= 1.0e7:
+      orbit.yaw := wrap tau next_yaw
+    let next_pitch = orbit.pitch + dy * speed
+    if is_finite next_pitch:
+      orbit.pitch := clamp settings.lowest settings.steepest next_pitch
     return orbit
-  let next_dist = orbit.distance * (1.0 + delta * speed)
-  if is_finite next_dist:
-    orbit.distance := clamp settings.nearest settings.farthest next_dist
-  return orbit
 
-pub func receive (settings: Settings) -> (speeds: Speeds) -> (controls: input.Input) -> (context: app.EventContext) -> (orbit: Orbit) -> (current: camera.Camera) -> (previous: camera.Camera): (Orbit, camera.Camera, camera.Camera) =>
-  if controls.claimed:
+pub func zoomed (settings: Settings) =>
+  func (speed: F32) => func (orbit: Orbit) => func (delta: F32) =>
+    if not (is_finite speed and is_finite delta and is_finite orbit.distance and is_finite settings.nearest and is_finite settings.farthest):
+      return orbit
+    let next_dist = orbit.distance * (1.0 + delta * speed)
+    if is_finite next_dist:
+      orbit.distance := clamp settings.nearest settings.farthest next_dist
+    return orbit
+
+pub func receive (settings: Settings)
+  -> (speeds: Speeds)
+  -> (controls: input.Input)
+  -> (context: app.EventContext)
+  -> (orbit: Orbit)
+  -> (current: camera.Camera)
+  -> (previous: camera.Camera): (Orbit, camera.Camera, camera.Camera) =>
+    if controls.claimed:
+      return (orbit, current, previous)
+    if let $window.PointerMove {} = context.event:
+      if input.button_held controls settings.bindings.button:
+        return show settings (turned settings speeds.turn orbit controls.dx controls.dy)
+      return (orbit, current, previous)
+    if let $window.Wheel { delta } = context.event:
+      return show settings (zoomed settings speeds.zoom orbit delta)
     return (orbit, current, previous)
-  if let $window.PointerMove {} = context.event:
-    if input.button_held controls settings.bindings.button:
-      return show settings (turned settings speeds.turn orbit controls.dx controls.dy)
-    return (orbit, current, previous)
-  if let $window.Wheel {delta} = context.event:
-    return show settings (zoomed settings speeds.zoom orbit delta)
-  return (orbit, current, previous)
-func wrap_yaw (yaw: F32) : F32 =>
+
+func wrap_yaw (yaw: F32): F32 =>
   if not (is_finite yaw):
     return 0.0
   if abs yaw <= 8192.0:
@@ -135,18 +163,24 @@ func wrap_yaw (yaw: F32) : F32 =>
     return 0.0
   return wrap tau yaw
 
-pub func update (settings: Settings) -> (speeds: Speeds) -> (controls: input.Input) -> (seconds: F32) -> (orbit: Orbit) -> (current: camera.Camera) -> (previous: camera.Camera): (Orbit, camera.Camera, camera.Camera) =>
-  let ahead = input.axis controls settings.bindings.back settings.bindings.ahead
-  let across = input.axis controls settings.bindings.left settings.bindings.right
-  if ahead == 0.0 and across == 0.0:
-    return (orbit, current, previous)
-  let (sine, cosine) = sin_cos (wrap_yaw orbit.yaw)
-  let forward = math.vec3 (-sine) 0.0 (-cosine)
-  let right = math.vec3 cosine 0.0 (-sine)
-  let speed = speeds.pan * orbit.distance * seconds
-  if input.pressed controls settings.bindings.fast:
-    speed := self * speeds.boost
-  return show settings (panned settings orbit ((forward * ahead + right * across) * speed))
+pub func update (settings: Settings)
+  -> (speeds: Speeds)
+  -> (controls: input.Input)
+  -> (seconds: F32)
+  -> (orbit: Orbit)
+  -> (current: camera.Camera)
+  -> (previous: camera.Camera): (Orbit, camera.Camera, camera.Camera) =>
+    let ahead = input.axis controls settings.bindings.back settings.bindings.ahead
+    let across = input.axis controls settings.bindings.left settings.bindings.right
+    if ahead == 0.0 and across == 0.0:
+      return (orbit, current, previous)
+    let (sine, cosine) = sin_cos (wrap_yaw orbit.yaw)
+    let forward = math.vec3 (-sine) 0.0 (-cosine)
+    let right = math.vec3 cosine 0.0 (-sine)
+    let speed = speeds.pan * orbit.distance * seconds
+    if input.pressed controls settings.bindings.fast:
+      speed := self * speeds.boost
+    return show settings (panned settings orbit ((forward * ahead + right * across) * speed))
 
 // Lanes: focus3, yaw, pitch, distance.
 pub func encode (orbit: Orbit) => codec_lib.encode_lanes orbit

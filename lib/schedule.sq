@@ -11,113 +11,143 @@ pub type Span is data = $Span { start: U32, count: U32 }
 pub type Access is data = $Access { reads: Span, writes: Span }
 pub type Mode is data = $Pure | $Ordered | $Unknown
 pub type Node is data = $Node { access: Access, mode: Mode, after: Span }
-pub type Plan is data = $Plan { dependency_starts: #[U32], dependency_targets: #[U32], waves: graph.Waves }
+
+pub type Plan is data = $Plan {
+  dependency_starts: #[U32],
+  dependency_targets: #[U32],
+  waves: graph.Waves,
+}
+
 pub type Prepared is data = $Prepared { starts: &[U32], nodes: &[U32] }
-pub func span start -> count => $Span {start, count}
-pub func access reads -> writes => $Access {reads, writes}
+pub func span start -> count => $Span { start, count }
+pub func access reads -> writes => $Access { reads, writes }
 pub func valid_span (span: Span) -> channels => channels.has_slice span.start span.count
+
 pub func overlaps (left: Span) -> (right: Span) -> channels =>
-  for i in 0 .. left.count:
-    for j in 0 .. right.count:
+  for i in 0..left.count:
+    for j in 0..right.count:
       if channels[left.start + i] == channels[right.start + j]:
         return true
   return false
+
 pub func conflicts (a: Node) -> (b: Node) -> channels =>
   let $Pure = a.mode else:
     return true
   let $Pure = b.mode else:
     return true
   return overlaps a.access.writes b.access.writes channels or overlaps a.access.writes b.access.reads channels or overlaps a.access.reads b.access.writes channels
-pub func compute_waves (width: U32) -> (starts: #[U32]) -> (targets: #[U32]) -> (wave_starts: own #[U32]) -> (wave_nodes: own #[U32]) : Maybe graph.Waves =>
-  let $Just dependencies = graph.bind starts targets else:
-    return @panic "schedule adjacency invariant"
-  return graph.waves width dependencies wave_starts wave_nodes
-pub type UserLink = {node: U32, previous: U32}
+
+pub func compute_waves (width: U32)
+  -> (starts: #[U32])
+  -> (targets: #[U32])
+  -> (wave_starts: own #[U32])
+  -> (wave_nodes: own #[U32]): Maybe graph.Waves =>
+    let $Just dependencies = graph.bind starts targets else:
+      return @panic "schedule adjacency invariant"
+    return graph.waves width dependencies wave_starts wave_nodes
+
+pub type UserLink = { node: U32, previous: U32 }
+
 // Heads use one-based link indices so every U32 channel key is available.
-func collect_users (key: U32) -> (heads: std_map.U32Map) -> (links: #[UserLink]) -> (mask: own #[U32]) : #[U32] =>
-  let at = Maybe.unwrap_or 0 (std_map.u32_get key heads)
-  for 0 .. links.length:
-    if at == 0:
-      break
-    let link = links[at - 1]
-    mask[link.node >> 5] := self | (1 << (link.node & 31))
-    at := link.previous
-  return mask
-func register_user (key: U32) -> (node: U32) -> (heads: own std_map.U32Map) -> (links: own #[UserLink]) : (std_map.U32Map, #[UserLink]) =>
-  let previous = Maybe.unwrap_or 0 (std_map.u32_get key heads)
-  if previous == 0 or links[previous - 1].node != node:
-    links := self.push {node, previous}
-    let at = links.length
-    heads := std_map.u32_insert key at self
-  return (heads, links)
+func collect_users (key: U32)
+  -> (heads: std_map.U32Map)
+  -> (links: #[UserLink])
+  -> (mask: own #[U32]): #[U32] =>
+    let at = Maybe.unwrap_or 0 (std_map.u32_get key heads)
+    for 0..links.length:
+      if at == 0:
+        break
+      let link = links[at - 1]
+      mask[link.node >> 5] := self | (1 << (link.node & 31))
+      at := link.previous
+    return mask
+
+func register_user (key: U32)
+  -> (node: U32)
+  -> (heads: own std_map.U32Map)
+  -> (links: own #[UserLink]): (std_map.U32Map, #[UserLink]) =>
+    let previous = Maybe.unwrap_or 0 (std_map.u32_get key heads)
+    if previous == 0 or links[previous - 1].node != node:
+      links := self.push { node, previous }
+      let at = links.length
+      heads := std_map.u32_insert key at self
+    return (heads, links)
+
 // Output buffers are separately named owners and must be distinct from inputs.
 // Failed planning publishes no Plan; output buffers are construction scratch.
-pub func plan (width: U32) -> (nodes: #[Node]) -> channels -> (dependency_starts: own #[U32]) -> (dependency_targets: own #[U32]) -> (wave_starts: own #[U32]) -> (wave_nodes: own #[U32]) : Maybe Plan =>
-  if width == 0 or width > 32 or nodes.length > 1024:
-    return $Nothing
-  for node in nodes:
-    if not (valid_span node.access.reads channels) or not (valid_span node.access.writes channels) or not (valid_span node.after channels):
+pub func plan (width: U32)
+  -> (nodes: #[Node])
+  -> channels
+  -> (dependency_starts: own #[U32])
+  -> (dependency_targets: own #[U32])
+  -> (wave_starts: own #[U32])
+  -> (wave_nodes: own #[U32]): Maybe Plan =>
+    if width == 0 or width > 32 or nodes.length > 1024:
       return $Nothing
-  dependency_starts := self.truncate 0
-  dependency_targets := self.truncate 0
-  dependency_starts := self.push 0
-  let words = (nodes.length + 31) >> 5
-  let mask = array.fill words 0
-  let barriers = array.fill words 0
-  let readers = std_map.u32_empty ()
-  let writers = std_map.u32_empty ()
-  let read_links: #[UserLink] = #[]
-  let write_links: #[UserLink] = #[]
-  for index in 0 .. nodes.length:
-    let node = nodes[index]
-    let pure = case node.mode of
-      $Pure => true
-      _ => false
-    for w in 0 .. words:
-      mask[w] := barriers[w]
-    if pure:
-      let reads = node.access.reads
-      let writes = node.access.writes
-      for i in 0 .. reads.count:
-        mask := collect_users channels[reads.start + i] writers write_links mask
-      for i in 0 .. writes.count:
-        let key = channels[writes.start + i]
-        mask := collect_users key readers read_links mask
-        mask := collect_users key writers write_links mask
-      for i in 0 .. reads.count:
-        let (heads, links) = register_user channels[reads.start + i] index readers read_links
-        readers := heads
-        read_links := links
-      for i in 0 .. writes.count:
-        let (heads, links) = register_user channels[writes.start + i] index writers write_links
-        writers := heads
-        write_links := links
-    else:
-      for w in 0 .. (index >> 5):
-        mask[w] := 0xFFFFFFFF
-      mask[index >> 5] := (1 << (index & 31)) - 1
-      barriers[index >> 5] := self | (1 << (index & 31))
-    let after = node.after
-    for i in 0 .. after.count:
-      let dependency = channels[after.start + i]
-      if dependency >= nodes.length or dependency == index:
+    for node in nodes:
+      if not (valid_span node.access.reads channels) or not (valid_span node.access.writes channels) or not (valid_span node.after channels):
         return $Nothing
-      mask[dependency >> 5] := self | (1 << (dependency & 31))
-    for w in 0 .. words:
-      let word = mask[w]
-      if word != 0:
-        let base = w << 5
-        for 0 .. 32:
-          if word == 0:
-            break
-          dependency_targets := self.push (base + U32.trailing_zeros word)
-          word := self & (self - 1)
-    dependency_starts := self.push dependency_targets.length
-  let built = compute_waves width dependency_starts dependency_targets wave_starts wave_nodes
-  if let $Just waves = built:
-    let copied_waves = $graph.Waves { starts: @copy waves.starts, nodes: @copy waves.nodes }
-    return $Just ($Plan {dependency_starts, dependency_targets, waves: copied_waves})
-  return $Nothing
+    dependency_starts := self.truncate 0
+    dependency_targets := self.truncate 0
+    dependency_starts := self.push 0
+    let words = (nodes.length + 31) >> 5
+    let mask = array.fill words 0
+    let barriers = array.fill words 0
+    let readers = std_map.u32_empty ()
+    let writers = std_map.u32_empty ()
+    let read_links: #[UserLink] = #[]
+    let write_links: #[UserLink] = #[]
+    for index in 0..nodes.length:
+      let node = nodes[index]
+      let pure = case node.mode of
+        $Pure => true
+        _ => false
+      for w in 0..words:
+        mask[w] := barriers[w]
+      if pure:
+        let reads = node.access.reads
+        let writes = node.access.writes
+        for i in 0..reads.count:
+          mask := collect_users channels[reads.start + i] writers write_links mask
+        for i in 0..writes.count:
+          let key = channels[writes.start + i]
+          mask := collect_users key readers read_links mask
+          mask := collect_users key writers write_links mask
+        for i in 0..reads.count:
+          let (heads, links) = register_user channels[reads.start + i] index readers read_links
+          readers := heads
+          read_links := links
+        for i in 0..writes.count:
+          let (heads, links) = register_user channels[writes.start + i] index writers write_links
+          writers := heads
+          write_links := links
+      else:
+        for w in 0..(index >> 5):
+          mask[w] := 0xFFFFFFFF
+        mask[index >> 5] := (1 << (index & 31)) - 1
+        barriers[index >> 5] := self | (1 << (index & 31))
+      let after = node.after
+      for i in 0..after.count:
+        let dependency = channels[after.start + i]
+        if dependency >= nodes.length or dependency == index:
+          return $Nothing
+        mask[dependency >> 5] := self | (1 << (dependency & 31))
+      for w in 0..words:
+        let word = mask[w]
+        if word != 0:
+          let base = w << 5
+          for 0..32:
+            if word == 0:
+              break
+            dependency_targets := self.push (base + U32.trailing_zeros word)
+            word := self & (self - 1)
+      dependency_starts := self.push dependency_targets.length
+    let built = compute_waves width dependency_starts dependency_targets wave_starts wave_nodes
+    if let $Just waves = built:
+      let copied_waves = $graph.Waves { starts: @copy waves.starts, nodes: @copy waves.nodes }
+      return $Just ($Plan { dependency_starts, dependency_targets, waves: copied_waves })
+    return $Nothing
+
 // Validate before dispatch. A prepared plan borrows static schedule owners;
 // callers rebuild it when declarations change rather than mutate its buffers.
 pub func validate (plan: Plan) =>
@@ -131,41 +161,46 @@ pub func validate (plan: Plan) =>
     return false
   let done = array.fill count false
   let visited = 0
-  for wave in 0 .. starts.length - 1:
+  for wave in 0..starts.length - 1:
     let start = starts[wave]
     let end = starts[wave + 1]
     if end < start or end > nodes.length or end - start == 0 or end - start > 32:
       return false
-    for at in start .. end:
+    for at in start..end:
       let index = nodes[at]
       if index >= count or done[index]:
         return false
       // Published wave order is strictly ascending and deterministic.
       if at > start and nodes[at - 1] >= index:
         return false
-      for dependency_at in dependencies.starts[index] .. dependencies.starts[index + 1]:
+      for dependency_at in dependencies.starts[index]..dependencies.starts[index + 1]:
         let dependency = dependencies.targets[dependency_at]
         if dependency >= count or not done[dependency]:
           return false
-    for at in start .. end:
+    for at in start..end:
       done[nodes[at]] := true
     visited := visited + end - start
   return visited == count
+
 pub func prepare (plan: Plan) => return
-  if validate plan then $Just ($Prepared {starts: &plan.waves.starts[0..plan.waves.starts.length], nodes: &plan.waves.nodes[0..plan.waves.nodes.length]}) else $Nothing
+  if validate plan
+    then $Just ($Prepared { starts: &plan.waves.starts[0..plan.waves.starts.length], nodes: &plan.waves.nodes[0..plan.waves.nodes.length] })
+    else $Nothing
+
 // Known dispatch borrows explicit input (or copies a worker batch); only a
 // complete returned wave commits, in ascending source order. No callable array.
 pub func execute_prepared (prepared: Prepared) -> (own access) -> dispatch -> commit =>
-  for wave in 0 .. prepared.starts.length - 1:
+  for wave in 0..prepared.starts.length - 1:
     let start = prepared.starts[wave]
     let end = prepared.starts[wave + 1]
     let selected = &prepared.nodes[start..end]
     use deltas <- dispatch access selected
     if deltas.length != selected.length:
       return @panic "scheduler result count differs from its wave"
-    for slot in 0 .. selected.length:
+    for slot in 0..selected.length:
       access := commit (own self) selected[slot] deltas[slot]
   return access
+
 pub func execute (plan: Plan) -> (own access) -> dispatch -> commit =>
   let $Just prepared = prepare plan else:
     return (false, access)

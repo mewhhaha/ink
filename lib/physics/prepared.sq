@@ -17,21 +17,34 @@ import * as shapes from "./shapes"
 
 pub type Key = { lineage: U32, revision: U32 }
 pub type State = { ready: Bool, revision: Key }
-pub const initial: State = {ready: false, revision: {lineage: 0, revision: 0}}
+pub const initial: State = { ready: false, revision: { lineage: 0, revision: 0 } }
+
 pub type Access is data = $Access {
   state: State, sources: #[scene.SourceRow], bodies: scene.Bodies,
   scene: scene.Scene, ids: #[U32], by_id: #[U32],
 }
-pub type Static is data = $Static { revision: Key, sources: &[scene.SourceRow], bodies: scene.BodiesRead, scene: scene.Read, ids: &[U32], by_id: &[U32] }
+
+pub type Static is data = $Static {
+  revision: Key,
+  sources: &[scene.SourceRow],
+  bodies: scene.BodiesRead,
+  scene: scene.Read,
+  ids: &[U32],
+  by_id: &[U32],
+}
+
 pub func read (destination: Access): Static =>
   if not destination.state.ready:
     return @panic "prepared geometry has not been built"
-  return $Static {revision: destination.state.revision,
+  return $Static {
+    revision: destination.state.revision,
     sources: destination.sources.view 0 destination.sources.length,
     bodies: scene.read_bodies destination.bodies,
     scene: scene.read destination.scene,
     ids: destination.ids.view 0 destination.ids.length,
-    by_id: destination.by_id.view 0 destination.by_id.length}
+    by_id: destination.by_id.view 0 destination.by_id.length
+  }
+
 pub func admissible (sources: #[scene.Source]) =>
   for source in sources:
     if Maybe.is_some source.walker:
@@ -43,45 +56,60 @@ pub func admissible (sources: #[scene.Source]) =>
       if not fixed:
         return false
   return true
+
 pub func valid (revision: Key) -> (fixed: Static) => return
   fixed.revision.lineage == revision.lineage and fixed.revision.revision == revision.revision
+
 // A caller supplies independent authored inputs. Reusing a destination is an
 // explicit structural boundary: no old Static/shape view survives it. Copy all
 // nested source geometry into these owners; restoring starts a new lineage.
-pub func prepare_into (revision: Key) -> (sources: #[scene.Source]) -> (destination: own Access) : Access =>
-  if not (admissible sources):
-    return @panic "prepared geometry requires static sources"
-  destination.scene.geometry := shapes.clear self
-  destination.bodies := scene.clear_bodies self
-  destination.scene := scene.build_into self sources
-  let (rows, geometry, bodies) = scene.pack_sources_into destination.scene.geometry destination.bodies destination.sources sources
-  destination.scene.geometry := geometry
-  destination.bodies := bodies
-  destination.sources := rows
-  let n = scene.count destination.scene
-  let $Access { state: _, sources: s_rows, bodies: s_bodies, scene: sc, ids, by_id } = destination
-  let id_len = ids.length
-  let common = min id_len n
-  for i in 0 .. common:
-    ids[i] := sc.proxies[i].id
-  if n > common:
-    ids := self.reserve (n - common)
-    for i in common .. n:
-      ids := self.push sc.proxies[i].id
-  if id_len > n:
-    ids := self.truncate n
-  let order: #[U32] = physics.order_proxy_ids ids
-  let by_id = array.replace_into by_id order
-  return $Access { state: {ready: true, revision}, sources: s_rows, bodies: s_bodies, scene: sc, ids, by_id }
-pub func refresh_into (revision: Key) -> (sources: #[scene.Source]) -> (destination: own Access) : Access =>
-  let state = destination.state
-  if state.ready and state.revision.lineage == revision.lineage and state.revision.revision == revision.revision:
-    return destination
-  return prepare_into revision sources destination
+pub func prepare_into (revision: Key)
+  -> (sources: #[scene.Source])
+  -> (destination: own Access): Access =>
+    if not (admissible sources):
+      return @panic "prepared geometry requires static sources"
+    destination.scene.geometry := shapes.clear self
+    destination.bodies := scene.clear_bodies self
+    destination.scene := scene.build_into self sources
+    let (rows, geometry, bodies) = scene.pack_sources_into destination.scene.geometry destination.bodies destination.sources sources
+    destination.scene.geometry := geometry
+    destination.bodies := bodies
+    destination.sources := rows
+    let n = scene.count destination.scene
+    let $Access { state: _, sources: s_rows, bodies: s_bodies, scene: sc, ids, by_id } = destination
+    let id_len = ids.length
+    let common = min id_len n
+    for i in 0..common:
+      ids[i] := sc.proxies[i].id
+    if n > common:
+      ids := self.reserve (n - common)
+      for i in common..n:
+        ids := self.push sc.proxies[i].id
+    if id_len > n:
+      ids := self.truncate n
+    let order: #[U32] = physics.order_proxy_ids ids
+    let by_id = array.replace_into by_id order
+    return $Access {
+      state: { ready: true, revision },
+      sources: s_rows,
+      bodies: s_bodies,
+      scene: sc,
+      ids,
+      by_id,
+    }
+
+pub func refresh_into (revision: Key)
+  -> (sources: #[scene.Source])
+  -> (destination: own Access): Access =>
+    let state = destination.state
+    if state.ready and state.revision.lineage == revision.lineage and state.revision.revision == revision.revision:
+      return destination
+    return prepare_into revision sources destination
+
 pub func find (fixed: Static) => func id =>
   let low = 0
   let high = fixed.ids.length
-  for 0 .. 32:
+  for 0..32:
     if low >= high:
       break
     let middle = low + (high - low) / 2
@@ -97,33 +125,39 @@ pub func find (fixed: Static) => func id =>
 
 // Static source slots, in authored order. Explicit joint endpoints are included
 // even when they have no collider, so anchors retain their original poses.
-pub func select (fixed: Static) => func (proxies: #[scene.ProxyRow]) => func (velocities: #[Vec3]) => func (seconds: F32) => func (cache: physics.Cache) => func (moving_count: U32) => func (links: #[joints.Joint]) =>
-  let candidates: #[U32] = #[]
-  let nearby: #[U32] = #[]
-  for i in 0 .. proxies.length:
-    let p = proxies[i]
-    let v = velocities[i]
-    let speed = sqrt (v.x * v.x + v.y * v.y + v.z * v.z)
-    let grow = if is_finite speed and is_finite (speed * seconds * 2.0) then 0.04 + speed * seconds * 2.0 else 0.04
-    let low = math.vec3 (p.low.x - grow) (p.low.y - grow) (p.low.z - grow)
-    let high = math.vec3 (p.high.x + grow) (p.high.y + grow) (p.high.z + grow)
-    nearby := spatial.query_into fixed.scene.index low high self
-    for j in 0 .. nearby.length:
-      candidates := self.push fixed.scene.proxies[nearby[j]].source
-  for contact in cache.contacts:
-    if let $Just index = find fixed contact.a:
-      candidates := self.push fixed.scene.proxies[index].source
-    if let $Just index = find fixed contact.b:
-      candidates := self.push fixed.scene.proxies[index].source
-  for link in links:
-    let a_ok = link.a < moving_count or link.a - moving_count < fixed.sources.length
-    let b_ok = link.b < moving_count or link.b - moving_count < fixed.sources.length
-    if joints.valid link and a_ok and b_ok:
-      if link.a >= moving_count:
-        candidates := self.push (link.a - moving_count)
-      if link.b >= moving_count:
-        candidates := self.push (link.b - moving_count)
-  return changes.unique candidates
+pub func select (fixed: Static) =>
+  func (proxies: #[scene.ProxyRow]) =>
+    func (velocities: #[Vec3]) =>
+      func (seconds: F32) =>
+        func (cache: physics.Cache) => func (moving_count: U32) => func (links: #[joints.Joint]) =>
+          let candidates: #[U32] = #[]
+          let nearby: #[U32] = #[]
+          for i in 0..proxies.length:
+            let p = proxies[i]
+            let v = velocities[i]
+            let speed = sqrt (v.x * v.x + v.y * v.y + v.z * v.z)
+            let grow = if is_finite speed and is_finite (speed * seconds * 2.0)
+              then 0.04 + speed * seconds * 2.0
+              else 0.04
+            let low = math.vec3 (p.low.x - grow) (p.low.y - grow) (p.low.z - grow)
+            let high = math.vec3 (p.high.x + grow) (p.high.y + grow) (p.high.z + grow)
+            nearby := spatial.query_into fixed.scene.index low high self
+            for j in 0..nearby.length:
+              candidates := self.push fixed.scene.proxies[nearby[j]].source
+          for contact in cache.contacts:
+            if let $Just index = find fixed contact.a:
+              candidates := self.push fixed.scene.proxies[index].source
+            if let $Just index = find fixed contact.b:
+              candidates := self.push fixed.scene.proxies[index].source
+          for link in links:
+            let a_ok = link.a < moving_count or link.a - moving_count < fixed.sources.length
+            let b_ok = link.b < moving_count or link.b - moving_count < fixed.sources.length
+            if joints.valid link and a_ok and b_ok:
+              if link.a >= moving_count:
+                candidates := self.push (link.a - moving_count)
+              if link.b >= moving_count:
+                candidates := self.push (link.b - moving_count)
+          return changes.unique candidates
 
 pub func remap (moving: U32) => func (selected: #[U32]) => func (source: U32) =>
   if source < moving:
@@ -131,7 +165,7 @@ pub func remap (moving: U32) => func (selected: #[U32]) => func (source: U32) =>
   let target = source - moving
   let low = 0
   let high = selected.length
-  for 0 .. 32:
+  for 0..32:
     if low >= high:
       break
     let middle = low + (high - low) / 2
@@ -142,67 +176,104 @@ pub func remap (moving: U32) => func (selected: #[U32]) => func (source: U32) =>
   if low < selected.length and selected[low] == target:
     return moving + low
   return moving + selected.length
-pub func copy_geometry (g: shapes.Geometry) : shapes.Geometry => $shapes.Geometry {
+
+pub func copy_geometry (g: shapes.Geometry): shapes.Geometry => $shapes.Geometry {
   points: @copy g.points, planes: @copy g.planes, rings: @copy g.rings,
   indices: @copy g.indices, heights: @copy g.heights, source_planes: @copy g.source_planes,
   hulls: @copy g.hulls, heightfields: @copy g.heightfields, meshes: @copy g.meshes,
 }
-pub func pack_proxy_step (p: scene.Proxy) -> (acc: own (shapes.Geometry, #[scene.ProxyRow])) : (shapes.Geometry, #[scene.ProxyRow]) =>
-  let (geom, rows) = acc
-  let (packed, next_geom) = scene.pack_proxy geom p
-  rows := self.push packed
-  return (next_geom, rows)
-pub func select_for_cache (fixed: Static) -> (walk: physics.Walkers) -> (seconds: F32) -> (cache: physics.CacheAccess) -> (moving_count: U32) -> (links: #[joints.Joint]) : #[U32] =>
-  let c = physics.read_cache cache
-  return select fixed walk.proxies walk.velocities seconds c moving_count links
-pub func run_prepared_step (fixed: Static) -> (links: #[joints.Joint]) -> (config: physics.Config) -> (seconds: F32) -> (source_rows: &[scene.SourceRow]) -> (step_bodies: scene.BodiesRead) -> (step_geom: shapes.Geometry) -> (cache: own physics.CacheAccess) -> (results: own #[physics.Result]) : (Bool, physics.CacheAccess, #[physics.Result]) =>
-  let moving_count = source_rows.length
-  let built = scene.build_source_rows (scene.empty ()) step_geom step_bodies source_rows
-  let queries = scene.together (scene.queries built) (scene.single fixed.scene)
-  let (walk_geom, walk) = physics.run_walkers_with queries source_rows (func (i: U32) : scene.Rigid => physics.rigid_of_row step_bodies source_rows[i]) (func (i: U32) : Maybe scene.Walker => scene.row_walker step_bodies source_rows[i]) built seconds true
-  let selected = select_for_cache fixed walk seconds cache moving_count links
-  // The solver reads only pose, body, and controller fields from these rows.
-  // Authored collider spans stay in their separate moving and fixed pools.
-  let sources: #[scene.SourceRow] = Array.with_capacity (moving_count + selected.length)
-  sources := self.extend_view source_rows
-  for sel in selected:
-    sources := self.push fixed.sources[sel]
-  let fixed_count = scene.count fixed.scene
-  let moving_proxies = built.proxies.length
-  let rows = @copy built.proxies
-  rows := self.reserve selected.length
-  for selected_at in 0 .. selected.length:
-    let slot = fixed.scene.slots[selected[selected_at]]
-    if slot < fixed_count:
-      let row = fixed.scene.proxies[slot]
-      row.source := moving_count + selected_at
-      rows := self.push row
-  let slots = array.fill sources.length rows.length
-  for i in 0 .. rows.length:
-    slots[rows[i].source] := i
-  // Queries use the original independent indexes. This private work scene only
-  // supplies the solver's source/proxy mapping and needs no rebuilt BVH.
-  let bounds: #[F32] = #[]
-  let order: #[U32] = #[]
-  let leaves: #[U32] = #[]
-  let index = spatial.access 0 bounds order leaves
-  let work = $scene.Scene {geometry: built.geometry, proxies: rows, index,
-    slots, source_count: sources.length}
-  let mapped: #[joints.Joint] = Array.with_capacity links.length
-  for link in links:
-    link.a := remap moving_count selected self
-    link.b := remap moving_count selected self
-    mapped := self.push link
-  let expanded = physics.extend_walkers_with walk sources work true
-  let rigid_at = func (i: U32) : scene.Rigid =>
-    if i < moving_count then physics.rigid_of_row step_bodies sources[i] else physics.rigid_of_row fixed.bodies sources[i]
-  return physics.simulate_prepared_rows queries mapped config seconds sources rigid_at work cache results walk_geom expanded moving_proxies fixed.scene.geometry
-pub func simulate_joints_into (fixed: Static) -> (links: #[joints.Joint]) -> (config: physics.Config) -> (seconds: F32) -> (step: own physics.StepAccess) : physics.StepAccess =>
-  if not (seconds > 0.0 and is_finite seconds):
-    step.results := self.truncate 0
-    return step
-  let $physics.StepAccess { sources: source_rows, bodies: step_bodies, geometry: step_geom, cache, results } = step
-  let (solved, cache, results) = run_prepared_step fixed links config seconds (&source_rows[0..source_rows.length]) (scene.read_bodies step_bodies) step_geom cache results
-  return physics.swap_cache solved ($physics.StepAccess { sources: source_rows, bodies: step_bodies, geometry: step_geom, cache, results })
-pub func simulate_into (fixed: Static) -> (config: physics.Config) -> (seconds: F32) -> (step: own physics.StepAccess) : physics.StepAccess => return
-  simulate_joints_into fixed #[] config seconds step
+
+pub func pack_proxy_step (p: scene.Proxy)
+  -> (acc: own (shapes.Geometry, #[scene.ProxyRow])): (shapes.Geometry, #[scene.ProxyRow]) =>
+    let (geom, rows) = acc
+    let (packed, next_geom) = scene.pack_proxy geom p
+    rows := self.push packed
+    return (next_geom, rows)
+
+pub func select_for_cache (fixed: Static)
+  -> (walk: physics.Walkers)
+  -> (seconds: F32)
+  -> (cache: physics.CacheAccess)
+  -> (moving_count: U32)
+  -> (links: #[joints.Joint]): #[U32] =>
+    let c = physics.read_cache cache
+    return select fixed walk.proxies walk.velocities seconds c moving_count links
+
+pub func run_prepared_step (fixed: Static)
+  -> (links: #[joints.Joint])
+  -> (config: physics.Config)
+  -> (seconds: F32)
+  -> (source_rows: &[scene.SourceRow])
+  -> (step_bodies: scene.BodiesRead)
+  -> (step_geom: shapes.Geometry)
+  -> (cache: own physics.CacheAccess)
+  -> (results: own #[physics.Result]): (Bool, physics.CacheAccess, #[physics.Result]) =>
+    let moving_count = source_rows.length
+    let built = scene.build_source_rows (scene.empty ()) step_geom step_bodies source_rows
+    let queries = scene.together (scene.queries built) (scene.single fixed.scene)
+    let (walk_geom, walk) = physics.run_walkers_with queries source_rows (func (i: U32): scene.Rigid => physics.rigid_of_row step_bodies source_rows[i]) (func (i: U32): Maybe scene.Walker => scene.row_walker step_bodies source_rows[i]) built seconds true
+    let selected = select_for_cache fixed walk seconds cache moving_count links
+    // The solver reads only pose, body, and controller fields from these rows.
+    // Authored collider spans stay in their separate moving and fixed pools.
+    let sources: #[scene.SourceRow] = Array.with_capacity (moving_count + selected.length)
+    sources := self.extend_view source_rows
+    for sel in selected:
+      sources := self.push fixed.sources[sel]
+    let fixed_count = scene.count fixed.scene
+    let moving_proxies = built.proxies.length
+    let rows = @copy built.proxies
+    rows := self.reserve selected.length
+    for selected_at in 0..selected.length:
+      let slot = fixed.scene.slots[selected[selected_at]]
+      if slot < fixed_count:
+        let row = fixed.scene.proxies[slot]
+        row.source := moving_count + selected_at
+        rows := self.push row
+    let slots = array.fill sources.length rows.length
+    for i in 0..rows.length:
+      slots[rows[i].source] := i
+    // Queries use the original independent indexes. This private work scene only
+    // supplies the solver's source/proxy mapping and needs no rebuilt BVH.
+    let bounds: #[F32] = #[]
+    let order: #[U32] = #[]
+    let leaves: #[U32] = #[]
+    let index = spatial.access 0 bounds order leaves
+    let work = $scene.Scene {
+      geometry: built.geometry, proxies: rows, index,
+      slots, source_count: sources.length
+    }
+    let mapped: #[joints.Joint] = Array.with_capacity links.length
+    for link in links:
+      link.a := remap moving_count selected self
+      link.b := remap moving_count selected self
+      mapped := self.push link
+    let expanded = physics.extend_walkers_with walk sources work true
+    let rigid_at = func (i: U32): scene.Rigid =>
+      if i < moving_count
+        then physics.rigid_of_row step_bodies sources[i]
+        else physics.rigid_of_row fixed.bodies sources[i]
+    return physics.simulate_prepared_rows queries mapped config seconds sources rigid_at work cache results walk_geom expanded moving_proxies fixed.scene.geometry
+
+pub func simulate_joints_into (fixed: Static)
+  -> (links: #[joints.Joint])
+  -> (config: physics.Config)
+  -> (seconds: F32)
+  -> (step: own physics.StepAccess): physics.StepAccess =>
+    if not (seconds > 0.0 and is_finite seconds):
+      step.results := self.truncate 0
+      return step
+    let $physics.StepAccess {
+      sources: source_rows,
+      bodies: step_bodies,
+      geometry: step_geom,
+      cache,
+      results,
+    } = step
+    let (solved, cache, results) = run_prepared_step fixed links config seconds (&source_rows[0..source_rows.length]) (scene.read_bodies step_bodies) step_geom cache results
+    return physics.swap_cache solved ($physics.StepAccess { sources: source_rows, bodies: step_bodies, geometry: step_geom, cache, results })
+
+pub func simulate_into (fixed: Static)
+  -> (config: physics.Config)
+  -> (seconds: F32)
+  -> (step: own physics.StepAccess): physics.StepAccess => return
+    simulate_joints_into fixed #[] config seconds step

@@ -18,93 +18,114 @@ import * as scene from "./scene"
 
 // `swing` is the cone half-angle and `twist_low..twist_high` the twist range
 // about the bone axis (radians); `strength` is the maximum drive torque (Nm).
-pub type Bone is data = $Bone { radius: F32, tail: Vec3, swing: F32, twist_low: F32, twist_high: F32, strength: F32 }
+pub type Bone is data = $Bone {
+  radius: F32,
+  tail: Vec3,
+  swing: F32,
+  twist_low: F32,
+  twist_high: F32,
+  strength: F32,
+}
 
 pub const no_parent: U32 = 4294967295
 
 // Tails run to the first child's origin; a leaf continues its own direction
 // from the parent (or up) for a quarter metre.
-pub func default_bones (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (radius: F32) -> (swing: F32) -> (twist_low: F32) -> (twist_high: F32) -> (strength: F32) : #[Bone] =>
-  let n = bind.length
-  let first_child = Array.create n no_parent
-  let p_len = min n parents.length
-  for c in 0 .. p_len:
-    let p = parents[c]
-    if p < n and first_child[p] == no_parent:
-      first_child[p] := c
-  return @array.generate n (func (i: U32) =>
-    let tail = $Vec3 { x: 0.0, y: 0.25, z: 0.0 }
-    let fc = first_child[i]
-    if fc != no_parent:
-      tail := bind[fc].position
-    else bind[i].position.length_squared > 0.000001:
-      tail := bind[i].position.normalized * 0.25
-    return $Bone { radius, tail, swing, twist_low, twist_high, strength })
+pub func default_bones (parents: #[U32])
+  -> (bind: #[transform.Pose3])
+  -> (radius: F32)
+  -> (swing: F32)
+  -> (twist_low: F32)
+  -> (twist_high: F32)
+  -> (strength: F32): #[Bone] =>
+    let n = bind.length
+    let first_child = Array.create n no_parent
+    let p_len = min n parents.length
+    for c in 0..p_len:
+      let p = parents[c]
+      if p < n and first_child[p] == no_parent:
+        first_child[p] := c
+    return @array.generate n (func (i: U32) =>
+      let tail = $Vec3 { x: 0.0, y: 0.25, z: 0.0 }
+      let fc = first_child[i]
+      if fc != no_parent:
+        tail := bind[fc].position
+      else bind[i].position.length_squared > 0.000001:
+        tail := bind[i].position.normalized * 0.25
+      return $Bone { radius, tail, swing, twist_low, twist_high, strength })
 
-pub func valid_bone (bone: Bone) : Bool =>
+pub func valid_bone (bone: Bone): Bool =>
   return is_finite bone.radius and bone.radius > 0.0 and math.finite3 bone.tail and bone.tail.length_squared > 0.00000001
     and is_finite bone.swing and bone.swing >= 0.0 and bone.swing <= pi
     and is_finite bone.twist_low and is_finite bone.twist_high and bone.twist_low <= bone.twist_high and bone.twist_low >= F32.neg pi and bone.twist_high <= pi
     and is_finite bone.strength and bone.strength >= 0.0
 
-pub func valid_pose (pose: transform.Pose3) : Bool =>
+pub func valid_pose (pose: transform.Pose3): Bool =>
   return math.finite3 pose.position and math.finite_quat pose.rotation
     and pose.rotation.x * pose.rotation.x + pose.rotation.y * pose.rotation.y + pose.rotation.z * pose.rotation.z + pose.rotation.w * pose.rotation.w > 0.000001
 
 // Is this skeleton (parents, bind pose, bone settings) usable?
-pub func valid (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (bones: #[Bone]) : Bool =>
+pub func valid (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (bones: #[Bone]): Bool =>
   if bind.is_empty or bones.length != bind.length or not (animation.valid_parents parents bind.length):
     return false
-  for i in 0 .. bind.length:
+  for i in 0..bind.length:
     if not (valid_pose bind[i] and valid_bone bones[i]):
       return false
   return true
 
 // Bone-frame world rotations, parents first.
-pub func world_rotations (parents: #[U32]) -> (local: #[transform.Pose3]) : #[math.Quat] =>
+pub func world_rotations (parents: #[U32]) -> (local: #[transform.Pose3]): #[math.Quat] =>
   let result = Array.create local.length math.identity_quat
-  for i in 0 .. local.length:
+  for i in 0..local.length:
     let q = math.Quat.normalized local[i].rotation
     if parents[i] != no_parent:
       q := result[parents[i]] * q
     result[i] := q
   return result
-pub func world_positions (parents: #[U32]) -> (local: #[transform.Pose3]) -> (rotations: #[math.Quat]) : #[Vec3] =>
-  let result = Array.create local.length math.zero3
-  for i in 0 .. local.length:
-    let p = local[i].position
-    if parents[i] != no_parent:
-      p := result[parents[i]] + math.Quat.rotate rotations[parents[i]] p
-    result[i] := p
-  return result
+
+pub func world_positions (parents: #[U32])
+  -> (local: #[transform.Pose3])
+  -> (rotations: #[math.Quat]): #[Vec3] =>
+    let result = Array.create local.length math.zero3
+    for i in 0..local.length:
+      let p = local[i].position
+      if parents[i] != no_parent:
+        p := result[parents[i]] + math.Quat.rotate rotations[parents[i]] p
+      result[i] := p
+    return result
 
 // A body frame is the bone frame turned so the capsule's up axis follows the tail.
-pub func alignment (bone: Bone) : math.Quat => math.Quat.from_to math.up bone.tail.normalized
+pub func alignment (bone: Bone): math.Quat => math.Quat.from_to math.up bone.tail.normalized
 
 // Dynamic capsule bodies at the bind pose placed by `root`'s world pose (the
 // local pose of a root bone is its world pose).
-pub func bodies (id_base: U32) -> (layer: U32) -> (mask: U32) -> (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (bones: #[Bone]) : #[scene.Source] =>
-  if bind.is_empty or id_base > 4294967295 - (bind.length - 1) or not (valid parents bind bones):
-    return #[]
-  let rotations = world_rotations parents bind
-  let positions = world_positions parents bind rotations
-  return @array.generate bind.length (func (i: U32) =>
-    let bone = bones[i]
-    let center = positions[i] + math.Quat.rotate rotations[i] (bone.tail * 0.5)
-    let source = scene.dynamic (scene.capsule (id_base + i) center bone.radius (bone.tail.length + 2.0 * bone.radius))
-    source.rotation := rotations[i] * alignment bone
-    if let $Just c = source.collider:
-      c.layer := layer
-      c.mask := mask
-      source.collider := $Just c
-    if let $Just body = source.rigid:
-      body.angular_damping := 0.3
-      body.linear_damping := 0.05
-      source.rigid := $Just body
-    return source)
+pub func bodies (id_base: U32)
+  -> (layer: U32)
+  -> (mask: U32)
+  -> (parents: #[U32])
+  -> (bind: #[transform.Pose3])
+  -> (bones: #[Bone]): #[scene.Source] =>
+    if bind.is_empty or id_base > 4294967295 - (bind.length - 1) or not (valid parents bind bones):
+      return #[]
+    let rotations = world_rotations parents bind
+    let positions = world_positions parents bind rotations
+    return @array.generate bind.length (func (i: U32) =>
+      let bone = bones[i]
+      let center = positions[i] + math.Quat.rotate rotations[i] (bone.tail * 0.5)
+      let source = scene.dynamic (scene.capsule (id_base + i) center bone.radius (bone.tail.length + 2.0 * bone.radius))
+      source.rotation := rotations[i] * alignment bone
+      if let $Just c = source.collider:
+        c.layer := layer
+        c.mask := mask
+        source.collider := $Just c
+      if let $Just body = source.rigid:
+        body.angular_damping := 0.3
+        body.linear_damping := 0.05
+        source.rigid := $Just body
+      return source)
 
 // The body made immovable (a pinned root, or any bone the caller animates).
-pub func pinned (source: scene.Source) : scene.Source =>
+pub func pinned (source: scene.Source): scene.Source =>
   if let $Just body = source.rigid:
     body.kind := $scene.Static
     source.rigid := $Just body
@@ -112,69 +133,89 @@ pub func pinned (source: scene.Source) : scene.Source =>
 
 // One cone-twist joint per non-root bone, in bone order, between the parent's
 // and the bone's body slots (`first + bone`).
-pub func joint_list (first: U32) -> (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (bones: #[Bone]) : #[joints.Joint] =>
-  if bind.is_empty or first > 4294967295 - (bind.length - 1) or not (valid parents bind bones):
-    return #[]
-  let rotations = world_rotations parents bind
-  let positions = world_positions parents bind rotations
-  let frames = @array.generate bind.length (func (i: U32) => rotations[i] * alignment bones[i])
-  let body_centers = @array.generate bind.length (func (i: U32) => positions[i] + math.Quat.rotate rotations[i] (bones[i].tail * 0.5))
-  let found: #[joints.Joint] = #[]
-  for i in 0 .. bind.length:
-    let p = parents[i]
-    if p != no_parent:
-      let conj_p = math.Quat.conjugate frames[p]
-      let conj_i = math.Quat.conjugate frames[i]
-      let anchor_a = math.Quat.rotate conj_p (positions[i] - body_centers[p])
-      let anchor_b = math.Quat.rotate conj_i (positions[i] - body_centers[i])
-      let rest = conj_p * frames[i]
-      let axis_a = math.Quat.rotate rest math.up
-      let j = joints.cone_twist (first + p) (first + i) anchor_a anchor_b axis_a math.up bones[i].swing bones[i].twist_low bones[i].twist_high
-      j.rest := math.Quat.normalized rest
-      found := self.push (j)
-  return found
+pub func joint_list (first: U32)
+  -> (parents: #[U32])
+  -> (bind: #[transform.Pose3])
+  -> (bones: #[Bone]): #[joints.Joint] =>
+    if bind.is_empty or first > 4294967295 - (bind.length - 1) or not (valid parents bind bones):
+      return #[]
+    let rotations = world_rotations parents bind
+    let positions = world_positions parents bind rotations
+    let frames = @array.generate bind.length (func (i: U32) => rotations[i] * alignment bones[i])
+    let body_centers = @array.generate bind.length (func (i: U32) => positions[i] + math.Quat.rotate rotations[i] (bones[i].tail * 0.5))
+    let found: #[joints.Joint] = #[]
+    for i in 0..bind.length:
+      let p = parents[i]
+      if p != no_parent:
+        let conj_p = math.Quat.conjugate frames[p]
+        let conj_i = math.Quat.conjugate frames[i]
+        let anchor_a = math.Quat.rotate conj_p (positions[i] - body_centers[p])
+        let anchor_b = math.Quat.rotate conj_i (positions[i] - body_centers[i])
+        let rest = conj_p * frames[i]
+        let axis_a = math.Quat.rotate rest math.up
+        let j = joints.cone_twist (first + p) (first + i) anchor_a anchor_b axis_a math.up bones[i].swing bones[i].twist_low bones[i].twist_high
+        j.rest := math.Quat.normalized rest
+        found := self.push j
+    return found
 
 // The same joints driven toward an animated local pose. `strength` scales each
 // bone's own torque (zero relaxes the ragdoll; one is full); `hertz` and `zeta`
 // shape the spring. Root position/orientation stay the caller's concern.
-pub func powered (parents: #[U32]) -> (bones: #[Bone]) -> (animated: #[transform.Pose3]) -> (strength: F32) -> (hertz: F32) -> (zeta: F32) -> (links: own #[joints.Joint]) : #[joints.Joint] =>
-  if links.is_empty:
-    return links
-  if not (is_finite strength and is_finite hertz and hertz > 0.0 and is_finite zeta and zeta >= 0.0):
-    return links
-  if bones.length != animated.length or not (animation.valid_parents parents animated.length) or links.length > animated.length:
-    return links
-  for i in 0 .. animated.length:
-    if not (valid_pose animated[i] and valid_bone bones[i]):
+pub func powered (parents: #[U32])
+  -> (bones: #[Bone])
+  -> (animated: #[transform.Pose3])
+  -> (strength: F32)
+  -> (hertz: F32)
+  -> (zeta: F32)
+  -> (links: own #[joints.Joint]): #[joints.Joint] =>
+    if links.is_empty:
       return links
-  let rotations = world_rotations parents animated
-  let frames = @array.generate animated.length (func (i: U32) => rotations[i] * alignment bones[i])
-  let k = 0
-  let s_pos = max 0.0 strength
-  for i in 0 .. animated.length:
-    let p = parents[i]
-    if p != no_parent and k < links.length:
-      let target = math.Quat.normalized (math.Quat.conjugate frames[p] * frames[i])
-      links[k] := joints.pose_drive links[k] target (bones[i].strength * s_pos) hertz zeta
-      k := self + 1
-  return links
+    if not (is_finite strength and is_finite hertz and hertz > 0.0 and is_finite zeta and zeta >= 0.0):
+      return links
+    if bones.length != animated.length or not (animation.valid_parents parents animated.length) or links.length > animated.length:
+      return links
+    for i in 0..animated.length:
+      if not (valid_pose animated[i] and valid_bone bones[i]):
+        return links
+    let rotations = world_rotations parents animated
+    let frames = @array.generate animated.length (func (i: U32) => rotations[i] * alignment bones[i])
+    let k = 0
+    let s_pos = max 0.0 strength
+    for i in 0..animated.length:
+      let p = parents[i]
+      if p != no_parent and k < links.length:
+        let target = math.Quat.normalized (math.Quat.conjugate frames[p] * frames[i])
+        links[k] := joints.pose_drive links[k] target (bones[i].strength * s_pos) hertz zeta
+        k := self + 1
+    return links
 
 // Animation-local poses read back from simulated bodies at `first + bone`:
 // rotations come from the bodies, bone origins keep the bind pose's lengths
 // (the root takes the simulated world position), scales stay as bound.
-pub func pose (first: U32) -> (parents: #[U32]) -> (bind: #[transform.Pose3]) -> (bones: #[Bone]) -> (sources: #[scene.Source]) : #[transform.Pose3] =>
-  if not (valid parents bind bones) or first > sources.length or bind.length > sources.length - first:
-    return @array.generate bind.length (func (i: U32) => bind[i])
-  let world = @array.generate bind.length (func (i: U32) =>
-    sources[first + i].rotation * math.Quat.conjugate (alignment bones[i]))
-  return @array.generate bind.length (func (i: U32) =>
-    let p = parents[i]
-    if p == no_parent:
-      let origin = sources[first + i].position - math.Quat.rotate world[i] (bones[i].tail * 0.5)
-      return $transform.Pose3 { position: origin, rotation: math.Quat.normalized world[i], scale: bind[i].scale }
-    return $transform.Pose3 { position: bind[i].position, rotation: math.Quat.normalized (math.Quat.conjugate world[p] * world[i]), scale: bind[i].scale })
+pub func pose (first: U32)
+  -> (parents: #[U32])
+  -> (bind: #[transform.Pose3])
+  -> (bones: #[Bone])
+  -> (sources: #[scene.Source]): #[transform.Pose3] =>
+    if not (valid parents bind bones) or first > sources.length or bind.length > sources.length - first:
+      return @array.generate bind.length (func (i: U32) => bind[i])
+    let world = @array.generate bind.length (func (i: U32) =>
+      sources[first + i].rotation * math.Quat.conjugate (alignment bones[i]))
+    return @array.generate bind.length (func (i: U32) =>
+      let p = parents[i]
+      if p == no_parent:
+        let origin = sources[first + i].position - math.Quat.rotate world[i] (bones[i].tail * 0.5)
+        return $transform.Pose3 {
+          position: origin,
+          rotation: math.Quat.normalized world[i],
+          scale: bind[i].scale,
+        }
+      return $transform.Pose3 { position: bind[i].position, rotation: math.Quat.normalized (math.Quat.conjugate world[p] * world[i]), scale: bind[i].scale })
 
 // Blend an animated pose toward the simulated one: weight 0 is animation,
 // weight 1 simulation; `mask` scales it per bone (missing bones use 1).
-pub func blend (animated: #[transform.Pose3]) -> (simulated: #[transform.Pose3]) -> (weight: F32) -> (mask: #[F32]) : #[transform.Pose3] =>
-  return animation.blend animated simulated weight mask
+pub func blend (animated: #[transform.Pose3])
+  -> (simulated: #[transform.Pose3])
+  -> (weight: F32)
+  -> (mask: #[F32]): #[transform.Pose3] =>
+    return animation.blend animated simulated weight mask

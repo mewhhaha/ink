@@ -50,10 +50,10 @@ pub type Runner is data = $Runner {
 
 pub const no_node: U32 = 4294967295
 
-pub func start (entry_node: U32) : Runner =>
+pub func start (entry_node: U32): Runner =>
   return $Runner { current: entry_node, finished: false, steps: 0 }
 
-pub func eval_condition (cond: Condition) -> (vars: #[F32]) : Bool =>
+pub func eval_condition (cond: Condition) -> (vars: #[F32]): Bool =>
   let v = if cond.var_id < vars.length then vars[cond.var_id] else 0.0
   return case cond.op of
     $HasFlag => v != 0.0
@@ -65,120 +65,145 @@ pub func eval_condition (cond: Condition) -> (vars: #[F32]) : Bool =>
     $Lt => v < cond.value
     $Le => v <= cond.value
 
-func span_ok (start_idx: U32) -> (count: U32) -> (len: U32) : Bool =>
+func span_ok (start_idx: U32) -> (count: U32) -> (len: U32): Bool =>
   return start_idx <= len and count <= len - start_idx
 
-func target_valid (graph: Graph) -> (target: U32) : Bool =>
+func target_valid (graph: Graph) -> (target: U32): Bool =>
   return target == no_node or target < graph.nodes.length
 
-pub func all_conditions (conditions: #[Condition]) -> (start_idx: U32) -> (count: U32) -> (vars: #[F32]) : Bool =>
-  if not (span_ok start_idx count conditions.length):
-    return false
-  for i in 0 .. count:
-    if not (eval_condition conditions[start_idx + i] vars):
+pub func all_conditions (conditions: #[Condition])
+  -> (start_idx: U32)
+  -> (count: U32)
+  -> (vars: #[F32]): Bool =>
+    if not (span_ok start_idx count conditions.length):
       return false
-  return true
+    for i in 0..count:
+      if not (eval_condition conditions[start_idx + i] vars):
+        return false
+    return true
 
 // Returns indices (relative to node's choice_start) of choices whose target is
 // valid (`no_node` or in-bounds), whose conditions pass, and (when `once`) not visited.
-pub func available_choices (graph: Graph) -> (node_id: U32) -> (vars: #[F32]) -> (visited: #[Bool]) : #[U32] =>
-  let out: #[U32] = #[]
-  if node_id >= graph.nodes.length:
+pub func available_choices (graph: Graph)
+  -> (node_id: U32)
+  -> (vars: #[F32])
+  -> (visited: #[Bool]): #[U32] =>
+    let out: #[U32] = #[]
+    if node_id >= graph.nodes.length:
+      return out
+    let node = graph.nodes[node_id]
+    if not (span_ok node.choice_start node.choice_count graph.choices.length):
+      return out
+    for i in 0..node.choice_count:
+      let ch = graph.choices[node.choice_start + i]
+      let valid_t = target_valid graph ch.next
+      let seen = ch.once and ch.next < visited.length and visited[ch.next]
+      if valid_t and not seen and all_conditions graph.conditions ch.cond_start ch.cond_count vars:
+        out := self.push i
     return out
-  let node = graph.nodes[node_id]
-  if not (span_ok node.choice_start node.choice_count graph.choices.length):
-    return out
-  for i in 0 .. node.choice_count:
-    let ch = graph.choices[node.choice_start + i]
-    let valid_t = target_valid graph ch.next
-    let seen = ch.once and ch.next < visited.length and visited[ch.next]
-    if valid_t and not seen and all_conditions graph.conditions ch.cond_start ch.cond_count vars:
-      out := self.push i
-  return out
 
 // Resolve consecutive logic nodes ($Branch, $SetVar) until stopping on a
 // player-visible node ($Line, $ChoiceNode) or $End. Bounded by `max_hops` to
 // prevent infinite loops in cyclic authoring graphs; exhausting `max_hops` on
 // a logic cycle marks the runner finished so callers never stall on logic nodes.
-pub func settle (graph: Graph) -> (max_hops: U32) -> (runner: Runner) -> (vars: own #[F32]) -> (visited: own #[Bool]) : (Runner, #[F32], #[Bool]) =>
-  let cur = runner.current
-  let fin = runner.finished
-  let steps = runner.steps
-  let stopped = false
-  let hop_limit = min 4096 max_hops
-  for hops in 0 .. (hop_limit + 1):
-    if fin or cur >= graph.nodes.length:
+pub func settle (graph: Graph)
+  -> (max_hops: U32)
+  -> (runner: Runner)
+  -> (vars: own #[F32])
+  -> (visited: own #[Bool]): (Runner, #[F32], #[Bool]) =>
+    let cur = runner.current
+    let fin = runner.finished
+    let steps = runner.steps
+    let stopped = false
+    let hop_limit = min 4096 max_hops
+    for hops in 0..(hop_limit + 1):
+      if fin or cur >= graph.nodes.length:
+        fin := true
+        stopped := true
+        break
+      let node = graph.nodes[cur]
+      let is_logic = case node.kind of
+        $Branch => true
+        $SetVar => true
+        _ => false
+      if is_logic and hops >= hop_limit:
+        break
+      if cur < visited.length:
+        visited[cur] := true
+      let (cont, next_cur, next_fin, next_steps) = case node.kind of
+        $End => (false, cur, true, steps)
+        $Line => (false, cur, fin, steps)
+        $ChoiceNode => (false, cur, fin, steps)
+        $Branch => do:
+          let ok = all_conditions graph.conditions node.cond_start node.cond_count vars
+          let nxt = if ok then node.next else node.alt_next
+          break (true, nxt, nxt == no_node, steps + 1)
+        $SetVar => do:
+          if node.var_id < vars.length and is_finite node.var_value:
+            vars[node.var_id] := node.var_value
+          break (true, node.next, node.next == no_node, steps + 1)
+      cur := next_cur
+      fin := next_fin
+      steps := next_steps
+      if not cont:
+        stopped := true
+        break
+    if not stopped:
+      // Logic-only cycle exhausted hop budget: terminate cleanly with sentinel node.
+      cur := no_node
       fin := true
-      stopped := true
-      break
-    let node = graph.nodes[cur]
-    let is_logic = case node.kind of
-      $Branch => true
-      $SetVar => true
-      _ => false
-    if is_logic and hops >= hop_limit:
-      break
-    if cur < visited.length:
-      visited[cur] := true
-    let (cont, next_cur, next_fin, next_steps) = case node.kind of
-      $End => (false, cur, true, steps)
-      $Line => (false, cur, fin, steps)
-      $ChoiceNode => (false, cur, fin, steps)
-      $Branch => do:
-        let ok = all_conditions graph.conditions node.cond_start node.cond_count vars
-        let nxt = if ok then node.next else node.alt_next
-        break (true, nxt, nxt == no_node, steps + 1)
-      $SetVar => do:
-        if node.var_id < vars.length and is_finite node.var_value:
-          vars[node.var_id] := node.var_value
-        break (true, node.next, node.next == no_node, steps + 1)
-    cur := next_cur
-    fin := next_fin
-    steps := next_steps
-    if not cont:
-      stopped := true
-      break
-  if not stopped:
-    // Logic-only cycle exhausted hop budget: terminate cleanly with sentinel node.
-    cur := no_node
-    fin := true
-  return ($Runner { current: cur, finished: fin, steps }, vars, visited)
+    return ($Runner { current: cur, finished: fin, steps }, vars, visited)
 
 // Advance from a $Line node to its next node, then settle logic nodes.
-pub func advance (graph: Graph) -> (runner: Runner) -> (vars: own #[F32]) -> (visited: own #[Bool]) : (Runner, #[F32], #[Bool]) =>
-  if runner.finished or runner.current >= graph.nodes.length:
-    return ($Runner { current: runner.current, finished: true, steps: runner.steps }, vars, visited)
-  let node = graph.nodes[runner.current]
-  let is_line = case node.kind of
-    $Line => true
-    _ => false
-  if not is_line:
-    return settle graph 32 runner vars visited
-  if runner.current < visited.length:
-    visited[runner.current] := true
-  let next_runner = $Runner { current: node.next, finished: node.next == no_node, steps: runner.steps + 1 }
-  return settle graph 32 next_runner vars visited
+pub func advance (graph: Graph)
+  -> (runner: Runner)
+  -> (vars: own #[F32])
+  -> (visited: own #[Bool]): (Runner, #[F32], #[Bool]) =>
+    if runner.finished or runner.current >= graph.nodes.length:
+      return ($Runner { current: runner.current, finished: true, steps: runner.steps }, vars, visited)
+    let node = graph.nodes[runner.current]
+    let is_line = case node.kind of
+      $Line => true
+      _ => false
+    if not is_line:
+      return settle graph 32 runner vars visited
+    if runner.current < visited.length:
+      visited[runner.current] := true
+    let next_runner = $Runner {
+      current: node.next,
+      finished: node.next == no_node,
+      steps: runner.steps + 1,
+    }
+    return settle graph 32 next_runner vars visited
 
 // Select relative choice `choice_offset` on a $ChoiceNode, verifying bounds, target, and guards.
-pub func choose (graph: Graph) -> (choice_offset: U32) -> (runner: Runner) -> (vars: own #[F32]) -> (visited: own #[Bool]) : (Bool, Runner, #[F32], #[Bool]) =>
-  if runner.finished or runner.current >= graph.nodes.length:
-    return (false, runner, vars, visited)
-  let node = graph.nodes[runner.current]
-  let is_choice = case node.kind of
-    $ChoiceNode => true
-    _ => false
-  if not is_choice or not (span_ok node.choice_start node.choice_count graph.choices.length) or choice_offset >= node.choice_count:
-    return (false, runner, vars, visited)
-  let idx = node.choice_start + choice_offset
-  let ch = graph.choices[idx]
-  if not (target_valid graph ch.next):
-    return (false, runner, vars, visited)
-  if ch.once and ch.next < visited.length and visited[ch.next]:
-    return (false, runner, vars, visited)
-  if not (all_conditions graph.conditions ch.cond_start ch.cond_count vars):
-    return (false, runner, vars, visited)
-  if runner.current < visited.length:
-    visited[runner.current] := true
-  let next_runner = $Runner { current: ch.next, finished: ch.next == no_node, steps: runner.steps + 1 }
-  let (settled, next_vars, next_visited) = settle graph 32 next_runner vars visited
-  return (true, settled, next_vars, next_visited)
+pub func choose (graph: Graph)
+  -> (choice_offset: U32)
+  -> (runner: Runner)
+  -> (vars: own #[F32])
+  -> (visited: own #[Bool]): (Bool, Runner, #[F32], #[Bool]) =>
+    if runner.finished or runner.current >= graph.nodes.length:
+      return (false, runner, vars, visited)
+    let node = graph.nodes[runner.current]
+    let is_choice = case node.kind of
+      $ChoiceNode => true
+      _ => false
+    if not is_choice or not (span_ok node.choice_start node.choice_count graph.choices.length) or choice_offset >= node.choice_count:
+      return (false, runner, vars, visited)
+    let idx = node.choice_start + choice_offset
+    let ch = graph.choices[idx]
+    if not (target_valid graph ch.next):
+      return (false, runner, vars, visited)
+    if ch.once and ch.next < visited.length and visited[ch.next]:
+      return (false, runner, vars, visited)
+    if not (all_conditions graph.conditions ch.cond_start ch.cond_count vars):
+      return (false, runner, vars, visited)
+    if runner.current < visited.length:
+      visited[runner.current] := true
+    let next_runner = $Runner {
+      current: ch.next,
+      finished: ch.next == no_node,
+      steps: runner.steps + 1,
+    }
+    let (settled, next_vars, next_visited) = settle graph 32 next_runner vars visited
+    return (true, settled, next_vars, next_visited)

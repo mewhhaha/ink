@@ -172,7 +172,12 @@ pub fn shapes(source: &str) -> Result<BTreeMap<String, Shape>> {
             }
             ensure!(nest == 0, "Unbalanced data declaration {name}");
             let mut constructors = Vec::new();
-            for arm in split(&t[first..i], "|")? {
+            let arms = if first < i && t[first].text == "|" {
+                &t[first + 1..i]
+            } else {
+                &t[first..i]
+            };
+            for arm in split(arms, "|")? {
                 ensure!(
                     arm.len() >= 2 && arm[0].text == "$" && local(arm[1].text),
                     "Unsupported constructor in {name}"

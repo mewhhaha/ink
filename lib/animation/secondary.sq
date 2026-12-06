@@ -29,7 +29,7 @@ pub type Node is data = $Node {
   radius: F32,
 }
 
-func push_collider (point: Vec3) -> (node_radius: F32) -> (collider: Collider) : Vec3 =>
+func push_collider (point: Vec3) -> (node_radius: F32) -> (collider: Collider): Vec3 =>
   return case collider of
     $Sphere { center, radius } => do:
       let min_d = max 0.0 radius + max 0.0 node_radius
@@ -56,7 +56,7 @@ func push_collider (point: Vec3) -> (node_radius: F32) -> (collider: Collider) :
 
 // Initialize a chain from rest world positions (root at index 0) and optional
 // per-node collision radii (empty defaults every radius to 0).
-pub func init (positions: #[Vec3]) -> (radii: #[F32]) : Maybe #[Node] =>
+pub func init (positions: #[Vec3]) -> (radii: #[F32]): Maybe #[Node] =>
   let count = positions.length
   if count < 2 or (not radii.is_empty and radii.length != count):
     return $Nothing
@@ -67,7 +67,7 @@ pub func init (positions: #[Vec3]) -> (radii: #[F32]) : Maybe #[Node] =>
     if not (is_finite r) or r < 0.0:
       return $Nothing
   let out = Array.create count ($Node { position: math.zero3, previous: math.zero3, length: 0.0, radius: 0.0 })
-  for i in 0 .. count:
+  for i in 0..count:
     let seg_len = if i == 0 then 0.0 else vector.Vec3.length (positions[i] - positions[i - 1])
     let rad = if i < radii.length then radii[i] else 0.0
     out[i] := $Node { position: positions[i], previous: positions[i], length: seg_len, radius: rad }
@@ -75,75 +75,98 @@ pub func init (positions: #[Vec3]) -> (radii: #[F32]) : Maybe #[Node] =>
 
 // Advance a secondary bone chain by `dt` seconds. `rest_directions` holds unit
 // rest bone directions in root-local space (one per bone segment: `count - 1`).
-pub func step (params: Params) -> (dt: F32) -> (root_position: Vec3) -> (root_rotation: math.Quat) -> (rest_directions: #[Vec3]) -> (colliders: #[Collider]) -> (nodes: own #[Node]) : (Bool, #[Node]) =>
-  let count = nodes.length
-  if count < 2 or rest_directions.length != count - 1:
-    return (false, nodes)
-  if not (is_finite dt and dt >= 0.0 and is_finite params.stiffness and is_finite params.damping and is_finite params.max_angle):
-    return (false, nodes)
-  if not (math.finite3 params.gravity and math.finite3 params.wind and math.finite3 root_position and math.finite_quat root_rotation):
-    return (false, nodes)
-  for d in rest_directions:
-    if not (math.finite3 d):
+pub func step (params: Params)
+  -> (dt: F32)
+  -> (root_position: Vec3)
+  -> (root_rotation: math.Quat)
+  -> (rest_directions: #[Vec3])
+  -> (colliders: #[Collider])
+  -> (nodes: own #[Node]): (Bool, #[Node]) =>
+    let count = nodes.length
+    if count < 2 or rest_directions.length != count - 1:
       return (false, nodes)
-  for n in nodes:
-    if not (math.finite3 n.position and math.finite3 n.previous and is_finite n.length and n.length >= 0.0 and is_finite n.radius and n.radius >= 0.0):
+    if not (is_finite dt and dt >= 0.0 and is_finite params.stiffness and is_finite params.damping and is_finite params.max_angle):
       return (false, nodes)
-  for c in colliders:
-    let ok = case c of
-      $Sphere { center, radius } => math.finite3 center and is_finite radius
-      $Capsule { a, b, radius } => math.finite3 a and math.finite3 b and is_finite radius
-    if not ok:
+    if not (math.finite3 params.gravity and math.finite3 params.wind and math.finite3 root_position and math.finite_quat root_rotation):
       return (false, nodes)
-  let dt2 = dt * dt
-  let accel = (params.gravity + params.wind) * dt2
-  if dt > 0.0 and not (is_finite dt2 and math.finite3 accel):
-    return (false, nodes)
-  let rot = math.Quat.normalized root_rotation
-  let root_node = nodes[0]
-  nodes[0] := $Node { position: root_position, previous: root_position, length: root_node.length, radius: root_node.radius }
-  if dt == 0.0:
+    for d in rest_directions:
+      if not (math.finite3 d):
+        return (false, nodes)
+    for n in nodes:
+      if not (math.finite3 n.position and math.finite3 n.previous and is_finite n.length and n.length >= 0.0 and is_finite n.radius and n.radius >= 0.0):
+        return (false, nodes)
+    for c in colliders:
+      let ok = case c of
+        $Sphere { center, radius } => math.finite3 center and is_finite radius
+        $Capsule { a, b, radius } => math.finite3 a and math.finite3 b and is_finite radius
+      if not ok:
+        return (false, nodes)
+    let dt2 = dt * dt
+    let accel = (params.gravity + params.wind) * dt2
+    if dt > 0.0 and not (is_finite dt2 and math.finite3 accel):
+      return (false, nodes)
+    let rot = math.Quat.normalized root_rotation
+    let root_node = nodes[0]
+    nodes[0] := $Node {
+      position: root_position,
+      previous: root_position,
+      length: root_node.length,
+      radius: root_node.radius,
+    }
+    if dt == 0.0:
+      return (true, nodes)
+    let damp = clamp 0.0 1.0 (1.0 - clamp 0.0 1.0 params.damping)
+    let stiff = clamp 0.0 1.0 (max 0.0 params.stiffness * dt2)
+    // Verlet integration + spring pull toward the animated rest pose.
+    let rest_pos = root_position
+    for i in 1..count:
+      let n = nodes[i]
+      let target_dir = math.unit_or (math.Quat.rotate rot rest_directions[i - 1]) math.up
+      rest_pos := self + target_dir * n.length
+      let vel = (n.position - n.previous) * damp
+      let next_p = n.position + vel + accel + (rest_pos - n.position) * stiff
+      nodes[i] := $Node {
+        position: next_p,
+        previous: n.position,
+        length: n.length,
+        radius: n.radius,
+      }
+    let iters = min 256 (max 1 params.iterations)
+    for 0..iters:
+      let parent_dir = math.unit_or (math.Quat.rotate rot rest_directions[0]) math.up
+      for i in 1..count:
+        let prev_n = nodes[i - 1]
+        let curr_n = nodes[i]
+        let rest_dir = math.unit_or (math.Quat.rotate rot rest_directions[i - 1]) parent_dir
+        let raw_dir = math.unit_or (curr_n.position - prev_n.position) rest_dir
+        let clamped_dir = math.clamp_cone raw_dir rest_dir params.max_angle
+        let projected = prev_n.position + clamped_dir * curr_n.length
+        for c in colliders:
+          projected := push_collider self curr_n.radius c
+        // Re-enforce exact segment length after collision push-out.
+        let final_dir = math.unit_or (projected - prev_n.position) clamped_dir
+        let final_pos = prev_n.position + final_dir * curr_n.length
+        nodes[i] := $Node {
+          position: final_pos,
+          previous: curr_n.previous,
+          length: curr_n.length,
+          radius: curr_n.radius,
+        }
+        parent_dir := final_dir
     return (true, nodes)
-  let damp = clamp 0.0 1.0 (1.0 - clamp 0.0 1.0 params.damping)
-  let stiff = clamp 0.0 1.0 (max 0.0 params.stiffness * dt2)
-  // Verlet integration + spring pull toward the animated rest pose.
-  let rest_pos = root_position
-  for i in 1 .. count:
-    let n = nodes[i]
-    let target_dir = math.unit_or (math.Quat.rotate rot rest_directions[i - 1]) math.up
-    rest_pos := self + target_dir * n.length
-    let vel = (n.position - n.previous) * damp
-    let next_p = n.position + vel + accel + (rest_pos - n.position) * stiff
-    nodes[i] := $Node { position: next_p, previous: n.position, length: n.length, radius: n.radius }
-  let iters = min 256 (max 1 params.iterations)
-  for 0 .. iters:
-    let parent_dir = math.unit_or (math.Quat.rotate rot rest_directions[0]) math.up
-    for i in 1 .. count:
-      let prev_n = nodes[i - 1]
-      let curr_n = nodes[i]
-      let rest_dir = math.unit_or (math.Quat.rotate rot rest_directions[i - 1]) parent_dir
-      let raw_dir = math.unit_or (curr_n.position - prev_n.position) rest_dir
-      let clamped_dir = math.clamp_cone raw_dir rest_dir params.max_angle
-      let projected = prev_n.position + clamped_dir * curr_n.length
-      for c in colliders:
-        projected := push_collider self curr_n.radius c
-      // Re-enforce exact segment length after collision push-out.
-      let final_dir = math.unit_or (projected - prev_n.position) clamped_dir
-      let final_pos = prev_n.position + final_dir * curr_n.length
-      nodes[i] := $Node { position: final_pos, previous: curr_n.previous, length: curr_n.length, radius: curr_n.radius }
-      parent_dir := final_dir
-  return (true, nodes)
 
 // Derive world bone rotations for each segment from simulated `nodes` and
 // root-local `rest_directions`.
-pub func rotations (nodes: #[Node]) -> (rest_directions: #[Vec3]) -> (root_rotation: math.Quat) : #[math.Quat] =>
-  let count = nodes.length
-  if count < 2 or rest_directions.length != count - 1:
-    return #[]
-  let rot = math.Quat.normalized root_rotation
-  let out = Array.create (count - 1) rot
-  for i in 0 .. (count - 1):
-    let base_dir = math.unit_or (math.Quat.rotate rot rest_directions[i]) math.up
-    let sim_dir = math.unit_or (nodes[i + 1].position - nodes[i].position) base_dir
-    out[i] := math.Quat.normalized (math.Quat.from_to base_dir sim_dir * rot)
-  return out
+pub func rotations (nodes: #[Node])
+  -> (rest_directions: #[Vec3])
+  -> (root_rotation: math.Quat): #[math.Quat] =>
+    let count = nodes.length
+    if count < 2 or rest_directions.length != count - 1:
+      return #[]
+    let rot = math.Quat.normalized root_rotation
+    let out = Array.create (count - 1) rot
+    for i in 0..(count - 1):
+      let base_dir = math.unit_or (math.Quat.rotate rot rest_directions[i]) math.up
+      let sim_dir = math.unit_or (nodes[i + 1].position - nodes[i].position) base_dir
+      out[i] := math.Quat.normalized (math.Quat.from_to base_dir sim_dir * rot)
+    return out
