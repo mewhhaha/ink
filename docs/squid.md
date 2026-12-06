@@ -82,8 +82,11 @@ array cannot go to an `own` parameter: declare it inside the closure. A `func`
 value defined inside another function may `return` early from its own body, so
 BVH visitors written as local closures (`mesh.ray_hit`) can use ordinary
 control flow. `@spark` marks an array comprehension for SIMD vectorization.
-`else if` is only valid in expression position — in indented statement blocks
-nest `if` inside an `else:` block. In `for ever:` loops (such as `pen/program.run`),
+Indented statement blocks support `else cond:`, `else if cond:`, and
+`else let pat = expr:` chains, labeled loops (`for[name]`, `break[name]`,
+`continue[name]`), and `do try:` early-return propagation (`use ident <- expr`
+takes a plain identifier on the LHS; destructure tuples with `let (a, b) = p`
+on the following line). In `for ever:` loops (such as `pen/program.run`),
 a boxed loop-carried `Access` record (> 16 words) only releases per-frame temporary
 allocations when every 4-byte word in the carried record stays unchanged (or below
 the loop's `owner_mark`/`stack_mark`). Keep mutable scalar/float/hash world state
@@ -209,7 +212,21 @@ freshly built `#[T]` are not scalarized away and can inhibit stack/escape
 optimizations in hot builders. Hoist mutable fixed-size `#[N; T]` scratch
 arrays outside large `for` loops and overwrite their lanes in place rather than
 constructing fresh `#[...]` literals per iteration (which allocates against the
-bounded invocation stack and can trap in `runtime.open_array`).
+bounded invocation stack and can trap in `runtime.open_array`). Prefer prelude
+`a.checked_add b`, `a.checked_mul b`, `xs.has_slice start len`, and
+`xs.try_slice start len` over hand-written `4294967295` division/subtraction
+bounds checks; view provenance now propagates cleanly through `Maybe` (e.g.
+`graph.bind`). Mark rare rehash/rebuild/promotion helpers `@[cold]` so they
+stay out of hot callers (`lib/map.sq`, `lib/ecs.sq`). `$"..."` templates adapt
+to `Text` (`#[U32]`) cleanly for UI labels (`ui.short`, `sketch.format_percent`),
+but currently route through an intermediate UTF-8 `#[U8]` buffer via
+`Display.append_utf8`, so tight per-word/per-frame `#[U32]` formatters
+(`ui.digits`, `sketch.format_f32_2`) should push `U32` codepoints directly to
+avoid extra bump-heap allocation. For internal unordered `U32 -> U32` lookup
+tables where insertion order is unneeded, `std/map.U32Map` avoids `Entry`/`Maybe`
+boxing (`lib/schedule.sq`, ~22% faster); conversely, `std/sort.sort_stable_by`
+dispatches a 3-way `I32` comparator through a non-inlined function (~2.2–2.5x
+slower than Ink's specialized `ink/sort` on F32/closure sorts).
 
 ## Math, transforms and time
 
