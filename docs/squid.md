@@ -200,6 +200,13 @@ constant array (`#[(U32, ...)]`) materializes the array on the heap on every
 evaluation. `@storage.extend dst src` also constrains an unannotated
 polymorphic `src` parameter to `#[T]`, so pass concrete `&[T]` views directly
 at the call site rather than through an unannotated forwarding helper.
+Similarly, passing the result of an unannotated callback or record field
+(`codec.encode v`) straight to a `&[T]` parameter unifies the callback's return
+type with `&[T]` rather than auto-borrowing `#[T]`; bind `let buf: #[T] = ...`
+first so auto-borrow applies cleanly. Even with `@[inline]`, functions whose
+return type exceeds `box_words` (16 words) or multi-loop helpers taking a
+freshly built `#[T]` are not scalarized away and can inhibit stack/escape
+optimizations in hot builders.
 
 ## Math, transforms and time
 

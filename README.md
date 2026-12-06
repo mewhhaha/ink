@@ -146,7 +146,7 @@ Looking for concise, high-performance usage recipes? Start with the **[Idiomatic
 | --- | --- |
 | `ink/persist`, `ink/persist/words`, `ink/codec`, `ink/lanes` | Versioned scene/state saves, exact U32 word-native framing, `#for #fields` derived codecs, and checked F32 lane codecs |
 | `ink/editor`, `ink/editor/scene`, `ink/editor/history`, `ink/scene_graph`, `ink/brush`, `ink/gizmos`, `ink/orbit`, `ink/picking`, `ink/profile` | Editable convex brushes, headless 3D scene-graph editor (picking, RGB gizmos, bounded undo/redo history, stash/restore play snapshots), orbit camera, and flame profiler |
-| `ink/pen/host`, `ink/pen/program`, `ink/pen/events`, `ink/pen/platform`, `ink/pen/services`, `ink/pen/settings`, `ink/pen/instances`, `ink/pen/retained`, `ink/pen/locale`, `ink/pen/profile`, `ink/pen/semantic`, `ink/pen/simulation` | Optional Squid adapters for Pen's generated wire bindings (`pen/`), retained instances, host services, locale, profiling, semantic observations, and native simulation requests |
+| `ink/pen/host`, `ink/pen/program`, `ink/pen/events`, `ink/pen/platform`, `ink/pen/services`, `ink/pen/settings`, `ink/pen/instances`, `ink/pen/locale`, `ink/pen/profile`, `ink/pen/semantic`, `ink/pen/simulation` | Optional Squid adapters for Pen's generated wire bindings (`pen/`), retained instances, host services, locale, profiling, semantic observations, and native simulation requests |
 
 ## Examples
 
