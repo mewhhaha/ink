@@ -903,9 +903,9 @@ extinction changed). `noise.value3 seed p` and `noise.fbm_value3 seed octaves p`
 are the 3D value noise and its fractal sum (octave i uses `seed + 101 i`, twice
 the frequency and half the strength), written so a shader can repeat them.
 `render.set_fog fog settings` writes the frame's fog (below). Squid has no
-native `exp` or `ln`: `volumetrics.exp` reduces by whole powers of two before a
-series, so it holds F32 to a few ulps where `color.exp2` alone is off by up to
-2e-6 near a half, and `volumetrics.ln` is `color.log2` scaled. A slice's
+native `exp` or `ln`: `math.exp` reduces by whole powers of two before a
+series, so it holds F32 to a few ulps where `math.exp2` alone is off by up to
+2e-6 near a half, and `math.ln` is `math.log2` scaled. A slice's
 `1 - exp(-sigma delta)` is evaluated by its series below 0.01, because the plain
 subtraction cancels (the host's shader does not, so very thin media are noisier
 there than here; below `sigma` of 1e-6 both add `source * delta`).
@@ -1338,3 +1338,18 @@ callback parameters can fail with `type_mismatch`; rewrite bounded walks
 (such as `ai/bt.tick`) iteratively over an explicit local stack array. Keep
 generated constant caches modest and build discardable
 indices at runtime when constant evaluation cannot support them.
+
+Auto-borrowing `#[T]` to `&[T]` applies at direct call sites, which lets APIs
+such as `ink/codec` (`unpack`, `LaneDecode`, `ByteDecode`, `decode_record`) and
+`arrays.replace_into` accept both owned arrays and borrowed views through a
+single `&[T]` signature. Three boundaries still require explicit annotations or
+eta-wrappers: (1) an unannotated lambda parameter passed straight to a `&[T]`
+callee is inferred as `&[T]`, so annotate `(xs: #[T])` when storing the lambda
+into a `#[T] -> R` record field; (2) passing a `&[T] -> R` function as a
+higher-order argument where `#[T] -> R` is expected requires an eta-wrapper
+`func xs => callee xs`; (3) string literals (`Text`) do not auto-borrow to
+`&[U32]`. `#run` evaluates closed flat scalar expressions and `@array.generate` /
+`@array.fill` tables; nested array literals (`#[#[U32]]`) and `@storage.push`
+are not supported inside `#run`, so pack multi-entry static lookup tables into
+flat `.rodata` `#[U32]` literals directly. `Vec2`, `Vec3`, and `Vec4` all come
+from `std/vector`.
