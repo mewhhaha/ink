@@ -18,12 +18,8 @@ pub type Section is data = $Section {key: U32, version: U32, start: U32, count: 
 pub type Writer is data = $Writer {sections: #[Section], payload: #[U32]}
 pub func writer () : Writer => $Writer {sections: #[], payload: #[]}
 pub func require valid => if valid then () else @panic "invalid word-native state"
-pub func append words -> (destination: own #[U32]) : #[U32] =>
-  let count: U32 = words.length
-  destination := @storage.reserve self count
-  for index in 0 .. count:
-    destination := @storage.push self (words.at index)
-  return destination
+pub func append (words: &[U32]) -> (destination: own #[U32]) : #[U32] =>
+  return @storage.extend destination words
 pub func find (key: U32) -> sections : Maybe Section =>
   let count: U32 = sections.length
   for index in 0 .. count:
@@ -60,7 +56,7 @@ pub func frame (marker: U32) -> (schema: U32) -> (w: Writer) -> (destination: ow
     destination := @storage.push self section.count
     destination := @storage.extend self (&payload[section.start..section.start + section.count])
   return destination
-pub func split (marker: U32) -> (schema: U32) -> words -> (sections: own #[Section]) : #[Section] =>
+pub func split (marker: U32) -> (schema: U32) -> (words: &[U32]) -> (sections: own #[Section]) : #[Section] =>
   let length: U32 = words.length
   require (length >= 3 and words.at 0 == marker and words.at 1 == schema)
   let count = words.at 2
@@ -78,11 +74,8 @@ pub func split (marker: U32) -> (schema: U32) -> words -> (sections: own #[Secti
     at := at + count
   require (at == length)
   return sections
-pub func section_words (section: Section) -> values : #[U32] =>
-  let out = @array.fill section.count 0
-  for i in 0 .. section.count:
-    out[i] := values.at (section.start + i)
-  return out
+pub func section_words (section: Section) -> (values: &[U32]) : #[U32] =>
+  return @storage.extend (@storage.with_capacity section.count) (&values[section.start..section.start + section.count])
 pub func decoded codec -> words =>
   let $Just value = codec.decode words else:
     return @panic "invalid word-native value"
@@ -108,18 +101,18 @@ pub func restore_alive sections -> words -> (alive: own ecs.Entities) -> (meta: 
   meta[1] := 0
   meta[2] := 0
   return (alive, meta, $persist.Outcome {key: 0, fate: $persist.Kept, saved: 1, version: 1})
-pub func write_resource codec -> value -> (w: own Writer) : Writer => append_section codec.key codec.version (codec.encode value) w
-pub func pair first -> second : #[U32] =>
-  let n1: U32 = first.length
-  let n2: U32 = second.length
-  let out = @array.fill (1 + n1 + n2) 0
-  out[0] := n1
-  for i in 0 .. n1:
-    out[1 + i] := first.at i
-  for i in 0 .. n2:
-    out[1 + n1 + i] := second.at i
-  return out
-pub func write_snapshotted_resource codec -> current -> previous -> (w: own Writer) : Writer => append_section codec.key codec.version (pair (codec.encode current) (codec.encode previous)) w
+pub func write_resource codec -> value -> (w: own Writer) : Writer =>
+  let encoded: #[U32] = codec.encode value
+  return append_section codec.key codec.version encoded w
+pub func pair (first: &[U32]) -> (second: &[U32]) : #[U32] =>
+  let out: #[U32] = @storage.with_capacity (1 + first.length + second.length)
+  out := @storage.push self first.length
+  out := @storage.extend self first
+  return @storage.extend out second
+pub func write_snapshotted_resource codec -> current -> previous -> (w: own Writer) : Writer =>
+  let first: #[U32] = codec.encode current
+  let second: #[U32] = codec.encode previous
+  return append_section codec.key codec.version (pair first second) w
 pub func restore_resource codec -> initial -> (own owner) -> sections -> words =>
   let $Just section = find codec.key sections else:
     owner[0] := initial
@@ -171,25 +164,24 @@ pub func write_snapshotted_component codec -> current -> previous -> (w: own Wri
   let count = w.payload.length - start
   w.sections := @storage.push self ($Section {key: codec.key, version: codec.version, start, count})
   return w
-pub func decode_column_range (require_live: Bool) -> codec -> (saved_version: U32) -> alive -> words -> (start: U32) -> (length: U32) =>
+pub func decode_column (require_live: Bool) -> codec -> (saved_version: U32) -> alive -> (words: &[U32]) =>
   let alive_count: U32 = alive.length
   let version: U32 = codec.version
-  require (length >= 2 and words.at start <= alive_count and words.at (start + 1) <= words.at start)
-  let row_count = words.at start
-  let present_count = words.at (start + 1)
+  let length = words.length
+  require (length >= 2 and words[0] <= alive_count and words[1] <= words[0])
+  let row_count = words[0]
+  let present_count = words[1]
   let decoded: ecs.Pool a = ecs.pool ()
   let at: U32 = 2
   let previous: U32 = 0
   for record in 0 .. present_count:
     require (at <= length and length - at >= 2)
-    let id = words.at (start + at)
-    let count = words.at (start + at + 1)
+    let id = words[at]
+    let count = words[at + 1]
     at := at + 2
     require (id < row_count and count <= length - at and (not require_live or alive.at id))
     require (record == 0 or id > previous)
-    let value = @array.fill count 0
-    for i in 0 .. count:
-      value[i] := words.at (start + at + i)
+    let value: #[U32] = @storage.extend (@storage.with_capacity count) (&words[at..at + count])
     let converted: Maybe (#[U32]) = if saved_version == version then $Just value else codec.migrate saved_version value
     let $Just value = converted else:
       let empty: ecs.Pool a = ecs.pool ()
@@ -201,8 +193,6 @@ pub func decode_column_range (require_live: Bool) -> codec -> (saved_version: U3
     at := at + count
   require (at == length)
   return (true, ecs.set_extent decoded row_count)
-pub func decode_column (require_live: Bool) -> codec -> (saved_version: U32) -> alive -> words =>
-  return decode_column_range require_live codec saved_version alive words 0 words.length
 pub func commit_column (filled: Bool) -> (decoded: ecs.Pool a) -> (pool: own ecs.Pool a) : ecs.Pool a =>
   if not filled:
     return ecs.clear_pool pool
@@ -211,7 +201,7 @@ pub func read_column (require_live: Bool) -> codec -> (saved_version: U32) -> al
   let (filled, decoded) = decode_column require_live codec saved_version alive words
   let pool = commit_column filled decoded pool
   return (filled, pool)
-pub func restore_column (require_live: Bool) -> codec -> alive -> (pool: own ecs.Pool a) -> (meta: own ecs.Metadata) -> sections -> words : (ecs.Pool a, ecs.Metadata, persist.Outcome) =>
+pub func restore_column (require_live: Bool) -> codec -> alive -> (pool: own ecs.Pool a) -> (meta: own ecs.Metadata) -> sections -> (words: &[U32]) : (ecs.Pool a, ecs.Metadata, persist.Outcome) =>
   let key: U32 = codec.key
   let version: U32 = codec.version
   let $Just section = find key sections else:
@@ -220,7 +210,7 @@ pub func restore_column (require_live: Bool) -> codec -> alive -> (pool: own ecs
     meta[2] := 0
     return (pool, meta, $persist.Outcome {key, fate: $persist.Missing, saved: 0, version})
   let fate = if section.version == version then $persist.Kept else $persist.Migrated
-  let (filled, decoded) = decode_column_range require_live codec section.version alive words section.start section.count
+  let (filled, decoded) = decode_column require_live codec section.version alive (&words[section.start..section.start + section.count])
   let pool = commit_column filled decoded pool
   if not filled:
     fate := $persist.Reset
@@ -236,14 +226,14 @@ pub func encode_state schema -> (encode_schema: a -> own Writer -> Writer) -> ac
 pub func encode_scene schema -> (encode_schema: a -> own Writer -> Writer) -> access -> (destination: own #[U32]) : #[U32] =>
   let w = encode_schema access (writer ())
   return frame scene_magic schema w destination
-pub func decode_state schema -> words -> decode_schema -> (own access) -> (outcomes: own #[persist.Outcome]) =>
+pub func decode_state schema -> (words: &[U32]) -> decode_schema -> (own access) -> (outcomes: own #[persist.Outcome]) =>
   let sections: #[Section] = #[]
   sections := split magic schema words self
   outcomes := @storage.truncate self 0
   let (access, outcomes) = decode_schema (own access) sections words (own outcomes)
   outcomes := persist.dropped sections self
   return (access, outcomes)
-pub func decode_scene schema -> words -> decode_schema -> (own access) -> (outcomes: own #[persist.Outcome]) =>
+pub func decode_scene schema -> (words: &[U32]) -> decode_schema -> (own access) -> (outcomes: own #[persist.Outcome]) =>
   let sections: #[Section] = #[]
   sections := split scene_magic schema words self
   outcomes := @storage.truncate self 0
@@ -251,21 +241,17 @@ pub func decode_scene schema -> words -> decode_schema -> (own access) -> (outco
   outcomes := persist.dropped sections self
   return (access, outcomes)
 
-pub func restore_snapshotted_resource codec -> initial -> (own current) -> (own previous) -> sections -> words =>
+pub func restore_snapshotted_resource codec -> initial -> (own current) -> (own previous) -> sections -> (words: &[U32]) =>
   let $Just section = find codec.key sections else:
     current[0] := initial
     previous[0] := initial
     return (current, previous, $persist.Outcome {key: codec.key, fate: $persist.Missing, saved: 0, version: codec.version})
   require (section.count >= 1)
-  let count = (words.at (section.start))
+  let count = words[section.start]
   require (count <= section.count - 1)
-  let first = @array.fill count 0
-  for i in 0 .. count:
-    first[i] := words.at (section.start + 1 + i)
+  let first: #[U32] = @storage.extend (@storage.with_capacity count) (&words[section.start + 1..section.start + 1 + count])
   let second_len = section.count - 1 - count
-  let second = @array.fill second_len 0
-  for i in 0 .. second_len:
-    second[i] := words.at (section.start + 1 + count + i)
+  let second: #[U32] = @storage.extend (@storage.with_capacity second_len) (&words[section.start + 1 + count..section.start + section.count])
   let now = if section.version == codec.version then $Just first else codec.migrate section.version first
   let before = if section.version == codec.version then $Just second else codec.migrate section.version second
   let fate = if section.version == codec.version then $persist.Kept else $persist.Migrated
@@ -282,23 +268,20 @@ pub func restore_snapshotted_resource codec -> initial -> (own current) -> (own 
     previous[0] := initial
     fate := $persist.Reset
   return (current, previous, $persist.Outcome {key: codec.key, fate, saved: section.version, version: codec.version})
-func is_reset (fate: persist.Fate) : Bool => case fate of
-  $persist.Reset => true
-  _ => false
 
-pub func restore_snapshotted_component codec -> alive -> (own current) -> (own current_meta) -> (own previous) -> (own previous_meta) -> sections -> words =>
+pub func restore_snapshotted_component codec -> alive -> (own current) -> (own current_meta) -> (own previous) -> (own previous_meta) -> sections -> (words: &[U32]) =>
   let $Just section = find codec.key sections else:
     let (current, current_meta, outcome) = restore_component codec alive current current_meta sections words
     let (previous, previous_meta, _) = restore_column false codec alive previous previous_meta sections words
     return (current, current_meta, previous, previous_meta, outcome)
   require (section.count >= 1)
-  let count = (words.at (section.start))
+  let count = words[section.start]
   require (count <= section.count - 1)
-  let (curr_filled, curr_decoded) = decode_column_range true codec section.version alive words (section.start + 1) count
+  let (curr_filled, curr_decoded) = decode_column true codec section.version alive (&words[section.start + 1..section.start + 1 + count])
   // Previous rows belong to the checkpoint's historical membership. Despawned
   // IDs remain valid within this epoch's monotonic entity extent; current rows
   // above still require their live bit. All framing/ordering guards are shared.
-  let (prev_filled, prev_decoded) = decode_column_range false codec section.version alive words (section.start + 1 + count) (section.count - 1 - count)
+  let (prev_filled, prev_decoded) = decode_column false codec section.version alive (&words[section.start + 1 + count..section.start + section.count])
   current_meta[1] := 0
   current_meta[2] := 0
   previous_meta[1] := 0

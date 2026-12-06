@@ -4,6 +4,7 @@
 //! Key items: [`Choice`], [`Entry`], [`Span`], [`Suggestion`], [`starts`].
 
 import * as array from "../arrays"
+import * as sort from "../sort"
 
 pub type Choice is data = $Choice {value: &[U32], about: &[U32]}
 pub type Entry is data = $Entry {name: &[U32], about: &[U32], options: &[Choice], argument: Bool}
@@ -32,59 +33,7 @@ pub func sorted (entries: &[Entry]) : #[Entry] =>
   let n = entries.length
   if n <= 1:
     return array.generate n (func index : Entry => entries[index])
-  let ids: #[U32] = array.generate n identity
-  let run_size: U32 = 16
-  for base in 0 .. (n + run_size - 1) / run_size:
-    let low = base * run_size
-    let high = min (low + run_size) n
-    for i in low + 1 .. high:
-      let saved = ids[i]
-      let saved_name = entries[saved].name
-      let j = i
-      for _ in 0 .. 16:
-        if j == low:
-          break
-        let prev = ids[j - 1]
-        if not (before saved_name entries[prev].name):
-          break
-        ids[j] := prev
-        j := self - 1
-      ids[j] := saved
-  let width = run_size
-  if width < n:
-    let next: #[U32] = @array.fill n 0
-    let in_next = false
-    for _ in 0 .. 32:
-      if width >= n:
-        break
-      for run in 0 .. (n + width * 2 - 1) / (width * 2):
-        let low = run * width * 2
-        let middle = min (low + width) n
-        let high = min (low + width * 2) n
-        let i = low
-        let j = middle
-        if not in_next:
-          for k in low .. high:
-            let take_left = if i >= middle then false else if j >= high then true else not (before entries[ids[j]].name entries[ids[i]].name)
-            if take_left:
-              next[k] := ids[i]
-              i := self + 1
-            else:
-              next[k] := ids[j]
-              j := self + 1
-        else:
-          for k in low .. high:
-            let take_left = if i >= middle then false else if j >= high then true else not (before entries[next[j]].name entries[next[i]].name)
-            if take_left:
-              ids[k] := next[i]
-              i := self + 1
-            else:
-              ids[k] := next[j]
-              j := self + 1
-      in_next := not self
-      width := self * 2
-    let order = if in_next then next else ids
-    return array.generate n (func index : Entry => entries[order[index]])
+  let ids = sort.merge_sort_into (func (a: U32) -> (b: U32) => before entries[a].name entries[b].name) (array.generate n identity)
   return array.generate n (func index : Entry => entries[ids[index]])
 pub func append values -> (payload: own #[U32]) : (Span, #[U32]) =>
   let start = payload.length
@@ -170,10 +119,9 @@ pub func remember (limit: U32) -> (max_length: U32) -> line -> (lines: own #[Spa
   let keep = min limit lines.length
   let first = lines.length - keep
   if first > 0:
-    let kept: #[Span] = array.generate keep (func index => lines[first + index])
-    lines := @storage.truncate self 0
-    for span in kept:
-      lines := @storage.push self span
+    for index in 0 .. keep:
+      lines[index] := lines[first + index]
+    lines := @storage.truncate self keep
   return (lines, payload)
 // Explicit payload compaction after all borrowed history/draft views end.
 pub func compact (lines: own #[Span]) -> (payload: own #[U32]) -> (state: own #[Browse]) : (#[Span], #[U32], #[Browse]) =>
@@ -187,18 +135,12 @@ pub func compact (lines: own #[Span]) -> (payload: own #[U32]) -> (state: own #[
   if draft.start > source.length or draft.count > source.length - draft.start:
     return @panic "console draft span is outside its pool"
   payload := @storage.truncate self 0
-  let compacted: #[Span] = #[]
   for index in 0 .. lines.length:
     let span = lines[index]
     let start = payload.length
-    for i in 0 .. span.count:
-      payload := @storage.push self source[span.start + i]
-    compacted := @storage.push self ($Span {start, count: span.count})
-  lines := @storage.truncate self 0
-  for span in compacted:
-    lines := @storage.push self span
+    payload := @storage.extend self (&source[span.start..span.start + span.count])
+    lines[index] := $Span {start, count: span.count}
   let start = payload.length
-  for i in 0 .. draft.count:
-    payload := @storage.push self source[draft.start + i]
+  payload := @storage.extend self (&source[draft.start..draft.start + draft.count])
   state[0].draft := $Span {start, count: draft.count}
   return (lines, payload, state)

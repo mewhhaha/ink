@@ -81,74 +81,31 @@ pub func row_at (shape: Layout) => func (x: F32) => func (y: F32) =>
 // is over; a click presses a button, steps a toggle, steps a choice back on
 // the left half of its value and on on the right, and sets a slider where it
 // falls on its bar, which then follows the pointer until the button is let go.
-pub func receive (focus: Focus) => func (shape: Layout) => func (controls: #[ui.Control]) => func (event: window.Event) =>
-  if controls.length == 0 or shape.rows.length < controls.length:
-    return ($Focus { row: 0, sliding: 0 }, $ui.Ignored)
-  if focus.sliding > controls.length:
-    focus.sliding := 0
-  return receive_valid focus shape controls event
+func slider_frac (rtl: Bool) -> (shape: Layout) -> (row: ui.Rect) -> (x: F32) : F32 =>
+  let along = bar_rtl rtl shape row
+  let raw = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
+  return if rtl then 1.0 - raw else raw
 
-pub func receive_valid (focus: Focus) => func (shape: Layout) => func (controls: #[ui.Control]) => func (event: window.Event) => case event of
-  $window.KeyDown code => (focus, ui.key controls focus.row code)
-  $window.PointerMove { x, y } => do:
-    if focus.sliding > 0:
-      let index = focus.sliding - 1
-      if index >= controls.length or index >= shape.rows.length:
-        break ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-      let along = bar shape shape.rows[index]
-      let frac = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
-      break (focus, $ui.Changed { index, control: ui.slide controls[index] frac })
-    let $Just index = row_at shape x y else:
-      break (focus, $ui.Ignored)
-    if index >= controls.length or index == focus.row:
-      break (focus, $ui.Ignored)
-    break (focus, $ui.Moved index)
-  $window.PointerDown { button: 0, x, y } => do:
-    let $Just index = row_at shape x y else:
-      break (focus, $ui.Ignored)
-    if index >= controls.length:
-      break (focus, $ui.Ignored)
-    let control = controls[index]
-    break case control of
-      $ui.Button _ => (focus, $ui.Pressed index)
-      $ui.Slider _ => do:
-        let along = bar shape shape.rows[index]
-        let frac = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
-        break ($Focus { row: index, sliding: index + 1 }, $ui.Changed { index, control: ui.slide control frac })
-      $ui.Choice _ => do:
-        let direction = 1.0
-        if x < (shape.values + shape.right) * 0.5:
-          direction := -1.0
-        break (focus, $ui.Changed { index, control: ui.step control direction })
-      $ui.Toggle _ => (focus, $ui.Changed { index, control: ui.step control 1.0 })
-  $window.FocusLost => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-  $window.PointerUp _ => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-  _ => (focus, $ui.Ignored)
+pub func receive (focus: Focus) => func (shape: Layout) => func (controls: #[ui.Control]) => func (event: window.Event) =>
+  return receive_rtl false focus shape controls event
 
 // Direction-aware input handling: in RTL, Left steps forward (+1) and Right
 // steps back (-1), slider tracks fill right-to-left, and choice halves mirror.
 pub func receive_rtl (rtl: Bool) -> (focus: Focus) -> (shape: Layout) -> (controls: #[ui.Control]) -> (event: window.Event) =>
-  if not rtl:
-    return receive focus shape controls event
   if controls.length == 0 or shape.rows.length < controls.length:
     return ($Focus { row: 0, sliding: 0 }, $ui.Ignored)
   if focus.sliding > controls.length:
     focus.sliding := 0
   return case event of
     $window.KeyDown code => do:
-      if code == 0x110100:
-        break (focus, ui.key controls focus.row 0x110101)
-      if code == 0x110101:
-        break (focus, ui.key controls focus.row 0x110100)
-      break (focus, ui.key controls focus.row code)
+      let mapped = if not rtl then code else if code == 0x110100 then 0x110101 else if code == 0x110101 then 0x110100 else code
+      break (focus, ui.key controls focus.row mapped)
     $window.PointerMove { x, y } => do:
       if focus.sliding > 0:
         let index = focus.sliding - 1
         if index >= controls.length or index >= shape.rows.length:
           break ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
-        let along = bar_rtl true shape shape.rows[index]
-        let raw = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
-        let frac = 1.0 - raw
+        let frac = slider_frac rtl shape shape.rows[index] x
         break (focus, $ui.Changed { index, control: ui.slide controls[index] frac })
       let $Just index = row_at shape x y else:
         break (focus, $ui.Ignored)
@@ -162,19 +119,14 @@ pub func receive_rtl (rtl: Bool) -> (focus: Focus) -> (shape: Layout) -> (contro
         break (focus, $ui.Ignored)
       let control = controls[index]
       let row = shape.rows[index]
-      let val_left = row.x + 16.0 * shape.scale
-      let val_right = row.x + row.width * 0.45
       break case control of
         $ui.Button _ => (focus, $ui.Pressed index)
         $ui.Slider _ => do:
-          let along = bar_rtl true shape row
-          let raw = if is_finite x and is_finite along.x and is_finite along.width and abs along.width > 0.000001 then (x - along.x) / along.width else 0.0
-          let frac = 1.0 - raw
+          let frac = slider_frac rtl shape row x
           break ($Focus { row: index, sliding: index + 1 }, $ui.Changed { index, control: ui.slide control frac })
         $ui.Choice _ => do:
-          let direction = -1.0
-          if x < (val_left + val_right) * 0.5:
-            direction := 1.0
+          let mid = if rtl then (row.x + 16.0 * shape.scale + row.x + row.width * 0.45) * 0.5 else (shape.values + shape.right) * 0.5
+          let direction = if x < mid then (if rtl then 1.0 else -1.0) else (if rtl then -1.0 else 1.0)
           break (focus, $ui.Changed { index, control: ui.step control direction })
         $ui.Toggle _ => (focus, $ui.Changed { index, control: ui.step control 1.0 })
     $window.FocusLost => ($Focus { row: focus.row, sliding: 0 }, $ui.Ignored)
