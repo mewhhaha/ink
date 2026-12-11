@@ -61,9 +61,14 @@ func queries cached -> (count: U32) => with_column count (func (column: own Colu
 io query_cached (count: U32): #[U32] => queries true count
 io query_uncached (count: U32): #[U32] => queries false count
 
-func edits batch -> (count: U32) => with_column count (func (column: own Column) =>
+func edits batch -> packed -> (count: U32) => with_column count (func (column: own Column) =>
   let old: ecs.Pool Value = ecs.copy_into identity (ecs.pool ()) column.values
-  if batch:
+  if packed:
+    let changes = %[$commands.Put { entity: i, value: $Value (i + 1) } | i <- 0..count]
+    let (values, meta) = commands.apply_packed column.alive column.values column.meta changes
+    column.values := values
+    column.meta := meta
+  else batch:
     let (values, meta) = commands.apply column.alive column.values column.meta (array.generate count (func i => $commands.Put { entity: i, value: $Value (i + 1) }))
     column.values := values
     column.meta := meta
@@ -78,10 +83,22 @@ func edits batch -> (count: U32) => with_column count (func (column: own Column)
       total := self + n
   return #[total, value (ecs.read old (count - 1))])
 
-io command_batch (count: U32): #[U32] => edits true count
-io immediate_edits (count: U32): #[U32] => edits false count
+io command_batch (count: U32): #[U32] => edits true false count
+io command_packed (count: U32): #[U32] => edits true true count
+io immediate_edits (count: U32): #[U32] => edits false false count
 
-io streams (count: U32) =>
+func record_changes packed
+  -> (count: U32)
+  -> (tracked: own journal.Journal)
+  -> (tracked_meta: own messages.Metadata) =>
+    if packed:
+      let (log, meta) = journal.record_packed %[$journal.Added i | i <- 0..count] tracked tracked_meta
+      return journal.record_packed %[$journal.Removed (i * 2) | i <- 0..count / 2] log meta
+    let (tracked, tracked_meta) = journal.record_many (array.generate count (func i => $journal.Added i)) tracked tracked_meta
+    let (tracked, tracked_meta) = journal.record_many (array.generate (count / 2) (func i => $journal.Removed (i * 2))) tracked tracked_meta
+    return (tracked, tracked_meta)
+
+func stream_batch packed -> (count: U32) =>
   let log: messages.Messages U32 = messages.empty ()
   let meta = messages.metadata 1 count
   let reader = messages.cursor meta
@@ -92,8 +109,7 @@ io streams (count: U32) =>
   let tracked = journal.empty ()
   let tracked_meta = journal.metadata 1 (count * 2)
   let cursor = journal.cursor tracked_meta
-  let (tracked, tracked_meta) = journal.record_many (array.generate count (func i => $journal.Added i)) tracked tracked_meta
-  let (tracked, tracked_meta) = journal.record_many (array.generate (count / 2) (func i => $journal.Removed (i * 2))) tracked tracked_meta
+  let (tracked, tracked_meta) = record_changes packed count tracked tracked_meta
   let scratch: #[journal.Change] = #[]
   let updated: #[U32] = #[]
   let removed: #[U32] = #[]
@@ -103,6 +119,9 @@ io streams (count: U32) =>
   for value in values:
     total := self + value
   return #[total, changes.updated.length, changes.removed.length]
+
+io streams (count: U32): #[U32] => stream_batch false count
+io streams_packed (count: U32): #[U32] => stream_batch true count
 
 func fold_groups (groups: relations.Groups U32) -> (rounds: U32) -> (first: U32) -> (end: U32) =>
   let total = 0u32

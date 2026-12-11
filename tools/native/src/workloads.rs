@@ -446,8 +446,12 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         "../tests/perf/incremental_ecs.sq" => {
             match entry {
                 "query_cached" | "query_uncached" => eq(vec![s * 32., 31.]),
-                "command_batch" | "immediate_edits" => eq(vec![s * (s + 1.) / 2., s - 1.]),
-                "streams" => eq(vec![sum, (size - size / 2) as f64, (size / 2) as f64]),
+                "command_batch" | "command_packed" | "immediate_edits" => {
+                    eq(vec![s * (s + 1.) / 2., s - 1.])
+                }
+                "streams" | "streams_packed" => {
+                    eq(vec![sum, (size - size / 2) as f64, (size / 2) as f64])
+                }
                 "relations_changes" | "relations_rebuilt" | "relations_unchanged" => {
                     let mut targets: Vec<_> = (0..size).map(|i| i % 32).collect();
                     let mut totals = [0u32; 32];

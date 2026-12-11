@@ -3,9 +3,8 @@
 //! Element payloads are fixed-layout rows; variable data uses caller-owned
 //! pools plus spans/borrowed views/links, never owning array fields.
 //!
-//! Key items: [`Commands`], [`Edit`], [`empty`], [`push`], [`append`].
+//! Key items: [`Commands`], [`Edit`], [`empty`], [`push`], [`append`], [`apply`], [`apply_packed`].
 
-import * as array from "../arrays"
 import * as ecs from "../ecs"
 import * as sort from "../sort"
 
@@ -37,40 +36,71 @@ pub func flush_on (queue: own Commands c) -> (own state) -> interpret =>
   queue := self.truncate 0
   return (queue, state)
 
-// Later edits win; final changed entity IDs commit in ascending order. No
-// observers or game reads run between edits in this coalesced component batch.
+func entity (edit: Edit a): U32 => case edit of
+  $Put { entity } => entity
+  $Remove id => id
+
+func commit alive -> (edit: Edit a) -> (state: own (ecs.Pool a, ecs.Metadata)) =>
+  let id = entity edit
+  if not (ecs.live alive id):
+    return state
+  let (pool, meta) = state
+  if let $Put { value } = edit:
+    if pool.flags == 0 and id < pool.extent:
+      pool.values[id] := value
+      return (pool, ecs.bump_insert true meta)
+    let present = ecs.contains pool id
+    return (ecs.put_raw_row pool id value, ecs.bump_insert present meta)
+  let present = ecs.contains pool id
+  return (ecs.remove_row pool id, ecs.bump_remove present meta)
+
+func ordered (edits: &[Edit a]) =>
+  for i in 1..edits.length:
+    if entity edits[i] < entity edits[i - 1]:
+      return false
+  return true
+
+// Later edits win. Only an inversion needs a stable permutation.
 pub func apply alive
   -> (pool: own ecs.Pool a)
   -> (meta: own ecs.Metadata)
-  -> (edits: #[Edit a]): (ecs.Pool a, ecs.Metadata) =>
-    let keys = array.map (func edit => case edit of
-      $Put { entity } => entity
-      $Remove entity => entity) edits
-    let sorted = true
-    for i in 1..keys.length:
-      if keys[i] < keys[i - 1]:
-        sorted := false
-        break
-    let order: #[U32] = if sorted then #[] else sort.order_u32 keys
-    let at = 0
-    for 0..keys.length:
-      if at >= keys.length:
-        break
-      let latest = if sorted then at else order[at]
-      let id = keys[latest]
-      at := self + 1
-      for at..keys.length:
-        let next = if sorted then at else order[at]
-        if keys[next] != id:
-          break
-        latest := next
-        at := self + 1
-      if ecs.live alive id:
-        let present = ecs.contains pool id
-        if let $Put { value } = edits[latest]:
-          pool := ecs.put_row alive self id value
-          meta := ecs.bump_insert present self
-        else:
-          pool := ecs.remove_row self id
-          meta := ecs.bump_remove present self
-    return (pool, meta)
+  -> (edits: &[Edit a]): (ecs.Pool a, ecs.Metadata) =>
+    let state = (pool, meta)
+    let n = edits.length
+    if not (ordered edits):
+      let keys = #[entity edit | edit <- edits]
+      let order = sort.order_u32 keys
+      for j in 0..n:
+        let at = order[j]
+        if j + 1 == n or keys[at] != keys[order[j + 1]]:
+          state := commit alive edits[at] self
+      return state
+    for i in 0..n:
+      if i + 1 == n or entity edits[i] != entity edits[i + 1]:
+        state := commit alive edits[i] self
+    return state
+
+func strictly_ordered (edits: %[Edit a]) =>
+  let previous = 0u32
+  let first = true
+  for edit in edits:
+    let id = entity edit
+    if not first and id <= previous:
+      return false
+    previous := id
+    first := false
+  return true
+
+/// Stream strictly ascending batches directly. Resolve duplicates and
+/// inversions before committing any rows, so revisions advance once per ID.
+pub func apply_packed alive
+  -> (pool: own ecs.Pool a)
+  -> (meta: own ecs.Metadata)
+  -> (edits: %[Edit a]): (ecs.Pool a, ecs.Metadata) =>
+    if not (strictly_ordered edits):
+      let rows = edits.to_array
+      return apply alive pool meta rows
+    let state = (pool, meta)
+    for edit in edits:
+      state := commit alive edit self
+    return state

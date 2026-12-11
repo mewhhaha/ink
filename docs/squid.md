@@ -511,10 +511,13 @@ invocation; membership caching does not cache component values. Epochs identify
 one lineage; replacements/forks require a fresh epoch or cold independent cache.
 Revision counters trap before wrapping.
 
-`commands.apply alive pool meta edits` coalesces Put/Remove edits: later wins,
-dead IDs are ignored, final IDs commit ascending. Generic commands use an
-application ADT and known interpreter. Flush runs source order then truncates;
-schedule follow-up work into a different queue.
+`commands.apply alive pool meta edits` accepts a borrowed range of Put/Remove
+edits. Ordered ranges need no temporary keys or sort. For a packed stream
+use `commands.apply_packed`. It reads strictly ascending entity IDs directly
+and materializes rows for duplicates or inversions. Both paths skip dead
+IDs and commit only the last edit per entity, in ascending ID order.
+Generic commands use an application ADT and known interpreter. Flush runs
+in source order and truncates the queue. Schedule follow-up work separately.
 
 Recipe requirements contain spans into one dependency-key pool.
 `recipe.plan
@@ -563,7 +566,14 @@ destination and returns borrowed Items or Reset. Gaps/wrong epochs/ahead readers
 reset to the current end. Zero capacity discards rows but advances sequence;
 restart needs a fresh epoch and sequence overflow traps.
 
+Use `messages.write_packed` or `journal.record_packed` to consume `%[T]`
+directly. Keep contiguous input when available. `write_many` and `record_many`
+can copy contiguous spans into the ring in bulk. All batch writes advance
+sequence numbers for every input, including rows evicted in the same batch.
+
 Journals record Added/Updated/Removed/Replaced through bounded storage.
+Dense IDs use one byte per ID for the last operation, capped at four bytes
+per event. Sparse IDs use stable sorting, including full-width U32 keys.
 `journal.read_into reader log meta scratch updated removed` coalesces into
 explicit owners. Gaps/replacement return Reset, never partial deltas. Adopt a
 reader only after consuming its result. Readers do not consume one another.

@@ -49,18 +49,53 @@ pub func write value -> (log: own Messages a) -> (meta: own Metadata): (Messages
   meta[3] := max meta[3] (next - min next capacity)
   return (log, meta)
 
-pub func write_many (values: #[a])
+// A batch advances retention once, even when it wraps multiple times.
+func advance (count: U32) -> (meta: own Metadata): Metadata =>
+  if count > 0xFFFFFFFF - meta[2]:
+    return @panic "message sequence exhausted"
+  let next = meta[2] + count
+  meta[2] := next
+  meta[3] := max meta[3] (next - min next meta[1])
+  return meta
+
+pub func write_many (values: &[a])
   -> (log: own Messages a)
   -> (meta: own Metadata): (Messages a, Metadata) =>
-    if values.length > 0xFFFFFFFF - meta[2]:
-      return @panic "message sequence exhausted"
-    let state = (log, meta)
+    let capacity = meta[1]
     let count = values.length
-    for i in 0..count:
-      state := do:
-        let (l, m) = self
-        break write values[i] l m
-    return state
+    let next = meta[2]
+    meta := advance count self
+    if capacity == 0 or count == 0:
+      return (log, meta)
+    let append = min count (capacity - log.length)
+    log := self.extend_view &values[0..append]
+    if append < count:
+      let begin = max append (count - min count capacity)
+      let slot = (next + begin) % capacity
+      for i in begin..count:
+        log[slot] := values[i]
+        slot := if self + 1 == capacity then 0 else self + 1
+    return (log, meta)
+
+/// Consume the split streams directly. A retained ring needs indexed storage.
+pub func write_packed (values: %[a])
+  -> (log: own Messages a)
+  -> (meta: own Metadata): (Messages a, Metadata) =>
+    let capacity = meta[1]
+    let next = meta[2]
+    meta := advance values.length self
+    if capacity == 0 or values.length == 0:
+      return (log, meta)
+    if values.length <= capacity - log.length:
+      return (log.extend_packed values, meta)
+    let slot = next % capacity
+    for value in values:
+      if slot == log.length:
+        log := self.push value
+      else:
+        log[slot] := value
+      slot := if self + 1 == capacity then 0 else self + 1
+    return (log, meta)
 
 // Read into a separately named caller-owned destination. The returned ADT is
 // flat and borrows that destination; it cannot extend its lifetime or own a
@@ -73,6 +108,11 @@ pub func read (reader: Reader)
     if reader.epoch != meta[0] or reader.next < meta[3] or reader.next > meta[2]:
       return $Reset after
     destination := self.truncate 0
-    for i in 0..meta[2] - reader.next:
-      destination := self.push log[(reader.next + i) % meta[1]]
+    let count = after.next - reader.next
+    if count > 0:
+      let start = reader.next % meta[1]
+      let first = min count (log.length - start)
+      destination := self.extend_view &log[start..start + first]
+      if first < count:
+        destination := self.extend_view &log[0..count - first]
     return $Items { values: destination, cursor: after }

@@ -840,3 +840,44 @@ test expect_trap "prepared relationships reject stale reads after an edit":
   edges := relations.link map.u32 7 1 self
   let _ = (relations.incoming 0 (relations.groups edges index)).length
   return ()
+
+@[test.suite]
+test "packed edits commit only the final live operation per entity":
+  let alive = ecs.entities_from #[true, false, true]
+  let values: ecs.Pool U32 = ecs.pool ()
+  let meta = ecs.metadata 7
+  let (values, meta) = commands.apply_packed alive values meta %[
+    $commands.Put { entity: 0, value: 1 },
+    $commands.Put { entity: 1, value: 2 },
+    $commands.Put { entity: 2, value: 3 },
+  ]
+  let (values, meta) = commands.apply_packed alive values meta %[
+    $commands.Remove 2,
+    $commands.Put { entity: 0, value: 4 },
+    $commands.Remove 0,
+    $commands.Put { entity: 0, value: 5 },
+    $commands.Put { entity: 0xFFFFFFFF, value: 6 },
+  ]
+  let rows = #[Maybe.unwrap_or 0 (ecs.read values id) | id <- 0..3]
+  use test.eq "dead entities skipped and final put retained" #[5, 0, 0] rows
+  use test.eq "payload and membership revisions" #[7, 4, 3] meta
+  return ()
+
+@[test.suite]
+test "packed journal wraps and coalesces only the retained suffix":
+  let log = journal.empty ()
+  let meta = journal.metadata 1 4
+  let stale = journal.cursor meta
+  let (log, meta) = journal.record_packed %[$journal.Added 0, $journal.Replaced] log meta
+  let (log, meta) = journal.record_packed %[
+    $journal.Replaced,
+    $journal.Removed 2, $journal.Added 1, $journal.Updated 2, $journal.Removed 1,
+  ] log meta
+  let gap = Maybe.is_none (read_journal_words stale log meta)
+  let $Just (updated, removed) = read_journal_words (messages.beginning meta) log meta else:
+    use test.fail "retained rows" "expected delta"
+    return ()
+  use test.holds "reader missed events" gap
+  use test.eq "updated after removal" #[2] updated
+  use test.eq "removed after addition" #[1] removed
+  return ()
