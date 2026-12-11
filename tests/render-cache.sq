@@ -55,12 +55,6 @@ io edits () =>
   let (cached, _payload) = cache.update (&current[0..current.length]) (&previous[0..previous.length]) (&appearances[0..appearances.length]) 0.5 #[] cached payload
   return array.concat (summary saved) (array.concat after (summary cached))
 
-func measure_cached_frame (c: cache.Cache) -> (p: #[Vec4]) -> (cur_sum: F32): (U32, F32) =>
-  let fb = cache.emit cache.all (&c[0..c.length]) (&p[0..p.length]) (render.empty_frame ())
-  for draw in fb.draws:
-    cur_sum := self + draw.matrix.wx
-  return (fb.draws.length, cur_sum)
-
 func step_batch_frame (retained: Bool)
   -> (current: &[Maybe transform.Pose3])
   -> (previous: &[Maybe transform.Pose3])
@@ -70,9 +64,10 @@ func step_batch_frame (retained: Bool)
   -> (state: own (cache.Cache, #[Vec4], U32, F32)): (cache.Cache, #[Vec4], U32, F32) =>
     let (c, p, cur_len, cur_sum) = state
     if retained:
-      let (c, p) = cache.update current previous appearances alpha dirty c p
-      let (n, next_sum) = measure_cached_frame c p cur_sum
-      return (c, p, cur_len + n, next_sum)
+      let (c, p, fb) = cache.update_emit current previous appearances alpha dirty c p (render.empty_frame ())
+      for draw in fb.draws:
+        cur_sum := self + draw.matrix.wx
+      return (c, p, cur_len + fb.draws.length, cur_sum)
     let draws = render.draw_views_using (func index => render.draw) render.always_visible current previous appearances alpha
     let fb = render.emit draws (render.empty_frame ())
     for draw in fb.draws:
@@ -169,4 +164,23 @@ test "retained interpolation witnesses":
 @[test.suite]
 test "retained removal and reset":
   use test.eq "check 1" #[130, 128, 130, 1, 0, 1] (explicit_changes ())
+  return ()
+
+@[test.suite]
+test "combined emission appends draws and keeps a dense refresh for later sparse frames":
+  let current = #[$Just (pose 2.0), $Nothing, $Just (pose 12.0)]
+  let previous = #[$Just (pose 0.0)]
+  let appearances = #[$Just (look 0), $Just (look 1), $Just (look 2)]
+  let cached = cache.empty ()
+  let payload: #[Vec4] = #[]
+  let frame = render.empty_frame ()
+  let (cached, payload, frame) = cache.update_emit current previous appearances 0.0 #[] cached payload frame
+  let (cached, payload, frame) = cache.update_emit current previous appearances 0.5 #[0, 1, 2] cached payload frame
+  let xs = #[draw.matrix.wx | draw <- frame.draws]
+  use test.near_array "appended in order" 0.0 #[0.0, 12.0, 1.0, 12.0] xs
+  frame.draws := self.truncate 0
+  current[2] := $Just (pose 13.0)
+  let (cached, _, frame) = cache.update_emit current previous appearances 1.0 #[2, 2, 99] cached payload frame
+  use test.near_array "duplicate dirty IDs do not refresh row zero" 0.0 #[1.0, 13.0] #[draw.matrix.wx | draw <- frame.draws]
+  use test.near_array "cache matches" 0.0 #[0.0, 1.0, 1.0, 2.0, 13.0, 1.0] (summary cached)
   return ()

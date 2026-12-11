@@ -83,6 +83,13 @@ pub func copy_into (destination: own Cache)
       destination_payload := self.truncate sp_len
     return (destination, destination_payload)
 
+@[inline]
+func sample_matrix previous -> (count: U32) -> (alpha: F32) -> (index: U32) -> (pose: transform.Pose3) =>
+  if index < count:
+    if let $Just old = previous.at index:
+      return transform.interpolated_matrix old pose alpha
+  return transform.matrix pose
+
 pub func sample_entry current
   -> previous
   -> appearances
@@ -94,9 +101,7 @@ pub func sample_entry current
     if index < appearance_count:
       if let $Just pose = current.at index:
         if let $Just appearance = appearances.at index:
-          let matrix = if index < previous_count then (case previous.at index of
-            $Just old => transform.interpolated_matrix old pose alpha
-            $Nothing => transform.matrix pose) else transform.matrix pose
+          let matrix = sample_matrix previous previous_count alpha index pose
           return $Just ($Stored { mesh: appearance.mesh, material: appearance.material, matrix, parameters: $Nothing, extra_start: payload_len, extra_count: 0 })
     return $Nothing
 
@@ -247,6 +252,62 @@ pub func update current
 // Output belongs to the frame. Traversal remains stable in entity order.
 func accept_draw (_draw: render.Draw): Bool => true
 pub func all (_index: U32): (render.Draw -> Bool) => accept_draw
+
+// Only the exact ordered sequence covers every row. Duplicate and out-of-range
+// IDs still need the ordinary update policy, even when the lengths match.
+func covers_all dirty -> (count: U32): Bool =>
+  if dirty.length != count:
+    return false
+  for i in 0..count:
+    if dirty.at i != i:
+      return false
+  return true
+
+func refresh_draws current
+  -> previous
+  -> appearances
+  -> (alpha: F32)
+  -> (cached: own Cache)
+  -> (draws: own #[render.Draw]): (Cache, #[render.Draw]) =>
+    let count: U32 = current.length
+    let previous_count: U32 = previous.length
+    let appearance_count: U32 = appearances.length
+    draws := self.reserve count
+    for index in 0..count:
+      let emitted = false
+      if index < appearance_count:
+        if let $Just pose = current.at index:
+          if let $Just look = appearances.at index:
+            let matrix = sample_matrix previous previous_count alpha index pose
+            cached[index] := $Just ($Stored {
+              mesh: look.mesh, material: look.material, matrix, parameters: $Nothing, extra_start: 0, extra_count: 0,
+            })
+            draws := self.push ($render.Draw {
+              mesh: look.mesh, material: look.material, matrix, parameters: $Nothing, extra: render.no_span,
+            })
+            emitted := true
+      if not emitted:
+        cached[index] := $Nothing
+    return (cached, draws)
+
+// Append all visible rows to an existing frame while keeping the cache current.
+// Use update followed by emit for custom visibility or explicit removals.
+pub func update_emit current
+  -> previous
+  -> appearances
+  -> (alpha: F32)
+  -> dirty
+  -> (cached: own Cache)
+  -> (payload: own #[Vec4])
+  -> (frame: own render.FrameAccess): (Cache, #[Vec4], render.FrameAccess) =>
+    let count: U32 = current.length
+    if cached.length == count and payload.length == 0 and covers_all dirty count:
+      let (next, draws) = refresh_draws current previous appearances alpha cached frame.draws
+      frame.draws := draws
+      return (next, payload, frame)
+    let (next, vectors) = update current previous appearances alpha dirty cached payload
+    frame := emit all (&next[0..next.length]) (&vectors[0..vectors.length]) self
+    return (next, vectors, frame)
 
 pub func emit_stored (stored: Stored)
   -> (payload: &[Vec4])

@@ -58,9 +58,12 @@ scalars or individual `&[T]` ranges. Wrapping the same views in a record
 can leave a batch sequential. See the [two group folds](../tests/perf/relationship_batches.sq).
 
 Native Pen uses Wasmtime for these modules. It samples the sequential
-cost and can run expensive batches in isolated workers. Replicating guest
-memory adds overhead. Small batches, metered or sandboxed invocations and
-large memory footprints can run sequentially. Compare the same workload
+cost and can run expensive batches in isolated workers. For flat guest
+arrays and views, workers copy the referenced ranges and owner metadata.
+Overlapping ranges transfer once per worker. Packed or indirect captures
+can require a full input copy. Each lane returns just its result slots.
+Small batches, metered or sandboxed invocations and large memory footprints
+can run sequentially. Compare the same workload
 with `SQUID_THREADS=1` and `SQUID_THREADS=2` before splitting a hot loop.
 
 Persistent rows contain fixed data and scalar spans into separately named
@@ -1309,6 +1312,13 @@ pose uses current pose. Retained rendering names state/entries/ID payload
 separately. Update reads borrowed group views and normalizes dirty IDs. Keyed
 update requests necessary keys; host rejection requires full replay, not another
 simulation advance. Independent forks copy all retained owners.
+
+For an unfiltered frame, `render/cache.update_emit` appends draws to the
+supplied frame and returns the updated cache, payload and frame. With a
+stable row count, an empty payload and all IDs dirty in ascending order,
+it samples each matrix once and writes both outputs together. Partial
+edits use the incremental update. Use separate `update` and `emit` calls
+for a visibility predicate, or `update_changes` for explicit removals.
 
 Sphere columns validate finite equal lengths/nonnegative radii.
 `bounds.classify_into` writes caller-owned visibility and projected-diameter
