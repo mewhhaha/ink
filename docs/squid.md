@@ -52,10 +52,16 @@ range with `view.length == 0`. Views lack `.is_empty`.
 
 Adjacent `use a <~ ...` and `use b <~ ...` defer independent work until the
 results are needed. Ink batches reservations for separate owners this way.
-Keep dependent edits in source order. Pure, allocation-free batches can
-emit a `squid:par::dispatch` import that Pen's ABI 8 guest rejects. Verify
-the compiled caller on Pen before relying on a batch. A successful batch
-can still run sequentially.
+Keep dependent edits in source order. For pure, allocation-free work,
+Squid can emit `squid:par::dispatch`. Pass shareable captures such as
+scalars or individual `&[T]` ranges. Wrapping the same views in a record
+can leave a batch sequential. See the [two group folds](../tests/perf/relationship_batches.sq).
+
+Native Pen uses Wasmtime for these modules. It samples the sequential
+cost and can run expensive batches in isolated workers. Replicating guest
+memory adds overhead. Small batches, metered or sandboxed invocations and
+large memory footprints can run sequentially. Compare the same workload
+with `SQUID_THREADS=1` and `SQUID_THREADS=2` before splitting a hot loop.
 
 Persistent rows contain fixed data and scalar spans into separately named
 payload pools. An access record gathers aliases for a call; assigning it does

@@ -443,6 +443,16 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/relationship_batches.sq" => {
+            let mut hashes = [2166136261u32; 2];
+            for _ in 0..256 {
+                for id in 0..size {
+                    hashes[id % 2] = (hashes[id % 2] ^ id as u32).wrapping_mul(16777619);
+                }
+            }
+            eq(hashes.into_iter().map(f64::from).collect());
+            return;
+        }
         "../tests/perf/incremental_ecs.sq" => {
             match entry {
                 "query_cached" | "query_uncached" => eq(vec![s * 32., 31.]),
