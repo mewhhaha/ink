@@ -584,6 +584,15 @@ sequence numbers for every input, including rows evicted in the same batch.
 Journals record Added/Updated/Removed/Replaced through bounded storage.
 Dense IDs use one byte per ID for the last operation, capped at four bytes
 per event. Sparse IDs use stable sorting, including full-width U32 keys.
+For one consumer, `journal.affected_packed entries ids` reads a sequential
+`%[journal.Change]` directly. Use `affected_rows` with an existing borrowed
+range. For branches, take an explicit `@copy` of a `~[journal.Change]` history,
+append edits, then call `journal.affected_history prefix_length branch ids`.
+The prefix must match the consumer’s state. Rebuild on divergent history.
+Each call returns a reset flag and sorted unique affected IDs. Replacement
+or a prefix beyond the end requests a rebuild. The ring and independent
+cursors remain useful for readers running at different rates.
+
 `journal.read_into reader log meta scratch updated removed` coalesces into
 explicit owners. Gaps/replacement return Reset, never partial deltas. Adopt a
 reader only after consuming its result. Readers do not consume one another.

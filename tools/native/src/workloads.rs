@@ -459,6 +459,8 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 "command_batch" | "command_packed" | "immediate_edits" => {
                     eq(vec![s * (s + 1.) / 2., s - 1.])
                 }
+                "event_rows" | "event_packed" => eq(vec![s, s - 1.]),
+                "branch_rows" | "branch_history" => eq(vec![s, 64. * (s + 7.) + 2016.]),
                 "streams" | "streams_packed" => {
                     eq(vec![sum, (size - size / 2) as f64, (size / 2) as f64])
                 }
