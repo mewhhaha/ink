@@ -57,8 +57,12 @@ Squid can emit `squid:par::dispatch`. Pass shareable captures such as
 scalars or individual `&[T]` ranges. Wrapping the same views in a record
 can leave a batch sequential. See the [two group folds](../tests/perf/relationship_batches.sq).
 
-Native Pen uses Wasmtime for these modules. It samples the sequential
-cost and can run expensive batches in isolated workers. For flat guest
+Native Pen uses Wasmtime for these modules. Automatic dispatch compares
+local and worker wall time per call site and transfer size class. It includes
+queueing, transfer and merge time, skips a full pool and backs off after two
+consecutive runs without a 5% win. It retries after 16 local runs and
+resamples local cost after 31 worker runs. An explicit thread count bypasses
+adaptive timing. For flat guest
 arrays and views, workers copy the referenced ranges and owner metadata.
 Overlapping ranges transfer once per worker. Packed or indirect captures
 can require a full input copy. Each lane returns just its result slots.

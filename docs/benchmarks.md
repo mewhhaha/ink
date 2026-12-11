@@ -47,3 +47,23 @@ construction and result transfer.
   82 and 8,192 measures local invalidation through full cache misses.
 - `ranking-morph_slots` chooses eight targets by absolute weight, including
   equal magnitudes of opposite signs.
+
+## Incremental rendering and change streams
+
+Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incremental-group_hashes`.
+
+- `pipeline-immediate_cache` and `pipeline-tracked_cache` start with the same
+  ECS population and encode 16 Pen frames. Both include the cold build and
+  tracked writes to 1% of the poses on each subsequent frame. Compare packet
+  lengths, the header checksum and the moving entity's position sum. The
+  separate `pen-instances-` workloads start from prepared instance data.
+- `pipeline-segments_single` and `pipeline-segments_batch` append the same
+  stored draws with two payload vectors each. Both reuse frame storage.
+- `incremental-event_` compares building and consuming contiguous and packed
+  changes. `incremental-branch_` forks a common history 64 times, appends
+  eight changes per branch and reads only those IDs. Compare the small and
+  large sizes before choosing shared histories.
+- `incremental-group_hashes` runs two independent folds over borrowed groups.
+  Compare automatic scheduling with `SQUID_THREADS=1` and `SQUID_THREADS=2`
+  using the same Wasm hash and CPU affinity. Keep contention measurements
+  separate from runs with idle workers.
