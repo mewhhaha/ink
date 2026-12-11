@@ -856,14 +856,28 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             if entry == "stream" {
                 eq(vec![s + 120., 0., s, sum + 420., 16.]);
             } else {
+                let (mode, percent) = entry.split_once('_').unwrap_or((entry, "1"));
+                let percent = if percent == "cache" {
+                    1
+                } else {
+                    percent.parse::<usize>().unwrap()
+                };
+                let moving = (size * percent / 100) as f64;
                 let lanes = 16. * HEADER_LANES as f64
-                    + if matches!(entry, "retained" | "tracked_cache") {
-                        26. * (s + 15. * (s / 100.).floor())
-                    } else {
-                        16. * 24. * s
+                    + match mode {
+                        "immediate" => 16. * 24. * s,
+                        "tracked" | "retained" => 26. * (s + 15. * moving),
+                        "adaptive" if percent == 1 => 26. * (s + 15. * moving),
+                        "adaptive" => {
+                            // Cold upload, one confirmation frame, then 14 immediate prefixes.
+                            // Only a hybrid transition needs explicit 2-word removals.
+                            let removals = if percent == 100 { 0. } else { 2. * moving };
+                            26. * (s + moving) + removals + 14. * 24. * moving
+                        }
+                        _ => panic!("missing instance witness {entry}"),
                     };
                 let checksum = (0..16).fold(0., |a, _| f32(a + 4670534.));
-                if entry.ends_with("_cache") {
+                if entry.contains('_') {
                     eq(vec![lanes, checksum, 120.]);
                 } else {
                     eq(vec![lanes, checksum]);

@@ -1078,3 +1078,66 @@ fn spatial_audio_reverb_zones_synths_and_doppler_encode_accurately() {
         f.traps("audio_overflow_packet", kind);
     }
 }
+
+#[test]
+fn adaptive_packets_resolve_to_the_immediate_scene_in_entity_order() {
+    // Hybrid edges, rejected frame and retry, full motion, sparse recovery,
+    // a moving suffix, shrink, growth and replacement.
+    let masks = [0, 0x8f, 0x87, 0x9f, 0, 255, 255, 8, 0xe0, 0xe0, 0, 0, 0, 0];
+    let mut f = Fixture::new("tests/pen-instances.sq");
+    let packets = f.floats("adaptive_packets", masks.to_vec());
+    let mut data = packets.as_slice();
+    let mut retained = std::collections::BTreeMap::new();
+    let mut positions = [0., 1., 2., 3., 4., 5., 6., 7.];
+    for (tick, mask) in masks.into_iter().enumerate() {
+        let (frame, rest) = data[1..].split_at(data[0] as usize);
+        data = rest;
+        let enabled = frame[176] == 1.;
+        let reset = frame[177] == 1.;
+        let after = frame[178] as usize;
+        assert_eq!(enabled, tick != 6);
+        if matches!(tick, 2 | 3) {
+            // Moving boundary varies, but the common prefix stays immediate.
+            assert_eq!(after, 3);
+            assert_eq!(frame[180], if tick == 2 { 3. } else { 0. });
+        }
+        assert_eq!(reset, matches!(tick, 0 | 4 | 7 | 12));
+        let (draws, delta) = frame[HEADER_LANES..].split_at(24 * frame[3] as usize);
+        let (updates, removals) = delta.split_at(26 * frame[179] as usize);
+        assert_eq!(removals.len(), 2 * frame[180] as usize);
+        if reset || !enabled {
+            retained.clear();
+        }
+        let mut touched = std::collections::BTreeSet::new();
+        for row in removals.chunks_exact(2) {
+            let id = row[0] as usize + 65536 * row[1] as usize;
+            assert!(touched.insert(id) && retained.remove(&id).is_some());
+        }
+        for row in updates.chunks_exact(26) {
+            let id = row[0] as usize + 65536 * row[1] as usize;
+            assert!(touched.insert(id));
+            assert_eq!(row[2], id as f64);
+            retained.insert(id, row[17]);
+        }
+        let mut actual: Vec<_> = draws.chunks_exact(24).map(|d| d[14]).collect();
+        actual.splice(after..after, retained.values().copied());
+        if tick == 11 {
+            positions[5..].copy_from_slice(&[5., 6., 7.]);
+        }
+        if tick == 12 {
+            positions[3] = 777.;
+        }
+        let mut expected = vec![998.];
+        for (i, x) in positions.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *x = (tick * 10 + i) as f64;
+            }
+            if i != 2 && (tick != 10 || i < 5) {
+                expected.push(*x);
+            }
+        }
+        expected.push(999.);
+        assert_eq!(actual, expected, "frame {tick}");
+    }
+    assert!(data.is_empty());
+}

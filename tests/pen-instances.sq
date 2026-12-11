@@ -179,7 +179,7 @@ io stream (count: U32) =>
       headers := self + 1
   return #[counts[0], counts[1], state[1], counts[2], headers]
 
-func pipeline (retain: Bool) -> (count: U32) =>
+func pipeline (adaptive: Bool) -> (retain: Bool) -> (divisor: U32) -> (count: U32) =>
   let alive = ecs.entities ()
   let current: ecs.Pool transform.Pose3 = ecs.pool ()
   let previous: ecs.Pool transform.Pose3 = ecs.pool ()
@@ -191,6 +191,10 @@ func pipeline (retain: Bool) -> (count: U32) =>
   let ids: #[U32] = #[]
   let cached = cache.empty ()
   let published = instances.cold ()
+  let scratch_ids: #[U32] = #[]
+  let rows = cache.empty ()
+  let flags = instances.cold ()
+  let state = instances.pipeline meta scratch_ids rows flags
   let payload: #[Vec4] = #[]
   for i in 0..count:
     alive := ecs.spawn_entity self
@@ -202,13 +206,20 @@ func pipeline (retain: Bool) -> (count: U32) =>
   for tick in 0..16:
     let access = fresh ()
     if tick > 0:
-      for i in 0..count / 100:
+      for i in 0..count / divisor:
         let (next, rev, entries, cursor) = ecs.write_tracked current revision log meta i (transform.from_xyz (from (tick + i)) 0.0 0.0)
         current := next
         revision := rev
         log := entries
         meta := cursor
-    if retain:
+    if adaptive:
+      let (ok, next, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state access.frame
+      if not ok:
+        return @panic "adaptive packet failed"
+      state := next
+      access.frame := frame
+      positions := self + (if frame.draws.length == 0 then frame.updates[0].draw.matrix.wx else frame.draws[0].matrix.wx)
+    else retain:
       let (ok, after, scratch, next, active, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published access.frame
       if not ok:
         return @panic "tracked packet failed"
@@ -232,8 +243,18 @@ func pipeline (retain: Bool) -> (count: U32) =>
     sum := self + words[0]
   return #[U32.to_f32 lengths, sum, positions]
 
-io tracked_cache (count: U32) => pipeline true count
-io immediate_cache (count: U32) => pipeline false count
+io tracked_cache (count: U32) => pipeline false true 100 count
+io immediate_cache (count: U32) => pipeline false false 100 count
+io adaptive_1 (count: U32) => pipeline true false 100 count
+io tracked_25 (count: U32) => pipeline false true 4 count
+io immediate_25 (count: U32) => pipeline false false 4 count
+io adaptive_25 (count: U32) => pipeline true false 4 count
+io tracked_50 (count: U32) => pipeline false true 2 count
+io immediate_50 (count: U32) => pipeline false false 2 count
+io adaptive_50 (count: U32) => pipeline true false 2 count
+io tracked_100 (count: U32) => pipeline false true 1 count
+io immediate_100 (count: U32) => pipeline false false 1 count
+io adaptive_100 (count: U32) => pipeline true false 1 count
 
 @[test.suite]
 test "tracked cache encodes live sparse writes":
@@ -301,3 +322,85 @@ test "cache publication rejects a payload without changing the prior transaction
   use test.eq "one removal" #[0] frame.removed
   use test.eq "one upsert" #[1] #[value.id | value <- frame.updates]
   return ()
+
+@[test.suite]
+test "adaptive retained window keeps absolute IDs and insertion order across holes":
+  let current = #[$Just (transform.from_xyz (from i) 0.0 0.0) | i <- 0..8]
+  let previous: #[Maybe transform.Pose3] = #[]
+  let looks = #[$Just ($render.Appearance { mesh: i, material: 0 }) | i <- 0..8]
+  looks[1] := $Nothing
+  let log = journal.empty ()
+  let meta = journal.metadata 1 32
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let published = instances.cold ()
+  let state = instances.pipeline meta ids cached published
+  let frame = render.empty_frame ()
+  let (ok, state, frame) = instances.adaptive current previous looks 1.0 #[] log meta state frame
+  use test.eq "cold" true (ok and frame.settings[0].retained_reset)
+  let dirty = #[7, 0, 1, 5, 6, 5]
+  frame := render.begin_frame self
+  let (_, state, frame) = instances.adaptive current previous looks 1.0 dirty log meta state frame
+  use test.eq "one burst stays retained" #[0, 5, 6, 7] #[r.id | r <- frame.updates]
+  frame := render.begin_frame self
+  frame := render.push (draw 99) self
+  let (_, state, frame) = instances.adaptive current previous looks 1.0 dirty log meta state frame
+  use test.eq "boundary moves without reset" false frame.settings[0].retained_reset
+  use test.eq "remove only published edges" #[0, 5, 6, 7] frame.removed
+  use test.eq "skip unchanged middle" 0 frame.updates.length
+  use test.eq "draw offset includes prior draws" 2 frame.settings[0].retained_after
+  use test.near_array "edges" 0.0 #[99.0, 0.0, 5.0, 6.0, 7.0] #[r.matrix.wx | r <- frame.draws]
+  frame := render.begin_frame self
+  let (_, state, frame) = instances.adaptive current previous looks 1.0 #[0, 1, 3, 5, 6, 7] log meta state frame
+  use test.eq "middle uses absolute ID" #[3] #[r.id | r <- frame.updates]
+  frame := render.begin_frame self
+  let (_, _, frame) = instances.adaptive current previous looks 1.0 #[] log meta state frame
+  use test.eq "return edges to retained slots" #[0, 5, 6, 7] #[r.id | r <- frame.updates]
+  use test.eq "no full replay" false frame.settings[0].retained_reset
+  return ()
+
+// A bit mask selects the poses that move each tick. Surround the scene
+// with ordinary draws so the receiver has to honor retained_after.
+io adaptive_packets (masks: #[U32]) =>
+  let current = #[$Just (transform.from_xyz (from i) 0.0 0.0) | i <- 0..8]
+  let previous: #[Maybe transform.Pose3] = #[]
+  let looks = #[$Just ($render.Appearance { mesh: 0, material: 0 }) | _ <- 0..8]
+  looks[2] := $Nothing
+  let log = journal.empty ()
+  let meta = journal.metadata 1 8
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let published = instances.cold ()
+  let state = instances.pipeline meta ids cached published
+  let packets: #[F32] = #[]
+  for tick in 0..masks.length:
+    let access = fresh ()
+    access.frame := render.push (draw 998) self
+    if tick == 4:
+      state := instances.retry self
+    if tick == 10:
+      current := self.truncate 5
+    if tick == 11:
+      for i in 5..8:
+        current := self.push ($Just (transform.from_xyz (from i) 0.0 0.0))
+    if tick == 12:
+      current[3] := $Just (transform.from_xyz 777.0 0.0 0.0)
+      let (entries, cursor) = journal.record $journal.Replaced log meta
+      log := entries
+      meta := cursor
+    for back in 0..current.length:
+      let i = current.length - back - 1
+      if (masks[tick] & (1u32 << i)) != 0:
+        current[i] := $Just (transform.from_xyz (from (tick * 10 + i)) 0.0 0.0)
+        let (entries, cursor) = journal.record ($journal.Updated i) log meta
+        log := entries
+        meta := cursor
+    let (ok, next, frame) = instances.adaptive current previous looks 1.0 #[] log meta state access.frame
+    if not ok:
+      return @panic "adaptive scene rejected"
+    state := next
+    access.frame := render.push (draw 999) frame
+    let packet = packed false access
+    packets := self.push (from packet.length)
+    packets := self.extend packet
+  return packets

@@ -1337,15 +1337,18 @@ For dense stored draws, pass borrowed row and payload ranges to
 `cache.emit_batch`. Both this path and filtered `cache.emit` combine adjacent
 vector spans, preserving order and offsets in a partially filled frame.
 
-For one retained draw per entity, share a journal across the pose and
+### Adaptive Pen rendering
+
+For one draw per entity, share a journal across the pose and
 appearance pools. Use `ecs.insert_tracked`, `write_tracked` and `remove_tracked`
 for every change. Each derived system can consume `journal.affected_into`
 independently. It returns a reset flag, the next cursor and sorted unique IDs.
 A removal invalidates the entity so the system can sample its remaining inputs.
 Record `$journal.Replaced` for untracked bulk changes.
 
-Initialize the cursor with `journal.cursor meta`, the ID scratch with `#[]`,
-the cache with `cache.empty ()` and the publication flags with `instances.cold ()`.
+Bind your ID scratch, cache and publication flags with `instances.pipeline`.
+The pipeline holds the journal cursor and aliases those owners. Keep it
+between frames. Call `instances.adaptive` once per fresh or begun frame.
 Pass interpolating IDs as `extra` when alpha changes. Use an empty range for
 static poses. See the [complete packet example](../tests/pen-instances.sq).
 
@@ -1365,32 +1368,51 @@ io tracked_draws (): #[U32] =>
   let revision = ecs.metadata 1
   let log = journal.empty ()
   let meta = journal.metadata 1 32
-  let reader = journal.cursor meta
   let ids: #[U32] = #[]
   let cached = cache.empty ()
   let published = instances.cold ()
+  let state = instances.pipeline meta ids cached published
   let frame = render.empty_frame ()
   current := ecs.put_row alive self 0 (transform.from_xyz 2.0 0.0 0.0)
   looks := ecs.put_row alive self 0 ($render.Appearance { mesh: 0, material: 0 })
-  let (ok, reader, ids, cached, published, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published frame
+  let (ok, state, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   let count = frame.updates.length
   let (looks, _, log, meta) = ecs.remove_tracked looks revision log meta 0
-  let (next_ok, _, _, _, _, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published frame
+  frame := render.begin_frame self
+  let (next_ok, _, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   if not (ok and next_ok):
     return @panic "unsupported retained frame"
   return #[count, frame.updates.length, frame.removed.length]
 ```
 
-The first call samples a fresh cache. A journal gap or replacement rebuilds it.
-After host rejection, set `published := instances.rejected self` and publish
-again from the current simulation. On restore start all four owners cold.
-For an existing cache, use `instances.publish_cache reset dirty rows published frame`
-with all affected IDs, including removals. Each call replaces the retained
-stream. Entity indices supply IDs and order. The adapter returns false for
-unsupported vector payloads, out-of-range order or packet limits, preserving
-the frame. On failure skip submission or use immediate draws and restart
-publication cold. In `tracked` the cursor and cache still advance and
-publication automatically starts cold next time.
+The first call uploads the scene. The planner uses sorted, distinct changes
+from the current and previous calls. Inspect `state.strategy` after success.
+
+- `$Retained` sends only changed entities and structural edits. This is the
+  default for sparse or scattered changes and after a size change.
+- `$Hybrid { first, end }` keeps slots `[first, end)` retained. Consecutive
+  changed slots at the two edges become immediate draws when they cover
+  more than one eighth of the slots on both calls. Holes produce no draw.
+  Crossing the boundary updates or removes only the affected IDs.
+- `$Immediate` emits the whole scene directly when both calls touched every
+  slot. Pen clears the retained scene, so returning to retained rendering
+  requires a fresh upload.
+
+The planner uses entity indices for stable IDs and order. It appends after
+existing draws and takes over the frame's single retained stream. Further
+immediate draws can follow. Reserve enough space for those extra draws.
+A journal gap or replacement rebuilds the scene. On restore bind a fresh
+pipeline. After host rejection use `state := instances.retry self` and
+publish the current simulation into a fresh frame without advancing it.
+An unsupported order or a draw limit failure returns false with the frame
+unchanged. The cache and cursor advance and the next call starts cold.
+
+To keep the stream retained throughout, use `instances.tracked` with
+`journal.cursor meta` and the separate owners. For a populated cache use
+`instances.publish_cache reset dirty rows published frame` with all affected
+IDs, including removals. Extra vector payloads require immediate draws.
+After host rejection use `published := instances.rejected self` on these
+paths.
 
 When returning a scratch owner from a function, pass its range directly to
 the consuming call. A named range that remains in scope can cause

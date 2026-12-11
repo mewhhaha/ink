@@ -52,11 +52,15 @@ construction and result transfer.
 
 Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incremental-group_hashes`.
 
-- `pipeline-immediate_cache` and `pipeline-tracked_cache` start with the same
-  ECS population and encode 16 Pen frames. Both include the cold build and
-  tracked writes to 1% of the poses on each subsequent frame. Compare packet
-  lengths, the header checksum and the moving entity's position sum. The
-  separate `pen-instances-` workloads start from prepared instance data.
+- Compare `pipeline-adaptive_`, `pipeline-tracked` and `pipeline-immediate`
+  at 1%, 25%, 50% and 100% movement. The two `_cache` baselines use 1%.
+  Each workload builds the same ECS population and encodes 16 Pen frames.
+  After the cold upload, tracked writes move the leading group of entities
+  every frame. Automatic timings include confirmation and transition costs.
+  Check packet lengths, header checksum and the moving entity's position
+  sum. These measurements cover guest work through encoding. Host rendering
+  and GPU costs depend on the scene. The separate `pen-instances-` workloads
+  start from prepared instance data.
 - `pipeline-segments_single` and `pipeline-segments_batch` append the same
   stored draws with two payload vectors each. Both reuse frame storage.
 - `incremental-event_` compares building and consuming contiguous and packed

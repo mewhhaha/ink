@@ -1,6 +1,6 @@
 //! Optional Pen adapter attaching retained instance updates onto wire frames.
 //!
-//! Key items: [`Update`], [`attach`].
+//! Key items: [`Pipeline`], [`pipeline`], [`adaptive`], [`retry`], [`tracked`], [`attach`].
 
 import * as render from "../render"
 import * as cache from "../render/cache"
@@ -39,7 +39,9 @@ pub type Published = #[Bool]
 pub func cold (): Published => #[]
 pub func rejected (published: own Published): Published => published.truncate 0
 
-func publish_sorted (reset: Bool)
+// Prefix slots stay in the identity space even when emitted immediately.
+func publish_sorted (first: U32)
+  -> (reset: Bool)
   -> (dirty: &[U32])
   -> (rows: &[Maybe cache.Stored])
   -> (published: own Published)
@@ -56,7 +58,7 @@ func publish_sorted (reset: Bool)
       let id = if i < edits then dirty[i] else common + (i - edits)
       if i < edits and id >= common:
         continue
-      if let $Just row = rows[id]:
+      if let $Just row = (if id < first then $Nothing else rows[id]):
         if row.extra_count != 0 or id > 16777215:
           return (false, published, frame)
         updates := self + 1
@@ -78,7 +80,7 @@ func publish_sorted (reset: Bool)
       if i < edits and id >= common:
         continue
       let active = false
-      if let $Just row = rows[id]:
+      if let $Just row = (if id < first then $Nothing else rows[id]):
         active := true
         frame.updates := self.push ($render.Instance {
           id, order: id,
@@ -106,9 +108,9 @@ pub func publish_cache (reset: Bool)
   -> (published: own Published)
   -> (frame: own render.FrameAccess): (Bool, Published, render.FrameAccess) =>
     if reset or published.length == 0 or changes.strictly_increasing dirty:
-      return publish_sorted reset dirty rows published frame
+      return publish_sorted 0 reset dirty rows published frame
     let unique = changes.unique dirty
-    return publish_sorted reset (&unique[0..unique.length]) rows published frame
+    return publish_sorted 0 reset (&unique[0..unique.length]) rows published frame
 
 // Share a change journal across tracked component pools. The cache and
 // cursor advance with simulation. Only publication restarts after rejection.
@@ -127,7 +129,182 @@ pub func tracked current
     let (reset, after, ids) = journal.affected_into reader log meta extra ids
     let change = changes.borrow reset ids #[]
     let (cached, _) = cache.update_changes current previous appearances alpha change cached #[]
-    let (ok, published, frame) = publish_sorted reset (&ids[0..ids.length]) (&cached[0..cached.length]) published frame
+    let (ok, published, frame) = publish_sorted 0 reset (&ids[0..ids.length]) (&cached[0..cached.length]) published frame
     if not ok:
       published := rejected self
     return (ok, after, ids, cached, published, frame)
+
+// Pen inserts one retained block between two immediate ranges. Hybrid
+// bounds refer to entity slots, including holes, never compressed draw IDs.
+pub type Strategy is data = $Retained | $Hybrid { first: U32, end: U32 } | $Immediate
+pub type Pipeline is data = $Pipeline {
+  reader: messages.Reader, strategy: Strategy, candidate: Strategy,
+  ids: #[U32], cached: cache.Cache, published: Published,
+}
+
+// Bind separately named owners. Reinitializing after restore starts cold.
+pub func pipeline (meta: messages.Metadata)
+  -> (ids: own #[U32])
+  -> (cached: own cache.Cache)
+  -> (published: own Published): Pipeline =>
+    return $Pipeline {
+      reader: journal.cursor meta, strategy: $Retained, candidate: $Retained,
+      ids: ids.truncate 0, cached: cache.clear cached, published: rejected published,
+    }
+
+// Keep simulation, cursor and sampled rows. Replay all live IDs next frame.
+pub func retry (state: own Pipeline): Pipeline =>
+  state.published := rejected self
+  state.strategy := $Retained
+  state.candidate := $Retained
+  return state
+
+func lower_bound (ids: &[U32]) -> (key: U32): U32 =>
+  let low = 0u32
+  let high = ids.length
+  for 0..32:
+    if low >= high:
+      break
+    let mid = low + (high - low) / 2
+    if ids[mid] < key:
+      low := mid + 1
+    else:
+      high := mid
+  return low
+
+// Sorted unique IDs make matching either edge a monotone predicate.
+func run_length (ids: &[U32]) -> (n: U32) -> (back: Bool): U32 =>
+  let low = 0u32
+  let high = ids.length
+  for 0..32:
+    if low >= high:
+      break
+    let mid = low + (high - low) / 2
+    let matches = if back then ids[ids.length - 1 - mid] == n - 1 - mid else ids[mid] == mid
+    if matches:
+      low := mid + 1
+    else:
+      high := mid
+  return low
+
+func choose (n: U32) -> (dirty: &[U32]): Strategy =>
+  if n == 0 or dirty.length <= n / 8:
+    return $Retained
+  let count = lower_bound dirty n
+  if count == n:
+    return $Immediate
+  if count <= n / 8:
+    return $Retained
+  let first = run_length (&dirty[0..count]) n false
+  let tail = run_length (&dirty[0..count]) n true
+  if first + tail > n / 8:
+    return $Hybrid { first, end: n - tail }
+  return $Retained
+
+// Keep only the edges that moved on both frames. A boundary varying
+// by one row should leave that row in the retained block.
+func confirmed (n: U32) -> (prior: Strategy) -> (candidate: Strategy): Strategy =>
+  if let $Immediate = prior:
+    return candidate
+  if let $Immediate = candidate:
+    return prior
+  if let $Hybrid { first, end } = prior:
+    if let $Hybrid { first: a, end: b } = candidate:
+      let left = min first a
+      let right = max end b
+      if left + (n - right) > n / 8:
+        return $Hybrid { first: left, end: right }
+  return $Retained
+
+func start (strategy: Strategy): U32 => case strategy of
+  $Hybrid { first } => first
+  _ => 0
+
+// Growth and shrink at the far end are handled by publish_sorted. When
+// the near boundary moves, visit exactly the crossing slots and the dirty
+// interior. Each retained identity appears at most once in the transaction.
+func publish_window (old: U32)
+  -> (first: U32)
+  -> (reset: Bool)
+  -> (ids: &[U32])
+  -> (rows: &[Maybe cache.Stored])
+  -> (published: own Published)
+  -> (frame: own render.FrameAccess): (Bool, Published, render.FrameAccess) =>
+    if reset or published.length == 0:
+      return publish_sorted first reset ids rows published frame
+    // The entire new prefix is dirty. Its IDs equal their indices.
+    let b = if ids.length == 0 or ids[ids.length - 1] < rows.length then ids.length else lower_bound ids rows.length
+    if old <= first:
+      return publish_sorted first false (&ids[old..b]) rows published frame
+    let a = lower_bound ids old
+    let crossing: #[U32] = #[i | i <- first..old]
+    if a < b:
+      crossing := self.extend_view (&ids[a..b])
+    return publish_sorted first false (&crossing[0..crossing.length]) rows published frame
+
+func fits (rows: &[Maybe cache.Stored]) -> (already: U32): Bool =>
+  if already > protocol.max_draws:
+    return false
+  let remaining = protocol.max_draws - already
+  if rows.length <= remaining:
+    return true
+  let live = 0u32
+  for row in rows:
+    if let $Just _ = row:
+      live := self + 1
+      if live > remaining:
+        return false
+  return true
+
+// Append the scene after existing immediate draws. This call owns the
+// frame's one retained stream. Use a fresh or begun frame for each call.
+pub func adaptive current
+  -> previous
+  -> appearances
+  -> (alpha: F32)
+  -> (extra: &[U32])
+  -> (log: journal.Journal)
+  -> (meta: messages.Metadata)
+  -> (state: own Pipeline)
+  -> (frame: own render.FrameAccess): (Bool, Pipeline, render.FrameAccess) =>
+    let (reset, after, ids) = journal.affected_into state.reader log meta extra state.ids
+    let n: U32 = current.length
+    let old = start state.strategy
+    let candidate = if reset or n != state.cached.length then $Retained else choose n (&ids[0..ids.length])
+    // A one-frame burst should not evict the host's whole retained scene.
+    let strategy = confirmed n state.candidate candidate
+    state.reader := after
+    state.candidate := candidate
+    state.strategy := strategy
+    state.ids := ids
+    if let $Immediate = strategy:
+      if frame.draws.length <= protocol.max_draws and n <= protocol.max_draws - frame.draws.length:
+        let (cached, _, next) = cache.update_emit current previous appearances alpha state.ids state.cached #[] frame
+        state.cached := cached
+        state.published := rejected self
+        next.updates := self.truncate 0
+        next.removed := self.truncate 0
+        next.settings[0].retained_enabled := false
+        next.settings[0].retained_reset := false
+        next.settings[0].retained_after := 0
+        return (true, state, next)
+      state.strategy := $Retained
+    let change = changes.borrow reset state.ids #[]
+    let (cached, _) = cache.update_changes current previous appearances alpha change state.cached #[]
+    state.cached := cached
+    if not (fits (cache.rows state.cached) frame.draws.length):
+      return (false, retry state, frame)
+    let first = start state.strategy
+    let end = case state.strategy of
+      $Hybrid { end } => end
+      _ => n
+    let (ok, active, next) = publish_window old first reset (&state.ids[0..state.ids.length]) (&state.cached[0..end]) state.published frame
+    state.published := active
+    if not ok:
+      return (false, retry state, next)
+    if first > 0:
+      next.draws := cache.emit_plain_rows cache.all (&state.cached[0..first]) self
+    next.settings[0].retained_after := next.draws.length
+    if end < n:
+      next.draws := cache.emit_plain_rows cache.all (&state.cached[end..n]) self
+    return (true, state, next)
