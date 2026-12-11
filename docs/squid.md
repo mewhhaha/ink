@@ -291,14 +291,35 @@ best first. Include the source index in the comparison if ties must keep
 input order. The heap uses the output array itself and takes
 O(count × log(limit + 1)) time for a positive limit.
 
+For disjoint ranges, call
+`slots := rank.best_ranges_into before candidate bounds ranges limit self`.
+For each range index in `0..ranges`, `bounds` returns a half-open
+`(start, end)` pair. All ranges share the same budget. No temporary array
+of candidates is needed.
+
 For network updates, `interest.select_relevant observer entities budget`
 returns IDs. To reuse storage and read the scores too, declare
 `let slots: #[interest.Scored] = #[]` once and call
 `slots := interest.ranked_into observer entities budget self` per observer.
-A tie favors the lower full-width ID. For morph targets, use
+A tie favors the lower full-width ID.
+
+When many observers query a small part of the same scene, use
+`interest.with_index cell_size entities (func index => ...)`. Inside the
+callback, reuse `slots := interest.indexed_into observer index budget self`.
+Keep the index inside the callback and the entities fixed for its duration.
+The X/Z grid selects candidates. The final radius and score use all three
+coordinates. Start with cells half the typical radius and measure with your
+own distribution. For a single observer or a view covering most of the scene,
+`ranked_into` avoids grid construction and extra storage.
+
+To index another row type, use `spatial.with_cells_by size count point_at consume`.
+The accessor must return the same position for each index across the bounds
+and placement passes. The grid retains source indices and skips nonfinite X/Z.
+
+For morph targets, use
 `active := morph.top_k_into weights k threshold self` with a
 `#[morph.Active]` buffer. Ties in absolute weight favor lower target indices.
-Both functions accept borrowed ranges and replace the previous results.
+The ranking functions accept borrowed ranges and replace the previous results.
 
 ## Maps, sets, deltas and handles
 

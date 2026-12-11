@@ -28,5 +28,11 @@ construction and result transfer.
 - `ranking-interest_wide` gives one observer a budget of one eighth of the
   scene and uses descending full-width IDs. `systems-net_interest_batch`
   keeps the budget at 16 and varies distance.
+- `ranking-observers_scan` and `ranking-observers_indexed` compare 1, 2, 4, 16
+  and 64 observers on the same 8,192 shuffled entities. Each observer has
+  radius 6, a visibility mask and 16 slots. The indexed workload builds one
+  grid with cell width 3 per batch. Both reuse the score buffer. Run
+  `pen tool ink -- bench ranking-observers` to compare the cost including
+  construction against repeated scans.
 - `ranking-morph_slots` chooses eight targets by absolute weight, including
   equal magnitudes of opposite signs.

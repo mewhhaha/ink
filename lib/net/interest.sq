@@ -1,12 +1,13 @@
 //! Server-side Area-Of-Interest (AOI) relevance filtering for bandwidth budgets
 //! and ring-buffered hitbox history rewind for lag-compensated hit detection.
 //!
-//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`rewind_sphere`].
+//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`with_index`], [`indexed_into`], [`rewind_sphere`].
 
 import { Vec3 } from "std/vector"
 import * as vector from "std/vector"
 import * as math from "../math"
 import * as rank from "../rank"
+import * as spatial from "../spatial"
 
 pub type Entity is data = $Entity {
   id: U32,
@@ -40,35 +41,75 @@ pub type Scored is data = $Scored { score: F32, id: U32 }
 func better (a: Scored) -> (b: Scored): Bool =>
   return a.score > b.score or (a.score == b.score and a.id < b.id)
 
+func valid (observer: Observer): Bool =>
+  return math.finite3 observer.position and is_finite observer.radius and observer.radius > 0.0
+
+func evaluate (observer: Observer) -> (r2: F32) -> (e: Entity): Maybe Scored =>
+  if (e.mask & observer.mask) == 0 or not (e.priority > 0.0 and is_finite e.priority):
+    return $Nothing
+  let dx = e.position.x - observer.position.x
+  let dy = e.position.y - observer.position.y
+  let dz = e.position.z - observer.position.z
+  let d2 = dx * dx + dy * dy + dz * dz
+  let dist = 0.0
+  if is_finite r2 and is_finite d2:
+    if d2 > r2:
+      return $Nothing
+    dist := sqrt d2
+  else:
+    // A finite squared distance already guarantees finite coordinates.
+    if not (math.finite3 e.position):
+      return $Nothing
+    dist := scaled_dist3 e.position observer.position
+    if not (is_finite dist) or dist > observer.radius:
+      return $Nothing
+  let score = e.priority / (1.0 + dist * 0.1)
+  if is_finite score and score > 0.0:
+    return $Just ($Scored { score, id: e.id })
+  return $Nothing
+
 /// Keep the best matching entities within radius. Higher priority / (1 + distance * 0.1)
 /// comes first, then lower ID. Reuse out across observers or ticks.
 pub func ranked_into (observer: Observer)
   -> (entities: &[Entity])
   -> (budget: U32)
   -> (out: own #[Scored]): #[Scored] =>
-    if not (math.finite3 observer.position and is_finite observer.radius) or observer.radius <= 0.0:
+    if not (valid observer):
       return out.truncate 0
     let r2 = observer.radius * observer.radius
-    let r2_ok = is_finite r2
-    let ox = observer.position.x
-    let oy = observer.position.y
-    let oz = observer.position.z
-    let candidate = func (i: U32): Maybe Scored =>
-      let e = entities[i]
-      if (e.mask & observer.mask) != 0 and is_finite e.priority and e.priority > 0.0 and math.finite3 e.position:
-        let dx = e.position.x - ox
-        let dy = e.position.y - oy
-        let dz = e.position.z - oz
-        let d2 = dx * dx + dy * dy + dz * dz
-        let dist = if r2_ok and is_finite d2 then (if d2 <= r2 then sqrt d2 else (-1.0)) else (do:
-          let sd = scaled_dist3 e.position observer.position
-          break if is_finite sd and sd <= observer.radius then sd else (-1.0))
-        if dist >= 0.0:
-          let score = e.priority / (1.0 + dist * 0.1)
-          if is_finite score and score > 0.0:
-            return $Just ($Scored { score, id: e.id })
-      return $Nothing
+    let candidate = func (i: U32) => evaluate observer r2 entities[i]
     return rank.best_into better candidate entities.length budget out
+
+pub type Index is data = $Index { entities: &[Entity], cells: spatial.Cells [&[U32], &[U32]] }
+
+/// Share an X/Z grid across observers for the duration of consume. Start with
+/// cells half the usual query radius. Keep entities fixed during the call.
+pub func with_index (cell_size: F32) -> (entities: &[Entity]) -> consume =>
+  let point_at = func (i: U32) => entities[i].position
+  return spatial.with_cells_by cell_size entities.length point_at (func cells => consume ($Index { entities, cells }))
+
+/// Same scores and order as [`ranked_into`]. Only visit rows overlapping
+/// the search area, then test each candidate in all three dimensions.
+pub func indexed_into (observer: Observer)
+  -> (index: Index)
+  -> (budget: U32)
+  -> (out: own #[Scored]): #[Scored] =>
+    if budget == 0 or not (valid observer):
+      return out.truncate 0
+    let r2 = observer.radius * observer.radius
+    // Round the search box outwards so rounded differences on the sphere
+    // boundary stay inside. Use the exact scan for subnormal or overflowing squares.
+    if r2 < 1.17549435e-38 or not (is_finite r2):
+      return ranked_into observer index.entities budget out
+    let grid = index.cells
+    // Four F32 epsilons cover rounding in subtraction and both squares.
+    let reach = observer.radius * 1.0000005
+    let (lx, hx, lz, hz) = spatial.span grid observer.position.x observer.position.z reach
+    let candidate = func (slot: U32) => evaluate observer r2 index.entities[grid.items[slot]]
+    let bounds = func (row: U32) =>
+      let base = (lz + row) * grid.columns
+      return (grid.starts[base + lx], grid.starts[base + hx + 1])
+    return rank.best_ranges_into better candidate bounds (hz - lz + 1) budget out
 
 /// Return just the IDs in the same order as [`ranked_into`].
 pub func select_relevant (observer: Observer) -> (entities: &[Entity]) -> (budget: U32): #[U32] =>

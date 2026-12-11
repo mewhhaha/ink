@@ -57,6 +57,25 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                         *i = u32::MAX - *i;
                     }
                 }
+                "observers_scan" | "observers_indexed" => {
+                    ids.clear();
+                    for i in 0..size as u32 {
+                        let mut matches = Vec::new();
+                        for j in 0..8192u32 {
+                            let cell = j * 4051 % 8192;
+                            let dx = (cell % 128).abs_diff(i * 37 % 128);
+                            let dy = (j % 3).abs_diff(1);
+                            let dz = (cell / 128).abs_diff(i * 19 % 64);
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 <= 36 && (1 + j % 3) & (1 + i % 2) != 0 && j % 31 != 0 {
+                                let score = (j % 31) as f32 / (1.0 + (d2 as f32).sqrt() * 0.1);
+                                matches.push((score, u32::MAX - j));
+                            }
+                        }
+                        matches.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                        ids.extend(matches.iter().take(16).map(|row| row.1));
+                    }
+                }
                 "morph_slots" => {
                     ids.sort_by_key(|&i| 50 - (i % 101).abs_diff(50));
                     ids.truncate(8);
