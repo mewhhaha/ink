@@ -1,11 +1,12 @@
 //! Server-side Area-Of-Interest (AOI) relevance filtering for bandwidth budgets
 //! and ring-buffered hitbox history rewind for lag-compensated hit detection.
 //!
-//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`rewind_sphere`].
+//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`rewind_sphere`].
 
 import { Vec3 } from "std/vector"
 import * as vector from "std/vector"
 import * as math from "../math"
+import * as rank from "../rank"
 
 pub type Entity is data = $Entity {
   id: U32,
@@ -34,55 +35,45 @@ func scaled_dist3 (a: Vec3) -> (b: Vec3): F32 =>
   let sz = hz / m
   return 2.0 * m * sqrt (sx * sx + sy * sy + sz * sz)
 
-// Select up to `budget` entities relevant to `observer` (matching `mask` bits
-// and within `radius`), ordered by descending `priority / (1 + dist * 0.1)`.
-pub func select_relevant (observer: Observer) -> (entities: #[Entity]) -> (budget: U32): #[U32] =>
-  let n = entities.length
-  if n == 0 or budget == 0 or not (math.finite3 observer.position and is_finite observer.radius) or observer.radius <= 0.0:
-    return #[]
-  let r2 = observer.radius * observer.radius
-  let r2_ok = is_finite r2
-  let ox = observer.position.x
-  let oy = observer.position.y
-  let oz = observer.position.z
-  let cand_scores: #[F32] = #[]
-  let cand_ids: #[U32] = #[]
-  for i in 0..n:
-    let e = entities[i]
-    if (e.mask & observer.mask) != 0 and is_finite e.priority and e.priority > 0.0 and math.finite3 e.position:
-      let dx = e.position.x - ox
-      let dy = e.position.y - oy
-      let dz = e.position.z - oz
-      let d2 = dx * dx + dy * dy + dz * dz
-      let dist = if r2_ok and is_finite d2 then (if d2 <= r2 then sqrt d2 else (-1.0)) else (do:
-        let sd = scaled_dist3 e.position observer.position
-        break if is_finite sd and sd <= observer.radius then sd else (-1.0))
-      if dist >= 0.0:
-        let score = e.priority / (1.0 + dist * 0.1)
-        if is_finite score and score > 0.0:
-          cand_scores := self.push score
-          cand_ids := self.push e.id
-  let m = cand_scores.length
-  let cap = min m budget
-  if cap == 0:
-    return #[]
-  let picked = Array.create m false
-  let out = Array.create cap 0
-  for k in 0..cap:
-    let best = 4294967295
-    let best_s: F32 = -1.0
-    let best_id: U32 = 4294967295
-    for i in 0..m:
-      if not picked[i]:
-        let sc = cand_scores[i]
-        let id = cand_ids[i]
-        if best == 4294967295 or sc > best_s or (sc == best_s and id < best_id):
-          best := i
-          best_s := sc
-          best_id := id
-    picked[best] := true
-    out[k] := best_id
-  return out
+pub type Scored is data = $Scored { score: F32, id: U32 }
+
+func better (a: Scored) -> (b: Scored): Bool =>
+  return a.score > b.score or (a.score == b.score and a.id < b.id)
+
+/// Keep the best matching entities within radius. Higher priority / (1 + distance * 0.1)
+/// comes first, then lower ID. Reuse out across observers or ticks.
+pub func ranked_into (observer: Observer)
+  -> (entities: &[Entity])
+  -> (budget: U32)
+  -> (out: own #[Scored]): #[Scored] =>
+    if not (math.finite3 observer.position and is_finite observer.radius) or observer.radius <= 0.0:
+      return out.truncate 0
+    let r2 = observer.radius * observer.radius
+    let r2_ok = is_finite r2
+    let ox = observer.position.x
+    let oy = observer.position.y
+    let oz = observer.position.z
+    let candidate = func (i: U32): Maybe Scored =>
+      let e = entities[i]
+      if (e.mask & observer.mask) != 0 and is_finite e.priority and e.priority > 0.0 and math.finite3 e.position:
+        let dx = e.position.x - ox
+        let dy = e.position.y - oy
+        let dz = e.position.z - oz
+        let d2 = dx * dx + dy * dy + dz * dz
+        let dist = if r2_ok and is_finite d2 then (if d2 <= r2 then sqrt d2 else (-1.0)) else (do:
+          let sd = scaled_dist3 e.position observer.position
+          break if is_finite sd and sd <= observer.radius then sd else (-1.0))
+        if dist >= 0.0:
+          let score = e.priority / (1.0 + dist * 0.1)
+          if is_finite score and score > 0.0:
+            return $Just ($Scored { score, id: e.id })
+      return $Nothing
+    return rank.best_into better candidate entities.length budget out
+
+/// Return just the IDs in the same order as [`ranked_into`].
+pub func select_relevant (observer: Observer) -> (entities: &[Entity]) -> (budget: U32): #[U32] =>
+  let best = ranked_into observer entities budget #[]
+  return @array.generate best.length (func i => best[i].id)
 
 // One timestamped spherical hitbox sample for lag-compensation rewind.
 pub type HitboxSample is data = $HitboxSample {

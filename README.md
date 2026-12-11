@@ -83,7 +83,7 @@ Looking for concise, high-performance usage recipes? Start with the **[Idiomatic
 | Imports | Capabilities |
 | --- | --- |
 | `ink/math`, `ink/numeric`, `ink/transform`, `ink/random`, `ink/noise` | Vectors/quats/rays/matrices, unboxed `Finite`/`NonZeroFinite`/`UnitF32`, compile-time `NanPolicy`, scoped `Numeric` effects, `#for` field NaN guards, affine transforms/pose lerp, explicit PRNG, and 2D/3D fractal noise |
-| `ink/map`, `ink/map/frozen`, `ink/set`, `ink/hash`, `ink/arrays`, `ink/sort`, `ink/lookup` | Caller-owned hash maps/sets, dense read-mostly frozen tables, deterministic U32/text hashes, copies, stable sort, and full-width ID lookup |
+| `ink/map`, `ink/map/frozen`, `ink/set`, `ink/hash`, `ink/arrays`, `ink/sort`, `ink/rank`, `ink/lookup` | Caller-owned hash maps/sets, dense read-mostly frozen tables, deterministic U32/text hashes, copies, stable sorting, bounded selection and full-width ID lookup |
 | `ink/buffer`, `ink/pages`, `ink/graph`, `ink/history`, `ink/statistics` | Explicit chunk builders, paged row storage, compressed adjacency/reachability/dependency waves, bounded ring histories, and counters/stats |
 | `ink/field`, `ink/field/sample`, `ink/field/buckets`, `ink/polar`, `ink/radial`, `ink/text`, `ink/logic` | Dirty tile fields, cubic sampling, occupied-tile buckets, polar grids, SIMD soft radial masks, text helpers, and eager Boolean ops |
 

@@ -42,6 +42,30 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
     let fixture = w.fixture.as_str();
     let eq = |expected: Vec<f64>| assert_eq!(v, expected, "{}({size})", w.name);
     match fixture {
+        "../tests/perf/ranking.sq" => {
+            let mut ids: Vec<_> = (0..size as u32).collect();
+            match entry {
+                "sort_wide" => {
+                    let key = |i: u32| f32::from_bits(i.wrapping_mul(2654435761) & 0xfeff_ffff);
+                    ids.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
+                }
+                "interest_wide" => {
+                    ids.retain(|i| i % 31 != 0);
+                    ids.sort_by_key(|&i| (30 - i % 31, u32::MAX - i));
+                    ids.truncate(size / 8);
+                    for i in &mut ids {
+                        *i = u32::MAX - *i;
+                    }
+                }
+                "morph_slots" => {
+                    ids.sort_by_key(|&i| 50 - (i % 101).abs_diff(50));
+                    ids.truncate(8);
+                }
+                _ => panic!("unknown ranking workload {entry}"),
+            }
+            eq(ids.into_iter().map(f64::from).collect());
+            return;
+        }
         "../tests/perf/queue_bulk.sq" => {
             let n = size as u32;
             let mut words = vec![1, 1, n + 1, n, 1, 1, n];

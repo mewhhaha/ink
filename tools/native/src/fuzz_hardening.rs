@@ -264,6 +264,21 @@ fn fuzz_wire_packets_codecs_sort_and_frozen_map_differential() {
         }
     }
 
+    // Cross the insertion/radix boundary and check stability for every tie,
+    // including signed zeros and NaNs, at the guest's F32 precision.
+    let mut keys = Rng::new(0x875b_32da_145a_740c);
+    for n in [16, 17, 31, 32, 33, 64, 127, 128, 129, 257, 4096] {
+        let xs = keys.floats(n);
+        let mut expected: Vec<_> = (0..n as u32).collect();
+        expected.sort_by(|&a, &b| {
+            let a = xs[a as usize] as f32;
+            let b = xs[b as usize] as f32;
+            a.partial_cmp(&b)
+                .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+        });
+        assert_eq!(f.words("fuzz_sort", xs), expected);
+    }
+
     // Differential oracle for `map/frozen` vs `map.Map`: exact key/value/order/collision parity.
     for i in 0..160 {
         let len = ((rng.u32() % 32) * 2) as usize;

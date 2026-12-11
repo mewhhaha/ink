@@ -1,7 +1,7 @@
 //! Deterministic sorting. Equal keys keep their original order (the sort is
 //! stable), so a result never depends on anything but the input.
 //!
-//! Key items: [`identity`], [`order`], [`order_u32`], [`merge_sort`], [`merge_sort_into`].
+//! Key items: [`identity`], [`order`], [`order_by`], [`order_u32`], [`merge_sort`], [`merge_sort_into`].
 
 pub func identity (n: U32): #[U32] =>
   let out = Array.create n 0
@@ -9,125 +9,95 @@ pub func identity (n: U32): #[U32] =>
     out[i] := i
   return out
 
+// Fold the sign bit into unsigned order. Both zeros and all NaN payloads
+// share their respective keys so a stable pass keeps their source order.
+func float_key (value: F32): U32 =>
+  if value != value:
+    return 0xFFFFFFFF
+  let bits = F32.to_bits (if value == 0.0 then 0.0 else value)
+  return if bits >= 0x80000000 then bits ^ 0xFFFFFFFF else bits ^ 0x80000000
+
 func f32_le (a: F32) -> (b: F32): Bool => a <= b or b != b
 
-// The indices 0..n ordered by ascending `keys`, with stable bottom-up merging.
-// Keys stay readonly. Already ordered inputs cost one pass. NaNs sort stably to the end.
-pub func order (keys: #[F32]): #[U32] =>
+/// Indices in ascending F32 order. Ties keep source order and NaNs come last.
+pub func order (keys: &[F32]): #[U32] =>
   let n = keys.length
-  let in_order = true
   for i in 1..n:
     if not (f32_le keys[i - 1] keys[i]):
-      in_order := false
-      break
-  if in_order:
-    return identity n
-  let ids: #[U32] = identity n
-  if n <= 24:
-    for i in 1..n:
-      let cur = ids[i]
-      let kv = keys[cur]
+      if n <= 128:
+        return short_order f32_le keys
+      return radix float_key keys
+  return identity n
+
+/// Stable indices into the supplied range. Compute one F32 key per row,
+/// in source order, without copying or rearranging the rows.
+pub func order_by (key: a -> F32) -> (rows: &[a]): #[U32] =>
+  let keys = Array.create rows.length 0u32
+  for i in 0..rows.length:
+    keys[i] := float_key (key rows[i])
+  return order_u32 keys
+
+// Avoid histogram setup on short ranges. Sort 16-row runs, then
+// merge them using a single temporary index array.
+func short_order (le: a -> a -> Bool) -> (keys: &[a]): #[U32] =>
+  let n = keys.length
+  let ids = identity n
+  for run in 0..((n + 15) / 16):
+    let low = run * 16
+    for i in low + 1..min n (low + 16):
+      let v = keys[i]
       let j = i
-      for 0..24:
-        if j == 0:
-          break
+      for _ in low..i:
         let prev = ids[j - 1]
-        if f32_le keys[prev] kv:
+        if le keys[prev] v:
           break
         ids[j] := prev
         j := self - 1
-      ids[j] := cur
+      ids[j] := i
+  if n <= 16:
     return ids
-  let run_size: U32 = 16
-  for base in 0..((n + run_size - 1) / run_size):
-    let low = base * run_size
-    let high = min (low + run_size) n
-    for i in (low + 1)..high:
-      let cur = ids[i]
-      let kv = keys[cur]
-      let j = i
-      for 0..16:
-        if j == low:
-          break
-        let prev = ids[j - 1]
-        if f32_le keys[prev] kv:
-          break
-        ids[j] := prev
-        j := self - 1
-      ids[j] := cur
-  let next: #[U32] = Array.create n 0
-  let width = run_size
-  let in_next = false
+  let dst = Array.create n 0
+  let width = 16
   for 0..32:
     if width >= n:
       break
     for run in 0..((n + width * 2 - 1) / (width * 2)):
       let low = run * width * 2
-      let middle = min (low + width) n
-      let high = min (low + width * 2) n
+      let mid = min (low + width) n
+      let high = min (mid + width) n
       let i = low
-      let j = middle
-      if not in_next:
-        for k in low..high:
-          let take_left = if i >= middle
-            then false
-            else if j >= high
-            then true
-            else f32_le keys[ids[i]] keys[ids[j]]
-          if take_left:
-            next[k] := ids[i]
-            i := self + 1
-          else:
-            next[k] := ids[j]
-            j := self + 1
-      else:
-        for k in low..high:
-          let take_left = if i >= middle
-            then false
-            else if j >= high
-            then true
-            else f32_le keys[next[i]] keys[next[j]]
-          if take_left:
-            ids[k] := next[i]
-            i := self + 1
-          else:
-            ids[k] := next[j]
-            j := self + 1
-    in_next := not self
+      let j = mid
+      for k in low..high:
+        if i < mid and (j >= high or le keys[ids[i]] keys[ids[j]]):
+          dst[k] := ids[i]
+          i := self + 1
+        else:
+          dst[k] := ids[j]
+          j := self + 1
+    let tmp = ids
+    ids := dst
+    dst := tmp
     width := self * 2
-  return if in_next then next else ids
+  return ids
 
 // Stable radix ordering with exact full-width unsigned keys.
-pub func order_u32 (keys: #[U32]): #[U32] =>
+pub func order_u32 (keys: &[U32]): #[U32] =>
   let n = keys.length
-  let sorted = true
   for i in 1..n:
     if keys[i - 1] > keys[i]:
-      sorted := false
-      break
+      if n <= 32:
+        return short_order (func (a: U32) -> (b: U32) => a <= b) keys
+      return radix (func (x: U32) => x) keys
+  return identity n
+
+func radix (word: a -> U32) -> (keys: &[a]): #[U32] =>
+  let n = keys.length
   let ids = identity n
-  if sorted:
-    return ids
-  if n <= 32:
-    for i in 1..n:
-      let cur = ids[i]
-      let kv = keys[cur]
-      let j = i
-      for 0..32:
-        if j == 0:
-          break
-        let prev = ids[j - 1]
-        if keys[prev] <= kv:
-          break
-        ids[j] := prev
-        j := self - 1
-      ids[j] := cur
-    return ids
   let next = Array.create n 0
   // Build all four byte histograms in one pass over keys.
   let counts = Array.create 1024 0
   for i in 0..n:
-    let value = keys[i]
+    let value = word keys[i]
     let b0 = value & 255
     let b1 = 256 + ((value >> 8) & 255)
     let b2 = 512 + ((value >> 16) & 255)
@@ -136,34 +106,28 @@ pub func order_u32 (keys: #[U32]): #[U32] =>
     counts[b1] := self + 1
     counts[b2] := self + 1
     counts[b3] := self + 1
-  let in_next = false
-  let first = keys[0]
+  let first = word keys[0]
   for pass in 0..4:
     let shift = pass * 8
     let base = pass * 256
     // A digit every key shares leaves the order as it is.
-    if counts[base + ((first >> shift) & 255)] != n:
-      let start = 0
-      for bucket in 0..256:
-        let count = counts[base + bucket]
-        counts[base + bucket] := start
-        start := self + count
-      if not in_next:
-        for i in 0..n:
-          let id = ids[i]
-          let slot = base + ((keys[id] >> shift) & 255)
-          let at = counts[slot]
-          next[at] := id
-          counts[slot] := at + 1
-      else:
-        for i in 0..n:
-          let id = next[i]
-          let slot = base + ((keys[id] >> shift) & 255)
-          let at = counts[slot]
-          ids[at] := id
-          counts[slot] := at + 1
-      in_next := not self
-  return if in_next then next else ids
+    if counts[base + ((first >> shift) & 255)] == n:
+      continue
+    let start = 0
+    for bucket in 0..256:
+      let count = counts[base + bucket]
+      counts[base + bucket] := start
+      start := self + count
+    for i in 0..n:
+      let id = ids[i]
+      let slot = base + (((word keys[id]) >> shift) & 255)
+      let at = counts[slot]
+      next[at] := id
+      counts[slot] := at + 1
+    let tmp = ids
+    ids := next
+    next := tmp
+  return ids
 
 // Stable bottom-up iterative merge sort with an O(n) already-sorted fast path.
 pub func merge_sort_into (less: a -> a -> Bool) -> (values: own #[a]): #[a] =>

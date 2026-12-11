@@ -2,10 +2,11 @@
 //! and sparse vertex position/normal delta application. Callers own the base
 //! mesh arrays, sparse delta pools, and weight buffers.
 //!
-//! Key items: [`Target`], [`Delta`], [`Active`], [`blend_weights`], [`top_k`].
+//! Key items: [`Target`], [`Delta`], [`Active`], [`blend_weights`], [`top_k`], [`top_k_into`].
 
 import { Vec3 } from "std/vector"
 import * as math from "../math"
+import * as rank from "../rank"
 
 // One morph target's span in the flat delta pool.
 pub type Target is data = $Target { start: U32, count: U32 }
@@ -28,29 +29,28 @@ pub func blend_weights (a: #[F32]) -> (b: #[F32]) -> (t: F32): #[F32] =>
     | i <- 0..count
   ]
 
-// Select up to `k` morph targets with `abs(weight) > threshold`, ordered by
-// descending `abs(weight)` (exact ties keep the lower target index).
-pub func top_k (weights: #[F32]) -> (k: U32) -> (threshold: F32): #[Active] =>
-  if k == 0 or not (is_finite threshold) or threshold < 0.0:
-    return #[]
-  let chosen: #[Active] = #[]
-  for i in 0..weights.length:
-    let w = weights[i]
-    if is_finite w and abs w > threshold:
-      let mag = abs w
-      let insert_at = chosen.length
-      for j in 0..chosen.length:
-        if insert_at == chosen.length and mag > abs chosen[j].weight:
-          insert_at := j
-      if insert_at < k:
-        if chosen.length < k:
-          chosen := self.push ($Active { target: i, weight: w })
-        let tail = chosen.length - 1
-        for step in 0..(tail - insert_at):
-          let idx = tail - step
-          chosen[idx] := chosen[idx - 1]
-        chosen[insert_at] := $Active { target: i, weight: w }
-  return chosen
+func stronger (a: Active) -> (b: Active): Bool =>
+  let x = abs a.weight
+  let y = abs b.weight
+  return x > y or (x == y and a.target < b.target)
+
+/// Select up to k weights above the threshold in descending absolute magnitude.
+/// Exact ties keep the lower target index. Reuse the caller's slot buffer.
+pub func top_k_into (weights: &[F32])
+  -> (k: U32)
+  -> (threshold: F32)
+  -> (out: own #[Active]): #[Active] =>
+    if not (is_finite threshold) or threshold < 0.0:
+      return out.truncate 0
+    let candidate = func (i: U32): Maybe Active =>
+      let w = weights[i]
+      if is_finite w and abs w > threshold:
+        return $Just ($Active { target: i, weight: w })
+      return $Nothing
+    return rank.best_into stronger candidate weights.length k out
+
+pub func top_k (weights: &[F32]) -> (k: U32) -> (threshold: F32): #[Active] =>
+  return top_k_into weights k threshold #[]
 
 // Apply weighted sparse morph deltas to `base_positions` and `base_normals`,
 // renormalizing displaced normals (falling back to the base normal when

@@ -273,6 +273,33 @@ and zero fractal octaves yield zero. Use explicit U32/F32 conversions at packet
 boundaries. F32 cannot preserve every U32 above 2^24: use the U32 ABI, word
 codecs or exact 16-bit halves for identities.
 
+## Ordering and bounded selection
+
+Use `ink/sort` when you need the full permutation. `sort.order` and
+`sort.order_u32` accept arrays and borrowed ranges. For example,
+`sort.order &heights[0..used]` ignores unused capacity. Indices start at zero
+within the supplied range. `sort.order_by (func (p: Point3) => p.z) vertices`
+computes one F32 key per row in source order. All three keep equal keys in
+source order. Both zeros tie and all NaNs sort last. Large unsorted inputs
+use at most four stable byte passes.
+
+Use `ink/rank` for a limited number of slots. With
+`slots := rank.best_into before candidate count limit self`, `candidate i`
+returns `$Just row` or `$Nothing` for each index in `0..count`. A zero limit
+clears the output and skips the scan. The result holds at most `limit` rows,
+best first. Include the source index in the comparison if ties must keep
+input order. The heap uses the output array itself and takes
+O(count × log(limit + 1)) time for a positive limit.
+
+For network updates, `interest.select_relevant observer entities budget`
+returns IDs. To reuse storage and read the scores too, declare
+`let slots: #[interest.Scored] = #[]` once and call
+`slots := interest.ranked_into observer entities budget self` per observer.
+A tie favors the lower full-width ID. For morph targets, use
+`active := morph.top_k_into weights k threshold self` with a
+`#[morph.Active]` buffer. Ties in absolute weight favor lower target indices.
+Both functions accept borrowed ranges and replace the previous results.
+
 ## Maps, sets, deltas and handles
 
 Maps are caller-owned `map.Map [key,value]` values created with `map.empty ()`
@@ -1387,3 +1414,7 @@ away returned zero distance, and the ordered cast benchmark summed to zero
 instead of 24. A callback whose entire body is `@panic` can also trigger
 `STORAGE_UNSUPPORTED` on a later loop when inlined. A named `@[noinline]`
 function keeps the trap in `tests/retained.sq` and compiles.
+
+In `sort.radix`, swapping the source and destination arrays inside a conditional
+can trigger `aliased_update` at the next scatter. Use an early `continue` for
+a uniform digit so the swap follows the scatter unconditionally.
