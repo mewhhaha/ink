@@ -40,5 +40,10 @@ construction and result transfer.
   of 1, 82, 819, 4,096 or 8,192 entities crosses cell boundaries and wraps
   at the scene edges. The native reference computes positions from elapsed
   ticks and checks every returned ID against a full 3D scan and sort.
+- `pen tool ink -- bench ranking-views` compares querying the live grid
+  directly with refreshing cached results. Both runs include grid creation,
+  eight ticks and every selected ID. Of 64 observers, 56 stay put and eight
+  move each tick. Varying the number of moving entities from 1 through 8,
+  82 and 8,192 measures local invalidation through full cache misses.
 - `ranking-morph_slots` chooses eight targets by absolute weight, including
   equal magnitudes of opposite signs.

@@ -1,7 +1,8 @@
 //! Caller-owned flat bounding-volume tree. Refit hands the updated index back.
 //! Callers explicitly copy an index before retaining a snapshot.
 //!
-//! Key items: [`Bounds`], [`Index`], [`Read`], [`Cells`], [`read`].
+//! Key items: [`Bounds`], [`Index`], [`Read`], [`Cells`], [`read`],
+//! [`Grid`], [`build_grid_by`], [`update_grid_by`], [`changed_since`].
 //!
 //! ```squid
 //! import * as math from "ink/math"
@@ -723,6 +724,131 @@ pub func layout_span (grid: CellLayout) =>
     let low_z = cell_index (z - r) grid.front grid.size (grid.rows - 1)
     let high_z = cell_index (z + r) grid.front grid.size (grid.rows - 1)
     return (low_x, high_x, low_z, high_z)
+
+pub type Bucket is data = $Bucket { first: U32, count: U32, revision: U64 }
+pub type Link is data = $Link { cell: U32, prev: U32, next: U32 }
+
+pub type Grid is data = $Grid {
+  layout: CellLayout,
+  revision: U64,
+  buckets: #[Bucket],
+  links: #[Link],
+}
+
+const no_link = 0xFFFFFFFFu32
+
+/// Bind two named pools. Build the grid before its first query and keep
+/// passing its successor to rebuilds so dependent caches see a new revision.
+pub func grid (buckets: own #[Bucket]) -> (links: own #[Link]): Grid =>
+  let layout = $CellLayout { left: 0.0, front: 0.0, size: 1.0, columns: 0, rows: 0 }
+  return $Grid { layout, revision: 0u64, buckets, links }
+
+func bump (revision: U64): U64 =>
+  if revision == 0xFFFFFFFFFFFFFFFFu64:
+    return @panic "spatial grid revision exhausted"
+  return revision + 1u64
+
+func cell_of (layout: CellLayout) -> (point: Vec3): U32 =>
+  if not (is_finite point.x and is_finite point.z):
+    return no_link
+  let x = cell_index point.x layout.left layout.size (layout.columns - 1)
+  let z = cell_index point.z layout.front layout.size (layout.rows - 1)
+  return z * layout.columns + x
+
+// A source index doubles as its link index. Moving a row only changes
+// the two neighbours in its old cell and the head of its new cell.
+@[inline]
+func relink (grid: own Grid)
+  -> (point_at: U32 -> Vec3)
+  -> (count: U32)
+  -> (source: U32 -> U32)
+  -> (building: Bool): Grid =>
+    let $Grid { layout, revision, buckets, links } = grid
+    for j in 0..count:
+      let i = source j
+      let cell = cell_of layout (point_at i)
+      if not building:
+        let old = links[i]
+        // Even a same-cell edit can affect a payload-dependent query.
+        if old.cell != no_link:
+          buckets[old.cell].revision := revision
+        if cell == old.cell:
+          continue
+        if old.cell != no_link:
+          if old.prev == no_link:
+            buckets[old.cell].first := old.next
+          else:
+            links[old.prev].next := old.next
+          if old.next != no_link:
+            links[old.next].prev := old.prev
+          buckets[old.cell].count := self - 1
+      let next = no_link
+      if cell != no_link:
+        next := buckets[cell].first
+        if next != no_link:
+          links[next].prev := i
+        buckets[cell] := $Bucket { first: i, count: buckets[cell].count + 1, revision }
+      let node = $Link { cell, prev: no_link, next }
+      if building:
+        links := self.push node
+      else:
+        links[i] := node
+    return $Grid { layout, revision, buckets, links }
+
+func populate (grid: own Grid) -> (n: U32) -> (point_at: U32 -> Vec3): Grid =>
+  let $Grid { layout, revision, buckets, links } = grid
+  let cells = layout.columns * layout.rows
+  buckets := self.truncate 0
+  buckets := self.reserve cells
+  for _ in 0..cells:
+    buckets := self.push ($Bucket { first: no_link, count: 0, revision })
+  links := self.truncate 0
+  links := self.reserve n
+  return relink ($Grid { layout, revision, buckets, links }) point_at n identity true
+
+/// Fit and populate a live X/Z grid. Read positions in source order for
+/// bounds and again for links. A rebuild invalidates every cell.
+pub func build_grid_by (cell_size: F32)
+  -> (n: U32)
+  -> (point_at: U32 -> Vec3)
+  -> (grid: own Grid): Grid =>
+    let (layout, _) = cell_layout cell_size n point_at
+    grid.layout := layout
+    grid.revision := bump self
+    return populate grid n point_at
+
+/// Mark edits to positions or payloads. Supply a stable position accessor.
+/// A full dirty list refills the grid in source order using the same bounds.
+pub func update_grid_by (grid: own Grid)
+  -> (n: U32)
+  -> (point_at: U32 -> Vec3)
+  -> (dirty: &[U32]): Grid =>
+    if n != grid.links.length or grid.revision == 0u64:
+      return @panic "spatial grid requires a build for this source length"
+    if dirty.length == 0:
+      return grid
+    grid.revision := bump self
+    if dirty.length >= n:
+      for i in dirty:
+        if i >= n:
+          return @panic "spatial grid dirty index out of bounds"
+      return populate grid n point_at
+    return relink grid point_at dirty.length (func i => dirty[i]) false
+
+/// Check the cells overlapped by a square against a prior revision of
+/// this grid. Both the old and new cells of a moved source are marked.
+pub func changed_since (grid: Grid) -> (revision: U64) -> (at: Vec3) -> (reach: F32): Bool =>
+  if revision == 0u64 or revision > grid.revision or not (is_finite at.x and is_finite at.z and is_finite reach) or reach < 0.0:
+    return true
+  if revision == grid.revision:
+    return false
+  let (lx, hx, lz, hz) = layout_span grid.layout at.x at.z reach
+  for z in lz..(hz + 1):
+    let base = z * grid.layout.columns
+    for i in (base + lx)..(base + hx + 1):
+      if grid.buckets[i].revision > revision:
+        return true
+  return false
 
 func within_radius3 (px: F32)
   -> (py: F32)

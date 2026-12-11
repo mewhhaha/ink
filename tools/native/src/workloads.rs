@@ -57,15 +57,28 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                         *i = u32::MAX - *i;
                     }
                 }
-                "observers_scan" | "observers_indexed" | "ticks_rebuild" | "ticks_update" => {
+                "observers_scan" | "observers_indexed" | "ticks_rebuild" | "ticks_update"
+                | "views_query" | "views_cached" => {
                     ids.clear();
-                    let moving = entry.starts_with("ticks_");
-                    let queries = if moving { 8 * 16 } else { size as u32 };
-                    for i in 0..queries {
+                    let (ticks, observers) = if entry.starts_with("views_") {
+                        (8, 64)
+                    } else if entry.starts_with("ticks_") {
+                        (8, 16)
+                    } else {
+                        (1, size as u32)
+                    };
+                    for query in 0..ticks * observers {
+                        let tick = query / observers;
+                        let slot = query % observers;
+                        let i = if entry.starts_with("views_") {
+                            if slot < 8 { slot + tick * 13 } else { slot }
+                        } else {
+                            query
+                        };
                         let mut matches = Vec::new();
                         for j in 0..8192u32 {
                             let cell = j * 4051 % 8192;
-                            let steps = if moving && j < size as u32 { i / 16 } else { 0 };
+                            let steps = if j < size as u32 { tick } else { 0 };
                             let dx = ((cell % 128 + steps * 5) % 128).abs_diff(i * 37 % 128);
                             let dy = (j % 3).abs_diff(1);
                             let dz = ((cell / 128 + steps * 3) % 64).abs_diff(i * 19 % 64);

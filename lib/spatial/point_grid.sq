@@ -1,49 +1,27 @@
 //! Append-only floor-plane points with caller-owned flat hash chains. Source
 //! indices stay stable; payloads and deletion/eligibility belong to the caller.
 //!
-//! Key items: [`Point`], [`Grid`], [`Storage`], [`Span`], [`save_rows`].
+//! Key items: [`Point`], [`Grid`], [`Storage`], [`Stored`], [`store`].
 
+import * as array from "../arrays"
 import * as pages from "../pages"
 import { Vec3 } from "std/vector"
 
 pub type Point is data = $Point { x: F32, z: F32, cx: F32, cz: F32, next: U32 }
 pub type Grid [heads, points] is data = $Grid { size: F32, mask: U32, heads: heads, points: points }
 pub type Storage is data = $Storage { heads: #[U32], points: #[Point] }
-pub type Span is data = $Span { start: U32, count: U32, capacity: U32 }
-pub type Stored is data = $Stored { size: F32, mask: U32, heads: Span, points: Span }
-
-pub func save_rows (destination: own #[a]) -> (previous: Span) -> source: (Span, #[a]) =>
-  let start = previous.start
-  let capacity = previous.capacity
-  if source.length > capacity:
-    start := destination.length
-    capacity := max source.length (max 16 (capacity * 2))
-    destination := self.reserve capacity
-    for index in 0..source.length:
-      destination := self.push (source.at index)
-    let first = source.at 0
-    for _ in source.length..capacity:
-      destination := self.push first
-    return ($Span { start, count: source.length, capacity }, destination)
-  for index in 0..source.length:
-    if start + index < destination.length:
-      destination[start + index] := source.at index
-    else:
-      destination := self.push (source.at index)
-  return ($Span { start, count: source.length, capacity }, destination)
-
-pub const empty_span = $Span { start: 0, count: 0, capacity: 0 }
+pub type Stored is data = $Stored { size: F32, mask: U32, heads: array.Span, points: array.Span }
 
 pub func store (storage: own Storage) -> (previous: Maybe Stored) -> grid: (Stored, Storage) =>
   let heads = case previous of
     $Just old => old.heads
-    $Nothing => empty_span
+    $Nothing => array.empty_span
   let points = case previous of
     $Just old => old.points
-    $Nothing => empty_span
-  let (next_heads, h_buf) = save_rows storage.heads heads grid.heads
+    $Nothing => array.empty_span
+  let (next_heads, h_buf) = array.save_rows storage.heads heads 16 grid.heads
   storage.heads := h_buf
-  let (next_points, p_buf) = save_rows storage.points points grid.points
+  let (next_points, p_buf) = array.save_rows storage.points points 16 grid.points
   storage.points := p_buf
   return ($Stored { size: grid.size, mask: grid.mask, heads: next_heads, points: next_points }, storage)
 
@@ -139,8 +117,8 @@ pub func build_into (storage: own Storage)
           let first = points[0]
           for _ in n..p_cap:
             points := self.push first
-        let h_span = $Span { start: 0, count: buckets, capacity: buckets }
-        let p_span = $Span { start: 0, count: n, capacity: p_cap }
+        let h_span = $array.Span { start: 0, count: buckets, capacity: buckets }
+        let p_span = $array.Span { start: 0, count: n, capacity: p_cap }
         return ($Stored { size, mask, heads: h_span, points: p_span }, $Storage { heads, points })
     return store storage previous (build_columns size hint positions)
 
@@ -168,8 +146,8 @@ pub func rebuild (size: F32)
       p.next := storage.heads[key]
       storage.heads[key] := index + 1
       storage.points := pages.push p self
-    let heads = $Span { start: 0, count: buckets, capacity: buckets }
-    let points = $Span { start: 0, count: positions.length, capacity: positions.length }
+    let heads = $array.Span { start: 0, count: buckets, capacity: buckets }
+    let points = $array.Span { start: 0, count: positions.length, capacity: positions.length }
     return ($Stored { size, mask, heads, points }, storage)
 
 // Old grid descriptors may start partway into either pool. Only the current
@@ -204,7 +182,7 @@ pub func push_stored (storage: own Storage) -> (stored: Stored) -> (at: Vec3): (
       storage.points := self.push p
     for offset in 0..old.count:
       storage.points[start + offset] := storage.points[old.start + offset]
-    stored.points := $Span { start, count: old.count, capacity }
+    stored.points := $array.Span { start, count: old.count, capacity }
   storage.points[stored.points.start + index] := p
   storage.heads[stored.heads.start + key] := index + 1
   stored.points.count := index + 1

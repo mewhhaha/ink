@@ -3,6 +3,7 @@ import * as music from "ink/audio/music"
 import * as gestures from "ink/input/gestures"
 import * as math from "ink/math"
 import * as interest from "ink/net/interest"
+import * as spatial from "ink/spatial"
 import * as predict from "ink/net/predict"
 import * as ribbons from "ink/particles/ribbons"
 import * as streaming from "ink/render/streaming"
@@ -387,7 +388,7 @@ test "interest grid matches full 3D scores across cells and extreme radii":
   use test.holds "same IDs and scores after reusing the grid and results" same
   return ()
 
-func grid_matches_scan (grid: interest.Grid) -> (entities: &[interest.Entity]): Bool =>
+func grid_matches_scan (grid: spatial.Grid) -> (entities: &[interest.Entity]): Bool =>
   let slots: #[interest.Scored] = #[]
   for x in #[0.0, 9.0, 100.0, -100.0]:
     let observer = $interest.Observer { position: math.vec3 x 0.0 0.0, radius: 2.0, mask: 1 }
@@ -409,9 +410,9 @@ test "interest grid tracks dirty source rows and reads current payloads":
   })
   entities[4].position := math.vec3 9.0 0.0 0.0
   entities[5].position := invalid
-  let buckets: #[interest.Bucket] = #[]
-  let links: #[interest.Link] = #[]
-  let grid = interest.build_grid 1.0 entities buckets links
+  let buckets: #[spatial.Bucket] = #[]
+  let links: #[spatial.Link] = #[]
+  let grid = interest.build_grid 1.0 entities (spatial.grid buckets links)
   let built = grid_matches_scan grid entities
   entities[1].position := entities[4].position
   entities[3].position := invalid
@@ -429,7 +430,7 @@ test "interest grid tracks dirty source rows and reads current payloads":
   entities[5].position.y := 10.0
   grid := interest.update_grid self entities #[]
   let payload = grid_matches_scan grid entities
-  grid := interest.build_grid 2.0 &entities[1..4] grid.buckets grid.links
+  grid := interest.build_grid 2.0 &entities[1..4] self
   let rebuilt = grid_matches_scan grid &entities[1..4]
   entities[1].position := math.zero3
   entities[1].mask := 1
@@ -443,4 +444,116 @@ test "interest grid tracks dirty source rows and reads current payloads":
   use test.holds "mask, priority and height without a grid edit" payload
   use test.holds "rebuild into existing pools with a shorter slice" rebuilt
   use test.holds "full dirty list uses slice-relative slots" refilled
+  return ()
+
+func selection_matches (cache: interest.Cache)
+  -> (slot: U32)
+  -> (observer: interest.Observer)
+  -> (entities: &[interest.Entity])
+  -> (budget: U32): Bool =>
+    let actual = interest.results cache slot
+    let expected = interest.ranked_into observer entities budget #[]
+    if actual.length != expected.length:
+      return false
+    for i in 0..actual.length:
+      if actual[i].id != expected[i].id or actual[i].score != expected[i].score:
+        return false
+    return true
+
+@[test.suite]
+test "interest cache skips distant edits and invalidates both ends of a move":
+  let entities = #[
+    $interest.Entity { id: 0xFFFFFFFF, position: math.zero3, priority: 2.0, mask: 1 },
+    $interest.Entity { id: 7, position: math.vec3 1.0 0.0 0.0, priority: 1.0, mask: 1 },
+    $interest.Entity { id: 8, position: math.vec3 50.0 0.0 0.0, priority: 1.0, mask: 1 },
+    $interest.Entity { id: 9, position: math.vec3 25.0 0.0 0.0, priority: 1.0, mask: 1 },
+  ]
+  let buckets: #[spatial.Bucket] = #[]
+  let links: #[spatial.Link] = #[]
+  let grid = interest.build_grid 2.0 entities (spatial.grid buckets links)
+  let watches = Array.create 2 interest.cold
+  let scores: #[interest.Scored] = #[]
+  let scratch: #[interest.Scored] = #[]
+  let cache = $interest.Cache { watches, scores, scratch }
+  let near = $interest.Observer { position: math.zero3, radius: 3.0, mask: 1 }
+  let far = $interest.Observer { position: entities[2].position, radius: 3.0, mask: 1 }
+  cache := interest.refresh self 0 near grid entities 1
+  cache := interest.refresh self 1 far grid entities 4
+  let initial = cache.watches[0].revision
+  entities[2].priority := 5.0
+  grid := interest.update_grid self entities #[2]
+  cache := interest.refresh self 0 near grid entities 1
+  let reused = cache.watches[0].revision == initial and initial != grid.revision
+  cache := interest.refresh self 1 far grid entities 4
+  entities[0].position := far.position
+  grid := interest.update_grid self entities #[0]
+  // Neither observer queried the grid at the revision of the crossing.
+  entities[3].id := 42
+  grid := interest.update_grid self entities #[3]
+  cache := interest.refresh self 0 near grid entities 1
+  cache := interest.refresh self 1 far grid entities 4
+  let crossed = selection_matches cache 0 near entities 1 and selection_matches cache 1 far entities 4
+  entities[0].position := math.zero3
+  grid := interest.update_grid self entities #[0, 0]
+  cache := interest.refresh self 1 far grid entities 4
+  cache := interest.refresh self 0 near grid entities 4
+  let grown = selection_matches cache 0 near entities 4 and selection_matches cache 1 far entities 4
+  entities[0].priority := 9.0
+  grid := interest.build_grid 5.0 entities self
+  cache := interest.refresh self 0 near grid entities 4
+  let rebuilt = selection_matches cache 0 near entities 4
+  use test.holds "distant edit keeps the prior ranking" reused
+  use test.holds "leaving and entering observers catch up after skipped ticks" crossed
+  use test.holds "two result spans remain independent across growth" grown
+  use test.holds "a same-length rebuild discards old rankings" rebuilt
+  return ()
+
+@[test.suite]
+test "interest cache respects payload, observer, budget and extreme radius changes":
+  let entities = #[
+    $interest.Entity { id: 3, position: math.zero3, priority: 1.0, mask: 1 },
+    $interest.Entity { id: 4, position: math.zero3, priority: 2.0, mask: 1 },
+  ]
+  let buckets: #[spatial.Bucket] = #[]
+  let links: #[spatial.Link] = #[]
+  let grid = interest.build_grid 2.0 entities (spatial.grid buckets links)
+  let watches = Array.create 1 interest.cold
+  let scores: #[interest.Scored] = #[]
+  let scratch: #[interest.Scored] = #[]
+  let cache = $interest.Cache { watches, scores, scratch }
+  let observer = $interest.Observer { position: math.zero3, radius: 2.0, mask: 1 }
+  let ok = true
+  let budget = 2
+  for step in 0..14:
+    if step == 1:
+      entities[1].position.x := 1.0
+    if step == 2:
+      entities[1].id := 0xFFFFFFFE
+    if step == 3:
+      entities[1].priority := 0.5
+    if step == 4:
+      entities[1].position.y := 4.0
+    if step == 5:
+      entities[1].position.y := 0.0
+    if step == 6:
+      entities[1].mask := 2
+    if step == 7:
+      observer.mask := 2
+    if step == 8:
+      observer.radius := 0.5
+    if step == 9:
+      observer.position.x := 1.0
+    if step == 10:
+      budget := 0
+    if step == 11:
+      budget := 2
+    if step == 12:
+      observer.radius := 1.0e30
+    if step == 13:
+      entities[1].priority := 5.0
+    if (step > 0 and step <= 6) or step == 13:
+      grid := interest.update_grid self entities #[1]
+    cache := interest.refresh self 0 observer grid entities budget
+    ok := self and selection_matches cache 0 observer entities budget
+  use test.holds "every refresh matches the uncached scores and IDs" ok
   return ()

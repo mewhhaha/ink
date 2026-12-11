@@ -2,13 +2,14 @@
 //! and ring-buffered hitbox history rewind for lag-compensated hit detection.
 //!
 //! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`with_index`], [`indexed_into`],
-//! [`build_grid`], [`update_grid`], [`grid_into`], [`rewind_sphere`].
+//! [`build_grid`], [`update_grid`], [`grid_into`], [`refresh`], [`results`], [`rewind_sphere`].
 
 import { Vec3 } from "std/vector"
 import * as vector from "std/vector"
 import * as math from "../math"
 import * as rank from "../rank"
 import * as spatial from "../spatial"
+import * as array from "../arrays"
 
 pub type Entity is data = $Entity {
   id: U32,
@@ -116,105 +117,27 @@ pub func indexed_into (observer: Observer)
       return (grid.starts[base + lx], grid.starts[base + hx + 1])
     return rank.best_ranges_into better candidate bounds (hz - lz + 1) budget out
 
-pub type Bucket is data = $Bucket { first: U32, count: U32 }
-pub type Link is data = $Link { cell: U32, prev: U32, next: U32 }
-
-pub type Grid is data = $Grid {
-  layout: spatial.CellLayout,
-  buckets: #[Bucket],
-  links: #[Link],
-}
-
-const none = 0xFFFFFFFFu32
-
-func cell_of (layout: spatial.CellLayout) -> (point: Vec3): U32 =>
-  if not (is_finite point.x and is_finite point.z):
-    return none
-  let x = spatial.cell_index point.x layout.left layout.size (layout.columns - 1)
-  let z = spatial.cell_index point.z layout.front layout.size (layout.rows - 1)
-  return z * layout.columns + x
-
-// A source index doubles as its link index. Moving a row only changes
-// the two neighbours in its old cell and the head of its new cell.
-@[inline]
-func relink (grid: own Grid)
-  -> (entities: &[Entity])
-  -> (count: U32)
-  -> (source: U32 -> U32)
-  -> (building: Bool): Grid =>
-    let $Grid { layout, buckets, links } = grid
-    for j in 0..count:
-      let i = source j
-      let cell = cell_of layout entities[i].position
-      if not building:
-        let old = links[i]
-        if cell == old.cell:
-          continue
-        if old.cell != none:
-          if old.prev == none:
-            buckets[old.cell].first := old.next
-          else:
-            links[old.prev].next := old.next
-          if old.next != none:
-            links[old.next].prev := old.prev
-          buckets[old.cell].count := self - 1
-      let next = none
-      if cell != none:
-        next := buckets[cell].first
-        if next != none:
-          links[next].prev := i
-        buckets[cell] := $Bucket { first: i, count: buckets[cell].count + 1 }
-      let node = $Link { cell, prev: none, next }
-      if building:
-        links := self.push node
-      else:
-        links[i] := node
-    return $Grid { layout, buckets, links }
-
-func populate (layout: spatial.CellLayout)
-  -> (entities: &[Entity])
-  -> (buckets: own #[Bucket])
-  -> (links: own #[Link]): Grid =>
-    let cells = layout.columns * layout.rows
-    buckets := self.truncate 0
-    buckets := self.reserve cells
-    for _ in 0..cells:
-      buckets := self.push ($Bucket { first: none, count: 0 })
-    links := self.truncate 0
-    links := self.reserve entities.length
-    let grid = $Grid { layout, buckets, links }
-    return relink grid entities entities.length identity true
-
-/// Build a live grid in two caller-owned pools. Rebuild when entity slots
-/// change or when the scene moves far from the original bounds.
+/// Build or refit the grid bounds. Keep its revision history across rebuilds.
 pub func build_grid (cell_size: F32)
   -> (entities: &[Entity])
-  -> (buckets: own #[Bucket])
-  -> (links: own #[Link]): Grid =>
-    let (layout, _) = spatial.cell_layout cell_size entities.length (func i => entities[i].position)
-    return populate layout entities buckets links
+  -> (grid: own spatial.Grid): spatial.Grid =>
+    return spatial.build_grid_by cell_size entities.length (func i => entities[i].position) grid
 
-/// Pass source indices whose X or Z changed. Duplicates are harmless.
-/// A list as long as the entity array refills all cells in the same layout.
-pub func update_grid (grid: own Grid) -> (entities: &[Entity]) -> (dirty: &[U32]): Grid =>
-  if entities.length != grid.links.length:
-    return @panic "interest grid needs rebuilding after a length change"
-  // A full dirty list can refill the old layout without unlinking each row.
-  if dirty.length >= entities.length and dirty.length > 0:
-    for i in dirty:
-      if i >= entities.length:
-        return @panic "interest grid dirty index out of bounds"
-    return populate grid.layout entities grid.buckets grid.links
-  return relink grid entities dirty.length (func i => dirty[i]) false
+/// For cached queries, include every change to position, ID, mask or priority.
+/// Uncached queries only require X/Z changes. Use source indices, not IDs.
+pub func update_grid (grid: own spatial.Grid)
+  -> (entities: &[Entity])
+  -> (dirty: &[U32]): spatial.Grid =>
+    return spatial.update_grid_by grid entities.length (func i => entities[i].position) dirty
 
 /// Query the updated grid against current entities. Scores, masks, IDs and
 /// heights are read directly and need no grid updates.
 pub func grid_into (observer: Observer)
-  -> (grid: Grid)
+  -> (grid: spatial.Grid)
   -> (entities: &[Entity])
   -> (budget: U32)
   -> (out: own #[Scored]): #[Scored] =>
-    if entities.length != grid.links.length:
+    if grid.revision == 0u64 or entities.length != grid.links.length:
       return @panic "interest grid needs rebuilding after a length change"
     if budget == 0 or not (valid observer):
       return out.truncate 0
@@ -230,6 +153,68 @@ pub func grid_into (observer: Observer)
     let candidate = func (i: U32) => evaluate observer r2 entities[i]
     let next = func (i: U32) => grid.links[i].next
     return rank.best_chains_into better candidate chain next (width * (hz - lz + 1)) budget out
+
+/// One slot per observer. The revision identifies the last ranking.
+pub type Watch is data = $Watch {
+  observer: Observer,
+  budget: U32,
+  revision: U64,
+  span: array.Span,
+}
+
+pub const cold = $Watch {
+  observer: $Observer { position: math.zero3, radius: 0.0, mask: 0 },
+  budget: 0, revision: 0u64, span: array.empty_span,
+}
+
+/// Bind separately named pools to a single grid. Start watches cold and
+/// scores empty. Discard these results on restore or replacement of the grid.
+pub type Cache is data = $Cache {
+  watches: #[Watch],
+  scores: #[Scored],
+  scratch: #[Scored],
+}
+
+func reusable (watch: Watch)
+  -> (observer: Observer)
+  -> (grid: spatial.Grid)
+  -> (budget: U32): Bool =>
+    let before = watch.observer
+    if watch.revision == 0u64 or watch.budget != budget or before.mask != observer.mask or before.radius != observer.radius:
+      return false
+    if before.position.x != observer.position.x or before.position.y != observer.position.y or before.position.z != observer.position.z:
+      return false
+    if watch.revision == grid.revision:
+      return true
+    if budget == 0 or not (valid observer):
+      return false
+    // Extreme radii use the full scan, so any grid edit can matter.
+    let reach = grid_reach observer.radius (observer.radius * observer.radius)
+    return reach > 0.0 and not (spatial.changed_since grid watch.revision observer.position reach)
+
+/// Update one observer slot. Report payload edits as well as movement to
+/// [`update_grid`] before refreshing. Skipped ticks require no special handling.
+pub func refresh (cache: own Cache)
+  -> (slot: U32)
+  -> (observer: Observer)
+  -> (grid: spatial.Grid)
+  -> (entities: &[Entity])
+  -> (budget: U32): Cache =>
+    if grid.revision == 0u64 or grid.links.length != entities.length:
+      return @panic "interest grid requires a build for this source length"
+    let watch = cache.watches[slot]
+    if reusable watch observer grid budget:
+      return cache
+    cache.scratch := grid_into observer grid entities budget self
+    let (span, scores) = array.save_rows cache.scores watch.span 1 cache.scratch
+    cache.scores := scores
+    cache.watches[slot] := $Watch { observer, budget, revision: grid.revision, span }
+    return cache
+
+/// Borrow the last selection in a slot until the next cache write.
+pub func results (cache: Cache) -> (slot: U32): &[Scored] =>
+  let span = cache.watches[slot].span
+  return &cache.scores[span.start..span.start + span.count]
 
 /// Return just the IDs in the same order as [`ranked_into`].
 pub func select_relevant (observer: Observer) -> (entities: &[Entity]) -> (budget: U32): #[U32] =>

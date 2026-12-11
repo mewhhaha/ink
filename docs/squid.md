@@ -305,6 +305,11 @@ of candidates is needed. For linked rows, use
 Each chain supplies a first index and a count. The traversal calls `next`
 after each candidate, including the last one.
 
+For morph targets, use
+`active := morph.top_k_into weights k threshold self` with a
+`#[morph.Active]` buffer. Ties in absolute weight favor lower target indices.
+The weight range may be borrowed. Each call replaces the previous results.
+
 For network updates, `interest.select_relevant observer entities budget`
 returns IDs. To reuse storage and read the scores too, declare
 `let slots: #[interest.Scored] = #[]` once and call
@@ -324,40 +329,71 @@ own distribution. For a single observer or a view covering most of the scene,
 
 When source slots are stable, retain a live grid alongside the entity array.
 
-1. Declare `let buckets: #[interest.Bucket] = #[]` and
-   `let links: #[interest.Link] = #[]` separately. Build once with
-   `let grid = interest.build_grid cell_size entities buckets links`.
-2. After movement, call `grid := interest.update_grid self entities dirty`
-   once before querying. Pass source indices relative to the supplied range
-   for all X/Z changes, including transitions to or from nonfinite coordinates.
-   Duplicates are safe. Skip this call when only IDs, masks, priorities or
-   heights change.
-3. For each observer, reuse
+1. Declare `let buckets: #[spatial.Bucket] = #[]` and
+   `let links: #[spatial.Link] = #[]` separately. Build once with
+   `let grid = interest.build_grid cell_size entities (spatial.grid buckets links)`.
+2. After editing entities, call `grid := interest.update_grid self entities dirty`
+   before querying. Use source indices relative to the supplied range.
+   Include all X/Z changes, even transitions to or from nonfinite coordinates.
+   Duplicates are safe. **For cached observers, also include changes to height,
+   ID, mask and priority.** Omitted edits can leave old results in the cache.
+3. For a fresh query, reuse
    `slots := interest.grid_into observer grid entities budget self`.
+   It reads heights, IDs, masks and priorities directly.
 
-For sparse updates, moving within a cell leaves the links untouched.
-Crossing a cell boundary takes constant time per dirty slot. A dirty list at least as long as the
-entity array refills the cells in the existing layout. The grid retains
-12 bytes per source slot and 8 bytes per cell, excluding array capacity
-and descriptors. It keeps no borrow of the entities.
+Each dirty slot takes constant time to update. Movement within a cell marks
+its revision without changing links. A list at least as long as the entity
+array refills the cells in the existing layout. The grid retains 12 bytes
+per source slot and 16 bytes per cell, excluding spare capacity and descriptors.
+It keeps no borrow of the entities.
 
 Rebuild after reordering or resizing with
-`grid := interest.build_grid cell_size entities grid.buckets grid.links`.
-Positions outside the initial bounds still match correctly, but collect
-in edge cells. Rebuild to fit the bounds again if many entities move away.
-See [the two tick benchmarks](benchmarks.md#ordering-and-selection) to
-compare against rebuilding a packed grid on each tick.
+`grid := interest.build_grid cell_size entities self`. Passing the existing grid
+preserves the revision sequence and invalidates every cached neighbourhood.
+Outlying positions still match correctly, but collect in edge cells. Rebuild
+to fit the bounds again if many entities move away.
 
-### Other position and weight data
+### Caching observer results
 
-To index another row type, use `spatial.with_cells_by size count point_at consume`.
+Use a cache when observers often stay still and edits are local. When most
+observers move or their cells change each tick, `grid_into` avoids the cache
+checks and result copies. Compare the [observer benchmarks](benchmarks.md#ordering-and-selection)
+on a representative scene.
+
+Declare `let watches = Array.create observer_count interest.cold`,
+`let scores: #[interest.Scored] = #[]` and `let scratch: #[interest.Scored] = #[]`.
+Bind them once with `let cache = $interest.Cache { watches, scores, scratch }`.
+Use one slot per observer, from zero through `observer_count - 1`.
+
+- Call `cache := interest.refresh self slot observer grid entities budget`
+  before reading. An observer can skip ticks. Its position, radius, mask,
+  budget and the revisions in the query square determine reuse. A move
+  between cells marks both ends. Extreme radii that require a full scan
+  invalidate on any grid edit.
+- Read `interest.results cache slot` until the next cache write. This borrowed
+  range contains the same scores and IDs as a fresh query. Each slot retains
+  its own result span. Growing it can relocate the span in the scores pool.
+- Keep the cache with one grid and its successors. Start cold with empty
+  pools on restore or when binding a different grid. Revisions are local to
+  each grid.
+
+### Live cells for other systems
+
+`spatial.build_grid_by cell_size count point_at grid` and
+`spatial.update_grid_by grid count point_at dirty` take a stable accessor
+from source index to position. Use `spatial.layout_span grid.layout x z reach`
+for the inclusive cell rectangle. For each bucket, start at `bucket.first`
+and follow `grid.links[i].next` exactly `bucket.count` times. Store the grid's
+U64 revision alongside a derived result. For the same square on a later
+tick, `spatial.changed_since grid revision center reach` checks for edits.
+
+Both stored point grids and observer results use `arrays.Span`. To store a
+variable number of rows yourself, `arrays.save_rows pool span minimum rows`
+returns the updated span and pool. The minimum sets the initial capacity.
+
+For a temporary packed grid, use `spatial.with_cells_by size count point_at consume`.
 The accessor must return the same position for each index across the bounds
 and placement passes. The grid retains source indices and skips nonfinite X/Z.
-
-For morph targets, use
-`active := morph.top_k_into weights k threshold self` with a
-`#[morph.Active]` buffer. Ties in absolute weight favor lower target indices.
-The ranking functions accept borrowed ranges and replace the previous results.
 
 ## Maps, sets, deltas and handles
 
