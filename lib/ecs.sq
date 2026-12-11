@@ -813,18 +813,15 @@ pub func copy_into copy_value -> (destination: own Pool a) -> (source: Pool a): 
   return $Pool { extent, flags: 1, meta: next_meta, values: d_vals }
 
 pub func indices (alive: Entities) -> pool: #[U32] =>
-  let selected: #[U32] = #[]
-  return indices_into alive pool selected
-
-pub func indices_into (alive: Entities) -> pool -> (selected: own #[U32]): #[U32] =>
-  selected := self.truncate 0
   let limit = min alive.count pool.extent
   if limit == 0:
-    return selected
+    let empty: #[U32] = #[]
+    return empty
   let a_words = alive.words
   let flags = pool.flags
   if flags == 0:
-    selected := self.reserve limit
+    let selected = Array.create limit 0
+    let out: U32 = 0
     let full = limit >> 6
     for wi in 0..full:
       let w = a_words[wi]
@@ -833,12 +830,14 @@ pub func indices_into (alive: Entities) -> pool -> (selected: own #[U32]): #[U32
       let base = wi << 6
       if U64.eq w all64:
         for b in 0..64:
-          selected := self.push (base + b)
+          selected[out + b] := base + b
+        out := self + 64
       else:
         for 0..64:
           if U64.eq w zero64:
             break
-          selected := self.push (base + U64.trailing_zeros w)
+          selected[out] := base + U64.trailing_zeros w
+          out := self + 1
           w := U64.bit_and self (U64.sub self one64)
     let rem = limit & 63
     if rem > 0:
@@ -848,15 +847,28 @@ pub func indices_into (alive: Entities) -> pool -> (selected: own #[U32]): #[U32
       for 0..64:
         if U64.eq w zero64:
           break
-        selected := self.push (base + U64.trailing_zeros w)
+        selected[out] := base + U64.trailing_zeros w
+        out := self + 1
         w := U64.bit_and self (U64.sub self one64)
+    if out < limit:
+      selected := self.truncate out
     return selected
+  let selected: #[U32] = #[]
+  return collect_indexed alive pool limit selected
+
+// Shared with query.prepare. A pool with holes or sparse IDs carries an
+// explicit membership index. A hole-free pool has no metadata to read.
+func collect_indexed (alive: Entities) -> pool -> (limit: U32) -> (selected: own #[U32]): #[U32] =>
+  let flags = pool.flags
+  let a_words = alive.words
   let p_live = pool.meta.at 0
   if p_live == 0:
-    return selected
+    return selected.truncate 0
   if flags == 2:
     let max_out = min limit p_live
-    selected := self.reserve max_out
+    if selected.length < max_out:
+      selected := Array.create max_out 0
+    let out: U32 = 0
     let full = limit >> 5
     for wi in 0..full:
       let aw64 = a_words[wi >> 1]
@@ -867,12 +879,14 @@ pub func indices_into (alive: Entities) -> pool -> (selected: own #[U32]): #[U32
       let base = wi << 5
       if w == all32:
         for b in 0..32:
-          selected := self.push (base + b)
+          selected[out + b] := base + b
+        out := self + 32
       else:
         for 0..32:
           if w == 0:
             break
-          selected := self.push (base + U32.trailing_zeros w)
+          selected[out] := base + U32.trailing_zeros w
+          out := self + 1
           w := self & (self - 1)
     let rem = limit & 31
     if rem > 0:
@@ -883,11 +897,15 @@ pub func indices_into (alive: Entities) -> pool -> (selected: own #[U32]): #[U32
       for 0..32:
         if w == 0:
           break
-        selected := self.push (base + U32.trailing_zeros w)
+        selected[out] := base + U32.trailing_zeros w
+        out := self + 1
         w := self & (self - 1)
+    if out < selected.length:
+      selected := self.truncate out
     return selected
   let cap = pool.meta.at 1
   let id_base = 3 + cap
+  selected := self.truncate 0
   selected := self.reserve p_live
   let a_count = alive.count
   for k in 0..p_live:
