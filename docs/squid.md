@@ -59,6 +59,11 @@ io checkpoint () : Array U32 => return do:
   return saved
 ```
 
+Removing a record parameter annotation does not guarantee structural
+polymorphism. The compiler inferred `Cells` for `span grid` and rejected
+`CellLayout` even though both have all the fields it reads. Pass a shared
+layout explicitly for calculations used by both record types.
+
 Readonly generic helpers use `.length` and `.at index`; mutation needs a
 concrete owner contract. Bind aliases from an access record before mutation
 loops, so the backedge carries the needed pool rather than an entire record.
@@ -295,7 +300,10 @@ For disjoint ranges, call
 `slots := rank.best_ranges_into before candidate bounds ranges limit self`.
 For each range index in `0..ranges`, `bounds` returns a half-open
 `(start, end)` pair. All ranges share the same budget. No temporary array
-of candidates is needed.
+of candidates is needed. For linked rows, use
+`rank.best_chains_into before candidate chain next chains limit out`.
+Each chain supplies a first index and a count. The traversal calls `next`
+after each candidate, including the last one.
 
 For network updates, `interest.select_relevant observer entities budget`
 returns IDs. To reuse storage and read the scores too, declare
@@ -311,6 +319,36 @@ The X/Z grid selects candidates. The final radius and score use all three
 coordinates. Start with cells half the typical radius and measure with your
 own distribution. For a single observer or a view covering most of the scene,
 `ranked_into` avoids grid construction and extra storage.
+
+### Reusing interest cells across ticks
+
+When source slots are stable, retain a live grid alongside the entity array.
+
+1. Declare `let buckets: #[interest.Bucket] = #[]` and
+   `let links: #[interest.Link] = #[]` separately. Build once with
+   `let grid = interest.build_grid cell_size entities buckets links`.
+2. After movement, call `grid := interest.update_grid self entities dirty`
+   once before querying. Pass source indices relative to the supplied range
+   for all X/Z changes, including transitions to or from nonfinite coordinates.
+   Duplicates are safe. Skip this call when only IDs, masks, priorities or
+   heights change.
+3. For each observer, reuse
+   `slots := interest.grid_into observer grid entities budget self`.
+
+For sparse updates, moving within a cell leaves the links untouched.
+Crossing a cell boundary takes constant time per dirty slot. A dirty list at least as long as the
+entity array refills the cells in the existing layout. The grid retains
+12 bytes per source slot and 8 bytes per cell, excluding array capacity
+and descriptors. It keeps no borrow of the entities.
+
+Rebuild after reordering or resizing with
+`grid := interest.build_grid cell_size entities grid.buckets grid.links`.
+Positions outside the initial bounds still match correctly, but collect
+in edge cells. Rebuild to fit the bounds again if many entities move away.
+See [the two tick benchmarks](benchmarks.md#ordering-and-selection) to
+compare against rebuilding a packed grid on each tick.
+
+### Other position and weight data
 
 To index another row type, use `spatial.with_cells_by size count point_at consume`.
 The accessor must return the same position for each index across the bounds

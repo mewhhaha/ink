@@ -34,5 +34,11 @@ construction and result transfer.
   grid with cell width 3 per batch. Both reuse the score buffer. Run
   `pen tool ink -- bench ranking-observers` to compare the cost including
   construction against repeated scans.
+- `pen tool ink -- bench ranking-ticks` compares rebuilding a packed grid
+  with updating a live grid for eight ticks, including the first build.
+  Each tick queries 16 observers. On the seven later ticks, the same subset
+  of 1, 82, 819, 4,096 or 8,192 entities crosses cell boundaries and wraps
+  at the scene edges. The native reference computes positions from elapsed
+  ticks and checks every returned ID against a full 3D scan and sort.
 - `ranking-morph_slots` chooses eight targets by absolute weight, including
   equal magnitudes of opposite signs.

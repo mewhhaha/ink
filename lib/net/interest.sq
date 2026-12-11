@@ -1,7 +1,8 @@
 //! Server-side Area-Of-Interest (AOI) relevance filtering for bandwidth budgets
 //! and ring-buffered hitbox history rewind for lag-compensated hit detection.
 //!
-//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`with_index`], [`indexed_into`], [`rewind_sphere`].
+//! Key items: [`Entity`], [`Observer`], [`HitboxSample`], [`select_relevant`], [`ranked_into`], [`with_index`], [`indexed_into`],
+//! [`build_grid`], [`update_grid`], [`grid_into`], [`rewind_sphere`].
 
 import { Vec3 } from "std/vector"
 import * as vector from "std/vector"
@@ -88,6 +89,13 @@ pub func with_index (cell_size: F32) -> (entities: &[Entity]) -> consume =>
   let point_at = func (i: U32) => entities[i].position
   return spatial.with_cells_by cell_size entities.length point_at (func cells => consume ($Index { entities, cells }))
 
+// Four F32 epsilons cover rounding in subtraction and both squares.
+// A zero reach requests an exact scan for subnormal or overflowing squares.
+func grid_reach (radius: F32) -> (r2: F32): F32 =>
+  if r2 < 1.17549435e-38 or not (is_finite r2):
+    return 0.0
+  return radius * 1.0000005
+
 /// Same scores and order as [`ranked_into`]. Only visit rows overlapping
 /// the search area, then test each candidate in all three dimensions.
 pub func indexed_into (observer: Observer)
@@ -97,19 +105,131 @@ pub func indexed_into (observer: Observer)
     if budget == 0 or not (valid observer):
       return out.truncate 0
     let r2 = observer.radius * observer.radius
-    // Round the search box outwards so rounded differences on the sphere
-    // boundary stay inside. Use the exact scan for subnormal or overflowing squares.
-    if r2 < 1.17549435e-38 or not (is_finite r2):
+    let reach = grid_reach observer.radius r2
+    if reach == 0.0:
       return ranked_into observer index.entities budget out
     let grid = index.cells
-    // Four F32 epsilons cover rounding in subtraction and both squares.
-    let reach = observer.radius * 1.0000005
     let (lx, hx, lz, hz) = spatial.span grid observer.position.x observer.position.z reach
     let candidate = func (slot: U32) => evaluate observer r2 index.entities[grid.items[slot]]
     let bounds = func (row: U32) =>
       let base = (lz + row) * grid.columns
       return (grid.starts[base + lx], grid.starts[base + hx + 1])
     return rank.best_ranges_into better candidate bounds (hz - lz + 1) budget out
+
+pub type Bucket is data = $Bucket { first: U32, count: U32 }
+pub type Link is data = $Link { cell: U32, prev: U32, next: U32 }
+
+pub type Grid is data = $Grid {
+  layout: spatial.CellLayout,
+  buckets: #[Bucket],
+  links: #[Link],
+}
+
+const none = 0xFFFFFFFFu32
+
+func cell_of (layout: spatial.CellLayout) -> (point: Vec3): U32 =>
+  if not (is_finite point.x and is_finite point.z):
+    return none
+  let x = spatial.cell_index point.x layout.left layout.size (layout.columns - 1)
+  let z = spatial.cell_index point.z layout.front layout.size (layout.rows - 1)
+  return z * layout.columns + x
+
+// A source index doubles as its link index. Moving a row only changes
+// the two neighbours in its old cell and the head of its new cell.
+@[inline]
+func relink (grid: own Grid)
+  -> (entities: &[Entity])
+  -> (count: U32)
+  -> (source: U32 -> U32)
+  -> (building: Bool): Grid =>
+    let $Grid { layout, buckets, links } = grid
+    for j in 0..count:
+      let i = source j
+      let cell = cell_of layout entities[i].position
+      if not building:
+        let old = links[i]
+        if cell == old.cell:
+          continue
+        if old.cell != none:
+          if old.prev == none:
+            buckets[old.cell].first := old.next
+          else:
+            links[old.prev].next := old.next
+          if old.next != none:
+            links[old.next].prev := old.prev
+          buckets[old.cell].count := self - 1
+      let next = none
+      if cell != none:
+        next := buckets[cell].first
+        if next != none:
+          links[next].prev := i
+        buckets[cell] := $Bucket { first: i, count: buckets[cell].count + 1 }
+      let node = $Link { cell, prev: none, next }
+      if building:
+        links := self.push node
+      else:
+        links[i] := node
+    return $Grid { layout, buckets, links }
+
+func populate (layout: spatial.CellLayout)
+  -> (entities: &[Entity])
+  -> (buckets: own #[Bucket])
+  -> (links: own #[Link]): Grid =>
+    let cells = layout.columns * layout.rows
+    buckets := self.truncate 0
+    buckets := self.reserve cells
+    for _ in 0..cells:
+      buckets := self.push ($Bucket { first: none, count: 0 })
+    links := self.truncate 0
+    links := self.reserve entities.length
+    let grid = $Grid { layout, buckets, links }
+    return relink grid entities entities.length identity true
+
+/// Build a live grid in two caller-owned pools. Rebuild when entity slots
+/// change or when the scene moves far from the original bounds.
+pub func build_grid (cell_size: F32)
+  -> (entities: &[Entity])
+  -> (buckets: own #[Bucket])
+  -> (links: own #[Link]): Grid =>
+    let (layout, _) = spatial.cell_layout cell_size entities.length (func i => entities[i].position)
+    return populate layout entities buckets links
+
+/// Pass source indices whose X or Z changed. Duplicates are harmless.
+/// A list as long as the entity array refills all cells in the same layout.
+pub func update_grid (grid: own Grid) -> (entities: &[Entity]) -> (dirty: &[U32]): Grid =>
+  if entities.length != grid.links.length:
+    return @panic "interest grid needs rebuilding after a length change"
+  // A full dirty list can refill the old layout without unlinking each row.
+  if dirty.length >= entities.length and dirty.length > 0:
+    for i in dirty:
+      if i >= entities.length:
+        return @panic "interest grid dirty index out of bounds"
+    return populate grid.layout entities grid.buckets grid.links
+  return relink grid entities dirty.length (func i => dirty[i]) false
+
+/// Query the updated grid against current entities. Scores, masks, IDs and
+/// heights are read directly and need no grid updates.
+pub func grid_into (observer: Observer)
+  -> (grid: Grid)
+  -> (entities: &[Entity])
+  -> (budget: U32)
+  -> (out: own #[Scored]): #[Scored] =>
+    if entities.length != grid.links.length:
+      return @panic "interest grid needs rebuilding after a length change"
+    if budget == 0 or not (valid observer):
+      return out.truncate 0
+    let r2 = observer.radius * observer.radius
+    let reach = grid_reach observer.radius r2
+    if reach == 0.0:
+      return ranked_into observer entities budget out
+    let (lx, hx, lz, hz) = spatial.layout_span grid.layout observer.position.x observer.position.z reach
+    let width = hx - lx + 1
+    let chain = func (c: U32) =>
+      let b = grid.buckets[(lz + c / width) * grid.layout.columns + lx + c % width]
+      return (b.first, b.count)
+    let candidate = func (i: U32) => evaluate observer r2 entities[i]
+    let next = func (i: U32) => grid.links[i].next
+    return rank.best_chains_into better candidate chain next (width * (hz - lz + 1)) budget out
 
 /// Return just the IDs in the same order as [`ranked_into`].
 pub func select_relevant (observer: Observer) -> (entities: &[Entity]) -> (budget: U32): #[U32] =>

@@ -523,10 +523,13 @@ pub func cell_index (value: F32) -> (origin: F32) -> (step: F32) -> (last: U32):
 pub func with_cells (size: F32) -> (points: #[Vec3]) -> consume =>
   return with_cells_by size points.length (func i => points[i]) consume
 
-/// Build a borrowed X/Z grid without copying a position column. Supply a
-/// stable accessor. It runs in source order for bounds and again for cells
-/// when any point has finite X and Z.
-pub func with_cells_by (size: F32) -> (n: U32) -> (point_at: U32 -> Vec3) -> consume =>
+pub type CellLayout is data = $CellLayout {
+  left: F32, front: F32, size: F32, columns: U32, rows: U32,
+}
+
+/// Fit a bounded grid to the finite X/Z positions. Return its layout and
+/// the number of usable points. Outlying positions clamp to the edge cells.
+pub func cell_layout (size: F32) -> (n: U32) -> (point_at: U32 -> Vec3): (CellLayout, U32) =>
   let left = 3.402823466e38
   let right = -3.402823466e38
   let front = 3.402823466e38
@@ -543,9 +546,7 @@ pub func with_cells_by (size: F32) -> (n: U32) -> (point_at: U32 -> Vec3) -> con
       back := max self z
       finite := self + 1
   if finite == 0:
-    let starts: #[U32] = #[0, 0]
-    let items: #[U32] = #[]
-    return consume ($Cells { left: 0.0, front: 0.0, size: 1.0, columns: 1, rows: 1, starts: &starts[0..2], items: &items[0..0] })
+    return ($CellLayout { left: 0.0, front: 0.0, size: 1.0, columns: 1, rows: 1 }, 0)
   let width = min 3e38 (right - left)
   let depth = min 3e38 (back - front)
   let limit = U32.to_f32 (finite * 4 + 64)
@@ -568,6 +569,18 @@ pub func with_cells_by (size: F32) -> (n: U32) -> (point_at: U32 -> Vec3) -> con
   let raw_rows = floor (depth / side)
   let columns = if is_finite raw_cols and raw_cols >= 0.0 then F32.to_u32 raw_cols + 1 else 1
   let rows = if is_finite raw_rows and raw_rows >= 0.0 then F32.to_u32 raw_rows + 1 else 1
+  return ($CellLayout { left, front, size: side, columns, rows }, finite)
+
+/// Build a borrowed X/Z grid without copying a position column. Supply a
+/// stable accessor. It runs in source order for bounds and again for cells
+/// when any point has finite X and Z.
+pub func with_cells_by (size: F32) -> (n: U32) -> (point_at: U32 -> Vec3) -> consume =>
+  let (layout, finite) = cell_layout size n point_at
+  let $CellLayout { left, front, size: side, columns, rows } = layout
+  if finite == 0:
+    let starts: #[U32] = #[0, 0]
+    let items: #[U32] = #[]
+    return consume ($Cells { left: 0.0, front: 0.0, size: 1.0, columns: 1, rows: 1, starts: &starts[0..2], items: &items[0..0] })
   let total = columns * rows
   let column_of = func (x: F32) => cell_index x left side (columns - 1)
   let row_of = func (z: F32) => cell_index z front side (rows - 1)
@@ -696,6 +709,11 @@ pub func with_areas (size: F32) -> (bounds: #[Bounds]) -> consume =>
 // The cells a square of half-width `reach` about (x, z) overlaps, as
 // (first column, last column, first row, last row).
 pub func span (grid: Cells [&[U32], &[U32]]) =>
+  return layout_span ($CellLayout {
+    left: grid.left, front: grid.front, size: grid.size, columns: grid.columns, rows: grid.rows,
+  })
+
+pub func layout_span (grid: CellLayout) =>
   func (x: F32) => func (z: F32) => func (reach: F32) =>
     if grid.columns == 0 or grid.rows == 0 or not (is_finite x and is_finite z and is_finite reach and is_finite grid.left and is_finite grid.front and is_finite grid.size) or grid.size <= 0.0:
       return (0, 0, 0, 0)
