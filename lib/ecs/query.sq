@@ -1,6 +1,6 @@
 //! Flat postfix filters avoid recursive runtime ADTs. Operands name component
 //! keys; All/Any consume the preceding count terms. Zero All is true, zero Any
-//! false. Sources capture explicit membership copies, not mutable column views.
+//! false. Sources borrow membership for the current read phase.
 //!
 //! Key items: [`Term`], [`Filter`], [`Source`], [`SourceMeta`], [`source_meta`].
 //!
@@ -16,7 +16,7 @@
 //!   let pos: ecs.Pool U32 = ecs.put_row alive (ecs.pool ()) 0 10
 //!   let pmeta = ecs.bump_insert false (ecs.metadata 1)
 //!   let filter = #[$query.With 1]
-//!   let src = query.source 1 pos pmeta #[]
+//!   let src = query.source 1 pos pmeta
 //!   let (key, sel, qmeta) = query.prepare alive emeta filter #[src] #[] #[] #[0]
 //!   let matched = sel.length
 //!   use test.eq "matched count" 1 matched
@@ -29,7 +29,7 @@ import * as ecs from "../ecs"
 
 pub type Term is data = $With U32 | $Without U32 | $Optional U32 | $All U32 | $Any U32
 pub type Filter = #[Term]
-pub type Source is data = $Source { key: U32, epoch: U32, structure: U32, present: #[Bool] }
+pub type Source is data = $Source { key: U32, epoch: U32, structure: U32, extent: U32, flags: U32, meta: &[U32] }
 // Cache storage is three independently named caller owners: key words,
 // selected entity IDs, and one metadata word (the build count). Reset all three
 // explicitly on a lineage change. A prepared query is never an owning row.
@@ -64,80 +64,46 @@ func push_all_alive (a_words: &[U64])
         w := U64.bit_and self (U64.sub self one64)
     return indices
 
-@[inline]
-func fill_presence (flags: U32) -> (n: U32) -> (p_meta: #[U32]) -> (dst: own #[Bool]): #[Bool] =>
-  if flags == 2:
-    let full = n >> 5
-    for wi in 0..full:
-      let w = p_meta[1 + wi]
-      let base = wi << 5
-      for 0..32:
-        if w == 0:
-          break
-        dst[base + U32.trailing_zeros w] := true
-        w := self & (self - 1)
-    let rem = n & 31
-    if rem > 0:
-      let w = p_meta[1 + full] & ((1 << rem) - 1)
-      let base = full << 5
-      for 0..32:
-        if w == 0:
-          break
-        dst[base + U32.trailing_zeros w] := true
-        w := self & (self - 1)
-  else:
-    let id_base = 3 + p_meta[1]
-    let live_n = p_meta[0]
-    for k in 0..live_n:
-      dst[p_meta[id_base + k]] := true
-  return dst
+// Use the pool's native membership representation. Rebind after structural edits.
+pub func source (key: U32) -> (pool: ecs.Pool a) -> (meta: ecs.Metadata): Source => $Source {
+  key, epoch: ecs.epoch meta, structure: ecs.membership_revision meta,
+  extent: pool.extent, flags: pool.flags, meta: pool.meta.view 0 pool.meta.length,
+}
 
-pub func source (key: U32)
-  -> (pool: ecs.Pool a)
-  -> (meta: ecs.Metadata)
-  -> (membership: own #[Bool]): Source =>
-    let n = pool.extent
-    let epoch = ecs.epoch meta
-    let structure = ecs.membership_revision meta
-    if n == 0:
-      membership := self.truncate 0
-      return $Source { key, epoch, structure, present: membership }
-    let flags = pool.flags
-    if flags == 0:
-      if membership.length < n:
-        return $Source { key, epoch, structure, present: Array.create n true }
-      for id in 0..n:
-        membership[id] := true
-      if membership.length > n:
-        membership := self.truncate n
-      return $Source { key, epoch, structure, present: membership }
-    let p_meta = pool.meta
-    if membership.length < n:
-      let present = fill_presence flags n p_meta (Array.create n false)
-      return $Source { key, epoch, structure, present }
-    for id in 0..n:
-      membership[id] := false
-    membership := fill_presence flags n p_meta self
-    if membership.length > n:
-      membership := self.truncate n
-    return $Source { key, epoch, structure, present: membership }
+// Each stack slot carries the smallest pool required by that subexpression.
+// No single alternative of a union is required. Negative and optional terms
+// cannot constrain the candidate set either.
+func required_source (filter: Filter) -> (resolved: #[U32]) -> (sources: #[Source]) =>
+  let none = sources.length
+  let stack = array.fill filter.length none
+  let depth: U32 = 0
+  for i in 0..filter.length:
+    let best = none
+    case filter[i] of
+      $With _ => do:
+        best := resolved[i]
+      $All take => do:
+        if take > depth:
+          return @panic "query filter stack underflow"
+        for j in depth - take..depth:
+          let other = stack[j]
+          if other != none and (best == none or size sources[other] < size sources[best]):
+            best := other
+        depth := self - take
+      $Any take => do:
+        if take > depth:
+          return @panic "query filter stack underflow"
+        depth := self - take
+        if take == 1:
+          best := stack[depth]
+      _ => ()
+    stack[depth] := best
+    depth := self + 1
+  if depth != 1:
+    return @panic "query filter must produce one result"
+  return stack[0]
 
-// Prepared component membership is valid for this source's epoch and
-// structure revision. Liveness is always read from the current entity owner.
-pub func prepare_anchor (source: Source) -> (ids: own #[U32]): #[U32] =>
-  ids := self.truncate 0
-  let present = source.present
-  for id in 0..present.length:
-    if present[id]:
-      ids := self.push id
-  return ids
-
-pub func select_anchor (alive: ecs.Entities) -> (ids: &[U32]) -> (selected: own #[U32]): #[U32] =>
-  selected := self.truncate 0
-  for id in ids:
-    if ecs.live alive id:
-      selected := self.push id
-  return selected
+func size (s: Source): U32 => if s.flags == 0 then s.extent else s.meta.at 0
 
 pub func locate (key: U32) -> (sources: #[Source]) =>
   for i in 0..sources.length:
@@ -151,7 +117,7 @@ func locate_meta (key: U32) -> (sources: #[SourceMeta]) =>
       return i
   return @panic "query references an unbound component key"
 
-pub func has (source: Source) -> (id: U32) => id < source.present.length and source.present[id]
+pub func has (source: Source) -> (id: U32) => ecs.contains source id
 
 func matches_resolved (filter: Filter)
   -> (resolved: #[U32])
@@ -223,7 +189,7 @@ pub func append_identity (filter: Filter) -> (words: own #[U32]): #[U32] =>
   return words
 
 // Check whether a cached query matches current entity and source metadata
-// before callers pay to materialize `query.source` membership pools.
+// without binding the component pools.
 pub func is_current (entity_meta: ecs.Metadata)
   -> (filter: Filter)
   -> (sources: #[SourceMeta])
@@ -347,44 +313,7 @@ pub func prepare (alive: ecs.Entities)
         if identity_hit and key[2] == 0 and key[3] == component and key[4] == s.key and key[5] == s.epoch and key[6] == s.structure:
           return (key, indices, meta)
         let builds = ecs.bumped_revision meta[0]
-        indices := self.truncate 0
-        let present = s.present
-        let a_words = alive.words
-        let limit = min alive.count present.length
-        let zero64: U64 = 0u64
-        let one64: U64 = 1u64
-        let all64: U64 = 0xFFFFFFFFFFFFFFFFu64
-        let full = limit >> 6
-        for wi in 0..full:
-          let w = a_words[wi]
-          if U64.eq w zero64:
-            continue
-          let base = wi << 6
-          if U64.eq w all64:
-            for b in 0..64:
-              let id = base + b
-              if present[id]:
-                indices := self.push id
-          else:
-            for 0..64:
-              if U64.eq w zero64:
-                break
-              let id = base + U64.trailing_zeros w
-              if present[id]:
-                indices := self.push id
-              w := U64.bit_and self (U64.sub self one64)
-        let rem = limit & 63
-        if rem > 0:
-          let mask = U64.sub (U64.shl one64 (U32.to_u64 rem)) one64
-          let w = U64.bit_and a_words[full] mask
-          let base = full << 6
-          for 0..64:
-            if U64.eq w zero64:
-              break
-            let id = base + U64.trailing_zeros w
-            if present[id]:
-              indices := self.push id
-            w := U64.bit_and self (U64.sub self one64)
+        indices := ecs.indices_into alive s self
         key := self.truncate 0
         key := self.reserve 7
         key := self.push ep
@@ -444,12 +373,31 @@ pub func prepare (alive: ecs.Entities)
     let one64: U64 = 1u64
     let full_alive = n_alive >> 6
     let rem_alive = n_alive & 63
-    if flen == 1:
+    let anchor = if flen > 1 then required_source filter resolved sources else sources.length
+    if anchor < sources.length and size sources[anchor] < n_alive:
+      indices := ecs.indices_into alive sources[anchor] self
+      let kept = 0
+      if flen <= 32:
+        for i in 0..indices.length:
+          let id = indices[i]
+          if matches_bitmask filter resolved sources id:
+            indices[kept] := id
+            kept := self + 1
+      else:
+        let stack = array.fill flen false
+        for i in 0..indices.length:
+          let id = indices[i]
+          let (matched, next_stack) = matches_resolved filter resolved sources stack id
+          stack := next_stack
+          if matched:
+            indices[kept] := id
+            kept := self + 1
+      indices := self.truncate kept
+    else flen == 1:
       case filter[0] of
         $With _ => ()
         $Without _ => do:
-          let present = sources[resolved[0]].present
-          let p_len = present.length
+          let excluded = sources[resolved[0]]
           for wi in 0..full_alive:
             let w = a_words[wi]
             let base = wi << 6
@@ -457,7 +405,7 @@ pub func prepare (alive: ecs.Entities)
               if U64.eq w zero64:
                 break
               let id = base + U64.trailing_zeros w
-              if not (id < p_len and present[id]):
+              if not (has excluded id):
                 indices := self.push id
               w := U64.bit_and self (U64.sub self one64)
           if rem_alive > 0:
@@ -468,7 +416,7 @@ pub func prepare (alive: ecs.Entities)
               if U64.eq w zero64:
                 break
               let id = base + U64.trailing_zeros w
-              if not (id < p_len and present[id]):
+              if not (has excluded id):
                 indices := self.push id
               w := U64.bit_and self (U64.sub self one64)
         $Optional _ => do:

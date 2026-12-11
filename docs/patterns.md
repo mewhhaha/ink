@@ -146,7 +146,7 @@ if not (numeric.record_finite body):
 
 ## 5. Incremental ECS: Batches, Cached Queries & Deltas
 
-Check `query.is_current` against lightweight `SourceMeta` headers before building `query.source` membership masks, commit column edits in a coalesced batch via `commands.apply`, and consume sparse updates via `journal.read_into`.
+Check `query.is_current` against lightweight `SourceMeta` headers before borrowing component pools, commit column edits in a coalesced batch via `commands.apply`, and consume sparse updates via `journal.read_into`.
 
 ```squid
 import * as ecs from "ink/ecs"
@@ -155,8 +155,8 @@ import * as commands from "ink/ecs/commands"
 
 let metas = #[query.source_meta 1 pos_meta, query.source_meta 2 vel_meta]
 if not (query.is_current entity_meta filter metas key query_meta):
-  let s1 = query.source 1 positions pos_meta mask1
-  let s2 = query.source 2 velocities vel_meta mask2
+  let s1 = query.source 1 positions pos_meta
+  let s2 = query.source 2 velocities vel_meta
   let (next_key, next_sel, next_qm) = query.prepare alive entity_meta filter #[s1, s2] key selected query_meta
   key := next_key
   selected := next_sel
@@ -166,7 +166,7 @@ if not (query.is_current entity_meta filter metas key query_meta):
 let (positions, pos_meta) = commands.apply alive positions pos_meta edits
 ```
 
-**Avoid:** Rebuilding `query.source` masks every frame when entity and component membership revisions have not changed.
+**Avoid:** Retaining `query.source` across structural edits. Keep the query key and selected IDs, then borrow fresh sources.
 
 ---
 

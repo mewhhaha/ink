@@ -510,8 +510,9 @@ world. Identity compaction/remapping must also rewrite application references
 and reset transient caches.
 
 Query filters are flat With/Without/Optional/All/Any terms. Bind each source
-with `query.source key pool metadata membership`, using named Bool membership
-scratch. `query.prepare alive entity_meta filter sources key indices meta`
+with `query.source key pool metadata`. It borrows the pool’s sparse IDs or
+packed presence words for this read phase. Conjunctions start with the
+smallest required component and return live IDs in ascending order. `query.prepare alive entity_meta filter sources key indices meta`
 writes explicit cache identity and selection. Supply fresh source views each
 invocation; membership caching does not cache component values. Epochs identify
 one lineage; replacements/forks require a fresh epoch or cold independent cache.
