@@ -1380,3 +1380,10 @@ higher-order argument where `#[T] -> R` is expected requires an eta-wrapper
 are not supported inside `#run`, so pack multi-entry static lookup tables into
 flat `.rodata` `#[U32]` literals directly. `Vec2`, `Vec3`, and `Vec4` all come
 from `std/vector`.
+
+Keep `scene.cast_shape` marked `@[noinline]`. Inlining its optional tuple
+inside a filtered loop can zero the hit fields. A ray to a wall two metres
+away returned zero distance, and the ordered cast benchmark summed to zero
+instead of 24. A callback whose entire body is `@panic` can also trigger
+`STORAGE_UNSUPPORTED` on a later loop when inlined. A named `@[noinline]`
+function keeps the trap in `tests/retained.sq` and compiles.
