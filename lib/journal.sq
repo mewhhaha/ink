@@ -96,3 +96,32 @@ pub func read_into (reader: messages.Reader)
             else:
               updated := self.push key
         return $Delta { changes: $changes.Changes { reset: false, updated, removed }, cursor }
+
+// A derived system needs each touched ID once, even when the last operation
+// removed just one of several inputs. Include invalidations outside ECS (e.g.
+// interpolation). Read the ring directly, without copying change records.
+pub func affected_into (reader: messages.Reader)
+  -> (log: Journal)
+  -> (meta: messages.Metadata)
+  -> (extra: &[U32])
+  -> (ids: own #[U32]): (Bool, messages.Reader, #[U32]) =>
+    let after = cursor meta
+    ids := self.truncate 0
+    if reader.epoch != after.epoch or reader.next < meta[3] or reader.next > after.next:
+      return (true, after, ids)
+    let count = after.next - reader.next
+    ids := self.reserve (count + extra.length)
+    if count > 0:
+      let slot = reader.next % meta[1]
+      for 0..count:
+        let entry = log[slot]
+        if let $Replaced = entry:
+          return (true, after, ids.truncate 0)
+        ids := self.push (key_of entry)
+        slot := if self + 1 == log.length then 0 else self + 1
+    ids := self.extend_view extra
+    if not (changes.strictly_increasing ids):
+      let sorted = changes.unique ids
+      ids := self.truncate 0
+      ids := self.extend sorted
+    return (false, after, ids)

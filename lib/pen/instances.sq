@@ -3,6 +3,10 @@
 //! Key items: [`Update`], [`attach`].
 
 import * as render from "../render"
+import * as cache from "../render/cache"
+import * as changes from "../changes"
+import * as journal from "../journal"
+import * as messages from "../messages"
 import * as protocol from "pen/protocol"
 
 pub type Update is data = $Update { id: U32, order: U32, draw: render.Draw }
@@ -28,3 +32,102 @@ pub func attach reset -> updates -> removals -> (frame: own render.FrameAccess) 
   frame.settings[0].retained_enabled := true
   frame.settings[0].retained_reset := reset
   return (true, frame)
+
+// A single retained stream with entity index as both ID and draw order.
+// A zero-length publication owner starts cold, including after rejection.
+pub type Published = #[Bool]
+pub func cold (): Published => #[]
+pub func rejected (published: own Published): Published => published.truncate 0
+
+func publish_sorted (reset: Bool)
+  -> (dirty: &[U32])
+  -> (rows: &[Maybe cache.Stored])
+  -> (published: own Published)
+  -> (frame: own render.FrameAccess): (Bool, Published, render.FrameAccess) =>
+    let reset = reset or published.length == 0
+    let before = if reset then 0 else published.length
+    let common = min before rows.length
+    let edits = if reset then 0 else dirty.length
+    let count = edits + (rows.length - common)
+    // Validate the entire transaction before touching either owner.
+    let updates = 0u32
+    let removals = 0u32
+    for i in 0..count:
+      let id = if i < edits then dirty[i] else common + (i - edits)
+      if i < edits and id >= common:
+        continue
+      if let $Just row = rows[id]:
+        if row.extra_count != 0 or id > 16777215:
+          return (false, published, frame)
+        updates := self + 1
+      else id < common and published[id]:
+        removals := self + 1
+    for id in common..before:
+      if published[id]:
+        removals := self + 1
+    if updates > protocol.max_instances or removals > protocol.max_instance_removals:
+      return (false, published, frame)
+    frame.updates := self.truncate 0
+    frame.removed := self.truncate 0
+    frame.updates := self.reserve updates
+    frame.removed := self.reserve removals
+    if rows.length > published.length:
+      published := self.reserve (rows.length - published.length)
+    for i in 0..count:
+      let id = if i < edits then dirty[i] else common + (i - edits)
+      if i < edits and id >= common:
+        continue
+      let active = false
+      if let $Just row = rows[id]:
+        active := true
+        frame.updates := self.push ($render.Instance {
+          id, order: id,
+          draw: $render.Draw {
+            mesh: row.mesh, material: row.material, matrix: row.matrix, parameters: row.parameters, extra: render.no_span,
+          },
+        })
+      else id < common and published[id]:
+        frame.removed := self.push id
+      if id < published.length:
+        published[id] := active
+      else:
+        published := self.push active
+    for id in common..before:
+      if published[id]:
+        frame.removed := self.push id
+    published := self.truncate rows.length
+    frame.settings[0].retained_enabled := true
+    frame.settings[0].retained_reset := reset
+    return (true, published, frame)
+
+pub func publish_cache (reset: Bool)
+  -> (dirty: &[U32])
+  -> (rows: &[Maybe cache.Stored])
+  -> (published: own Published)
+  -> (frame: own render.FrameAccess): (Bool, Published, render.FrameAccess) =>
+    if reset or published.length == 0 or changes.strictly_increasing dirty:
+      return publish_sorted reset dirty rows published frame
+    let unique = changes.unique dirty
+    return publish_sorted reset (&unique[0..unique.length]) rows published frame
+
+// Share a change journal across tracked component pools. The cache and
+// cursor advance with simulation. Only publication restarts after rejection.
+pub func tracked current
+  -> previous
+  -> appearances
+  -> (alpha: F32)
+  -> (extra: &[U32])
+  -> (reader: messages.Reader)
+  -> (log: journal.Journal)
+  -> (meta: messages.Metadata)
+  -> (ids: own #[U32])
+  -> (cached: own cache.Cache)
+  -> (published: own Published)
+  -> (frame: own render.FrameAccess): (Bool, messages.Reader, #[U32], cache.Cache, Published, render.FrameAccess) =>
+    let (reset, after, ids) = journal.affected_into reader log meta extra ids
+    let change = changes.borrow reset ids #[]
+    let (cached, _) = cache.update_changes current previous appearances alpha change cached #[]
+    let (ok, published, frame) = publish_sorted reset (&ids[0..ids.length]) (&cached[0..cached.length]) published frame
+    if not ok:
+      published := rejected self
+    return (ok, after, ids, cached, published, frame)

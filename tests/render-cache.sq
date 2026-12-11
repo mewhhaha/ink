@@ -1,3 +1,4 @@
+import * as math from "ink/math"
 import { Vec4 } from "std/vector"
 import * as array from "std/array"
 import * as test from "std/test"
@@ -183,4 +184,40 @@ test "combined emission appends draws and keeps a dense refresh for later sparse
   let (cached, _, frame) = cache.update_emit current previous appearances 1.0 #[2, 2, 99] cached payload frame
   use test.near_array "duplicate dirty IDs do not refresh row zero" 0.0 #[1.0, 13.0] #[draw.matrix.wx | draw <- frame.draws]
   use test.near_array "cache matches" 0.0 #[0.0, 1.0, 1.0, 2.0, 13.0, 1.0] (summary cached)
+  return ()
+
+func stored (start: U32) -> (count: U32) => $cache.Stored {
+  mesh: start, material: 0, parameters: $Nothing, matrix: math.Mat4.identity, extra_start: start, extra_count: count,
+}
+
+func segments (batched: Bool) -> (count: U32) =>
+  let rows = #[stored (i * 2) 2 | i <- 0..count]
+  let payload = #[math.vec4 (from i) 0.0 0.0 0.0 | i <- 0..count * 2]
+  let frame = render.empty_frame ()
+  let total = 0u32
+  for 0..16:
+    frame := render.begin_frame self
+    if batched:
+      frame := cache.emit_batch (&rows[0..count]) (&payload[0..payload.length]) self
+    else:
+      for row in rows:
+        frame := cache.emit_stored row (&payload[0..payload.length]) self
+    let last = frame.draws[count - 1].extra
+    total := self + frame.draws.length + frame.vectors.length + F32.to_u32 frame.vectors[last.start + 1].x
+  return #[total]
+
+io segments_batch (count: U32) => segments true count
+io segments_single (count: U32) => segments false count
+
+@[test.suite]
+test "borrowed batches append, skip invisible holes and repeat overlapping ranges":
+  let rows = #[stored 1 2, stored 4 0, stored 3 1, stored 2 2, stored 0 1]
+  let payload = #[math.vec4 (from i) 0.0 0.0 0.0 | i <- 0..4]
+  let frame = render.empty_frame ()
+  frame := cache.emit_stored (stored 0 1) (&payload[0..4]) self
+  frame := cache.emit_batch (&rows[0..5]) (&payload[0..4]) self
+  let optional = #[$Just (stored 0 1), $Nothing, $Just (stored 99 1), $Just (stored 1 2)]
+  frame := cache.emit (func i -> _ => i != 2) (&optional[0..4]) (&payload[0..4]) self
+  use test.eq "offsets" #[0, 1, 0, 3, 4, 6, 7, 8] #[row.extra.start | row <- frame.draws]
+  use test.near_array "contents" 0.0 #[0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 0.0, 0.0, 1.0, 2.0] #[v.x | v <- frame.vectors]
   return ()

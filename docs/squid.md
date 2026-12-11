@@ -1320,6 +1320,70 @@ it samples each matrix once and writes both outputs together. Partial
 edits use the incremental update. Use separate `update` and `emit` calls
 for a visibility predicate, or `update_changes` for explicit removals.
 
+For dense stored draws, pass borrowed row and payload ranges to
+`cache.emit_batch`. Both this path and filtered `cache.emit` combine adjacent
+vector spans, preserving order and offsets in a partially filled frame.
+
+For one retained draw per entity, share a journal across the pose and
+appearance pools. Use `ecs.insert_tracked`, `write_tracked` and `remove_tracked`
+for every change. Each derived system can consume `journal.affected_into`
+independently. It returns a reset flag, the next cursor and sorted unique IDs.
+A removal invalidates the entity so the system can sample its remaining inputs.
+Record `$journal.Replaced` for untracked bulk changes.
+
+Initialize the cursor with `journal.cursor meta`, the ID scratch with `#[]`,
+the cache with `cache.empty ()` and the publication flags with `instances.cold ()`.
+Pass interpolating IDs as `extra` when alpha changes. Use an empty range for
+static poses. See the [complete packet example](../tests/pen-instances.sq).
+
+```squid
+import * as instances from "ink/pen/instances"
+import * as ecs from "ink/ecs"
+import * as transform from "ink/transform"
+import * as journal from "ink/journal"
+import * as render from "ink/render"
+import * as cache from "ink/render/cache"
+
+io tracked_draws (): #[U32] =>
+  let alive = ecs.spawn_entity (ecs.entities ())
+  let current: ecs.Pool transform.Pose3 = ecs.pool ()
+  let previous: ecs.Pool transform.Pose3 = ecs.pool ()
+  let looks: ecs.Pool render.Appearance = ecs.pool ()
+  let revision = ecs.metadata 1
+  let log = journal.empty ()
+  let meta = journal.metadata 1 32
+  let reader = journal.cursor meta
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let published = instances.cold ()
+  let frame = render.empty_frame ()
+  current := ecs.put_row alive self 0 (transform.from_xyz 2.0 0.0 0.0)
+  looks := ecs.put_row alive self 0 ($render.Appearance { mesh: 0, material: 0 })
+  let (ok, reader, ids, cached, published, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published frame
+  let count = frame.updates.length
+  let (looks, _, log, meta) = ecs.remove_tracked looks revision log meta 0
+  let (next_ok, _, _, _, _, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published frame
+  if not (ok and next_ok):
+    return @panic "unsupported retained frame"
+  return #[count, frame.updates.length, frame.removed.length]
+```
+
+The first call samples a fresh cache. A journal gap or replacement rebuilds it.
+After host rejection, set `published := instances.rejected self` and publish
+again from the current simulation. On restore start all four owners cold.
+For an existing cache, use `instances.publish_cache reset dirty rows published frame`
+with all affected IDs, including removals. Each call replaces the retained
+stream. Entity indices supply IDs and order. The adapter returns false for
+unsupported vector payloads, out-of-range order or packet limits, preserving
+the frame. On failure skip submission or use immediate draws and restart
+publication cold. In `tracked` the cursor and cache still advance and
+publication automatically starts cold next time.
+
+When returning a scratch owner from a function, pass its range directly to
+the consuming call. A named range that remains in scope can cause
+`RESULT_NOT_OWNED` on the returned tuple. Move owner replacement outside a
+loop that reads the same owner and breaks, to avoid `SPENT_VALUE`.
+
 Sphere columns validate finite equal lengths/nonnegative radii.
 `bounds.classify_into` writes caller-owned visibility and projected-diameter
 arrays, checking their lengths first and preserving source order with

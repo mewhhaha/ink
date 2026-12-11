@@ -1,3 +1,8 @@
+import * as test from "std/test"
+import * as cache from "ink/render/cache"
+import * as transform from "ink/transform"
+import * as ecs from "ink/ecs"
+import * as journal from "ink/journal"
 import { Vec4 } from "std/vector"
 import * as retained_stream from "ink/render/retained"
 import * as array from "std/array"
@@ -173,3 +178,126 @@ io stream (count: U32) =>
     if packet[0] == 4670534.0:
       headers := self + 1
   return #[counts[0], counts[1], state[1], counts[2], headers]
+
+func pipeline (retain: Bool) -> (count: U32) =>
+  let alive = ecs.entities ()
+  let current: ecs.Pool transform.Pose3 = ecs.pool ()
+  let previous: ecs.Pool transform.Pose3 = ecs.pool ()
+  let looks: ecs.Pool render.Appearance = ecs.pool ()
+  let revision = ecs.metadata 1
+  let log = journal.empty ()
+  let meta = journal.metadata 1 count
+  let reader = journal.cursor meta
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let published = instances.cold ()
+  let payload: #[Vec4] = #[]
+  for i in 0..count:
+    alive := ecs.spawn_entity self
+    current := ecs.put_row alive self i (transform.from_xyz (from i) 0.0 0.0)
+    looks := ecs.put_row alive self i ($render.Appearance { mesh: 0, material: 0 })
+  let lengths = 0u32
+  let sum = 0.0
+  let positions = 0.0
+  for tick in 0..16:
+    let access = fresh ()
+    if tick > 0:
+      for i in 0..count / 100:
+        let (next, rev, entries, cursor) = ecs.write_tracked current revision log meta i (transform.from_xyz (from (tick + i)) 0.0 0.0)
+        current := next
+        revision := rev
+        log := entries
+        meta := cursor
+    if retain:
+      let (ok, after, scratch, next, active, frame) = instances.tracked (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] reader log meta ids cached published access.frame
+      if not ok:
+        return @panic "tracked packet failed"
+      reader := after
+      ids := scratch
+      cached := next
+      published := active
+      access.frame := frame
+      positions := self + frame.updates[0].draw.matrix.wx
+    else:
+      let (_, after, scratch) = journal.affected_into reader log meta #[] ids
+      reader := after
+      ids := scratch
+      let (next, vectors, frame) = cache.update_emit (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 ids cached payload access.frame
+      cached := next
+      payload := vectors
+      access.frame := frame
+      positions := self + frame.draws[0].matrix.wx
+    let words = packed false access
+    lengths := self + words.length
+    sum := self + words[0]
+  return #[U32.to_f32 lengths, sum, positions]
+
+io tracked_cache (count: U32) => pipeline true count
+io immediate_cache (count: U32) => pipeline false count
+
+@[test.suite]
+test "tracked cache encodes live sparse writes":
+  let a = tracked_cache 256
+  let b = immediate_cache 256
+  use test.near_array "headers and moving positions" 0.0 #[b[1], 120.0, 120.0] #[a[1], a[2], b[2]]
+  return ()
+
+@[test.suite]
+test "journal resamples touched rows and recovers after rejection and overwritten events":
+  let current = #[$Just (transform.from_xyz 2.0 0.0 0.0), $Nothing, $Just (transform.from_xyz 8.0 0.0 0.0)]
+  let previous = #[$Just (transform.from_xyz 0.0 0.0 0.0)]
+  let look = $render.Appearance { mesh: 0, material: 0 }
+  let looks = #[$Just look, $Just look, $Just look]
+  let log = journal.empty ()
+  let meta = journal.metadata 1 3
+  let reader = journal.cursor meta
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let active = instances.cold ()
+  let frame = render.empty_frame ()
+  let (ok, reader, ids, cached, active, frame) = instances.tracked current previous looks 0.0 #[] reader log meta ids cached active frame
+  use test.eq "cold" true (ok and frame.settings[0].retained_reset)
+  use test.eq "hole" #[0, 2] #[row.id | row <- frame.updates]
+  looks[2] := $Nothing
+  let (log, meta) = journal.record_packed %[$journal.Removed 2, $journal.Removed 1, $journal.Updated 2] log meta
+  let (ok, reader, ids, cached, active, frame) = instances.tracked current previous looks 0.5 #[0, 0] reader log meta ids cached active frame
+  use test.eq "delta" true (ok and not frame.settings[0].retained_reset)
+  use test.eq "only previously published removals" #[2] frame.removed
+  use test.near_array "alpha" 0.0 #[1.0] #[row.draw.matrix.wx | row <- frame.updates]
+  let (_, reader, ids, cached, active, frame) = instances.tracked current previous looks 0.5 #[] reader log meta ids cached active frame
+  use test.eq "quiet" 0 (frame.updates.length + frame.removed.length)
+  active := instances.rejected self
+  let (_, reader, ids, cached, active, frame) = instances.tracked current previous looks 0.5 #[] reader log meta ids cached active frame
+  use test.eq "retry" true frame.settings[0].retained_reset
+  use test.eq "replays current cache" #[0] #[row.id | row <- frame.updates]
+  looks[2] := $Just look
+  let (log, meta) = journal.record_many #[$journal.Added 2, $journal.Updated 1, $journal.Updated 1, $journal.Updated 1] log meta
+  let (_, reader, ids, cached, active, frame) = instances.tracked current previous looks 0.5 #[] reader log meta ids cached active frame
+  use test.eq "gap resets" true frame.settings[0].retained_reset
+  use test.eq "lost edit recovered" #[0, 2] #[row.id | row <- frame.updates]
+  current := self.truncate 1
+  let (_, _, _, _, _, frame) = instances.tracked current previous looks 0.5 #[] reader log meta ids cached active frame
+  use test.eq "shrink" #[2] frame.removed
+  return ()
+
+@[test.suite]
+test "cache publication rejects a payload without changing the prior transaction":
+  let row = $cache.Stored { mesh: 0, material: 0, matrix: math.Mat4.identity, parameters: $Nothing, extra_start: 0, extra_count: 0 }
+  let rows = #[$Just row, $Nothing]
+  let active = instances.cold ()
+  let frame = render.empty_frame ()
+  let (_, active, frame) = instances.publish_cache false #[] (&rows[0..2]) active frame
+  rows[0] := $Nothing
+  row.extra_count := 1
+  rows[1] := $Just row
+  let (ok, active, frame) = instances.publish_cache false #[1, 0, 1] (&rows[0..2]) active frame
+  use test.eq "refused" false ok
+  use test.eq "old update" #[0] #[value.id | value <- frame.updates]
+  use test.eq "old flags" #[true, false] active
+  row.extra_count := 0
+  rows[1] := $Just row
+  let (ok, _, frame) = instances.publish_cache false #[1, 0, 1, 99] (&rows[0..2]) active frame
+  use test.eq "accepted" true ok
+  use test.eq "one removal" #[0] frame.removed
+  use test.eq "one upsert" #[1] #[value.id | value <- frame.updates]
+  return ()

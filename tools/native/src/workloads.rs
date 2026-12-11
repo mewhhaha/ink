@@ -797,6 +797,10 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             });
             return;
         }
+        "../tests/render-cache.sq" if entry.starts_with("segments_") => {
+            eq(vec![16. * (5. * s - 1.)]);
+            return;
+        }
         "../tests/render-cache.sq" => {
             let changing = if entry.starts_with("moving") {
                 size
@@ -851,13 +855,17 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 eq(vec![s + 120., 0., s, sum + 420., 16.]);
             } else {
                 let lanes = 16. * HEADER_LANES as f64
-                    + if entry == "retained" {
+                    + if matches!(entry, "retained" | "tracked_cache") {
                         26. * (s + 15. * (s / 100.).floor())
                     } else {
                         16. * 24. * s
                     };
                 let checksum = (0..16).fold(0., |a, _| f32(a + 4670534.));
-                eq(vec![lanes, checksum]);
+                if entry.ends_with("_cache") {
+                    eq(vec![lanes, checksum, 120.]);
+                } else {
+                    eq(vec![lanes, checksum]);
+                }
             }
             return;
         }

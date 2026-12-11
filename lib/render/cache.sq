@@ -184,15 +184,7 @@ pub func update_changes current
       let rem_len: U32 = change.removed.length
       let existing = min before current_count
       if rem_len == 0:
-        let prev_idx: U32 = 0
-        let ordered = true
-        for i in 0..up_len:
-          let idx = change.updated.at i
-          if i > 0 and idx <= prev_idx:
-            ordered := false
-            break
-          prev_idx := idx
-        if ordered:
+        if changes.strictly_increasing change.updated:
           if payload_len == 0:
             for i in 0..up_len:
               let index = change.updated.at i
@@ -352,10 +344,30 @@ pub func emit_rows visible
   -> (payload: &[Vec4])
   -> (draws: own #[render.Draw])
   -> (vectors: own #[Vec4]): (#[render.Draw], #[Vec4]) =>
+    return emit_ranges visible (func index => cached[index]) cached.length payload draws vectors
+
+// Dense stored rows, e.g. terrain or trail segments. Consecutive payload
+// spans share a single borrowed copy even when the frame already has data.
+pub func emit_batch (rows: &[Stored])
+  -> (payload: &[Vec4])
+  -> (frame: own render.FrameAccess): render.FrameAccess =>
+    let (draws, vectors) = emit_ranges all (func index => $Just rows[index]) rows.length payload frame.draws frame.vectors
+    frame.draws := draws
+    frame.vectors := vectors
+    return frame
+
+func emit_ranges visible
+  -> at
+  -> (length: U32)
+  -> (payload: &[Vec4])
+  -> (draws: own #[render.Draw])
+  -> (vectors: own #[Vec4]): (#[render.Draw], #[Vec4]) =>
     let empty_span = $render.Span { start: 0, count: 0 }
-    draws := self.reserve cached.length
-    for index in 0..cached.length:
-      if let $Just stored = cached[index]:
+    let first = 0u32
+    let end = 0u32
+    draws := self.reserve length
+    for index in 0..length:
+      if let $Just stored = at index:
         let probe = $render.Draw {
           mesh: stored.mesh,
           material: stored.material,
@@ -369,7 +381,14 @@ pub func emit_rows visible
           if start > payload.length or count > payload.length - start:
             return @panic "cached draw payload span is outside its pool"
           if count > 0:
-            probe.extra := $render.Span { start: vectors.length, count }
-            vectors := self.extend_view (&payload[start..start + count])
+            if start != end:
+              if end > first:
+                vectors := self.extend_view (&payload[first..end])
+              first := start
+              end := start
+            probe.extra := $render.Span { start: vectors.length + (end - first), count }
+            end := self + count
           draws := self.push probe
+    if end > first:
+      vectors := self.extend_view (&payload[first..end])
     return (draws, vectors)
