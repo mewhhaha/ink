@@ -104,12 +104,34 @@ io streams (count: U32) =>
     total := self + value
   return #[total, changes.updated.length, changes.removed.length]
 
-func incoming indexed -> (rounds: U32) -> (count: U32) =>
+func fold_groups (groups: relations.Groups U32) -> (rounds: U32) -> (first: U32) -> (end: U32) =>
+  let total = 0u32
+  for 0..rounds:
+    for target in first..end:
+      total := relations.fold_incoming (func (sum: U32) -> (source: U32) => sum + source) total target groups
+  return total
+
+func seed (count: U32): relations.Relations [U32, U32] =>
+  let edges: relations.Relations [U32, U32] = relations.empty ()
+  for i in 0..count:
+    edges := relations.link map.u32 i (i % 32) self
+  return edges
+
+func prepared (edges: relations.Relations [U32, U32]) -> (rounds: U32) -> (batched: Bool) =>
+  let starts: #[U32] = #[]
+  let members: #[U32] = #[]
+  let index = relations.prepare_incoming 32 edges (relations.index starts members)
+  let groups = relations.groups edges index
+  if batched:
+    use left <~ fold_groups groups rounds 0 16
+    use right <~ fold_groups groups rounds 16 32
+    return #[left + right]
+  return #[fold_groups groups rounds 0 32]
+
+func incoming filtered -> (rounds: U32) -> (count: U32) =>
   let total = 0
-  if indexed:
-    let edges: relations.Relations [U32, U32] = relations.empty ()
-    for i in 0..count:
-      edges := relations.link map.u32 i (i % 32) edges
+  if filtered:
+    let edges = seed count
     for 0..rounds:
       for target in 0..32:
         total := relations.fold_sources map.u32.equal (func (sum: U32) -> (source: U32) => sum + source) total target edges
@@ -123,7 +145,16 @@ func incoming indexed -> (rounds: U32) -> (count: U32) =>
             total := self + source
   return #[total]
 
-io relations_indexed (count: U32): #[U32] => incoming true 16 count
+io relations_indexed (count: U32): #[U32] => prepared (seed count) 16 false
+
+io relations_packed (count: U32): #[U32] =>
+  let edits = %[$relations.Link (i, i % 32) | i <- 0..count]
+  return prepared (relations.apply map.u32 edits (relations.empty ())) 16 false
+
+io relations_history (count: U32): #[U32] =>
+  let edits = ~[$relations.Link (i, i % 32) | i <- 0..count]
+  return prepared (relations.apply_history map.u32 edits (relations.empty ())) 16 false
+
 io relations_scanned (count: U32): #[U32] => incoming false 16 count
 
 io recipes (count: U32) =>
@@ -137,5 +168,44 @@ io recipes (count: U32) =>
     total := self + key
   return #[plan.keys.length, total]
 
-io relations_reused (count: U32): #[U32] => incoming true 128 count
+io relations_reused (count: U32): #[U32] => prepared (seed count) 128 true
+io relations_serial (count: U32): #[U32] => prepared (seed count) 128 false
+io relations_filtered (count: U32): #[U32] => incoming true 128 count
 io relations_rescanned (count: U32): #[U32] => incoming false 128 count
+
+func edit_tick changing -> tick -> count -> (edges: own relations.Relations [U32, U32]) =>
+  if changing:
+    return relations.link map.u32 ((tick * 4051) % count) ((tick * 17 + 7) % 32) edges
+  return edges
+
+func refresh rebuild -> edges -> (index: own relations.Incoming U32) =>
+  if rebuild:
+    return relations.prepare_incoming 32 edges (relations.index index.starts index.members)
+  return relations.prepare_incoming 32 edges index
+
+func digest groups -> (totals: own #[32; U32]) =>
+  for target in 0..32:
+    let group = relations.incoming target groups
+    let value = totals[target] * 33 + group.length
+    for source in group:
+      value := self * 31 + source
+    totals[target] := value
+  return totals
+
+// One changed relationship per tick. The witness depends on the target,
+// source order, and all 64 intermediate states.
+func retarget (count: U32) -> (changing: Bool) -> (rebuild: Bool) =>
+  let edges = seed count
+  let starts: #[U32] = #[]
+  let members: #[U32] = #[]
+  let index = relations.prepare_incoming 32 edges (relations.index starts members)
+  let totals: #[32; U32] = Array.create 32 0
+  for tick in 0..64:
+    edges := edit_tick changing tick count self
+    index := refresh rebuild edges self
+    totals := digest (relations.groups edges index) self
+  return @array.generate 32 (func i => totals[i])
+
+io relations_changes (count: U32): #[U32] => retarget count true false
+io relations_unchanged (count: U32): #[U32] => retarget count false false
+io relations_rebuilt (count: U32): #[U32] => retarget count true true

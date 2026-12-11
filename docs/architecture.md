@@ -11,9 +11,10 @@ optional host, not part of the core library.
 
 Each mutable pool has a separately named owner. Access records alias existing
 owners for a call; they do not allocate a world or preserve an earlier version.
-Use `#[...]` for all array literals and `#[T]` (`Array T`) for dynamic contiguous
-arrays or `#[N; T]` for fixed-length arrays. Unique ownership governs in-place
-writes and length changes (`@storage.push`, `@storage.pop`, `@storage.truncate`).
+Use `#[T]` for contiguous pools, `#[N; T]` for fixed lengths, `%[T]` for packed
+sequential edits and `~[T]` for histories that branch or splice. Unique ownership
+governs in-place writes and length changes (`@storage.push`, `@storage.pop`,
+`@storage.truncate`).
 Lists use `[...]` and have explicit copy operations. Pure data-parallel array maps
 use `@spark #[expr | pat <- source]` (auto-vectorized to 4-wide Wasm SIMD where
 eligible), and multi-core batch offload uses `#kernel` over `ink/kernel_transport`
@@ -47,7 +48,9 @@ no provider or observer runs hidden inside a write.
 
 Maps and sets use insertion-ordered flat rows plus independent hash buckets.
 Callers supply compile-known hash and equality policies. Edits mutate these
-owners; retaining an earlier map requires an explicit copy. Messages and
+owners. Retaining an earlier map requires an explicit copy. Relationship
+indexes belong to one forward owner and its successors. A read phase borrows
+source ranges in insertion order from the prepared index. Messages and
 journals use bounded data pools with explicit reader cursors and reset signals.
 Data job queues remain ordinary owned state.
 

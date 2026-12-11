@@ -21,7 +21,7 @@ supplies these hooks at composition time.
 Use `func` and explicit `return`, curried `->` arguments, `$Constructor`, `true`
 / `false`, and short-circuit `and` / `or`. A result annotation precedes `=>`.
 `return` exits the function; `break value` finishes the nearest `do` expression.
-Arrays use `#[...]`; `[...]` denotes Lists.
+Contiguous arrays use `#[...]`. Lists use `[...]`.
 
 ```squid
 io doubled (count: U32) : Array U32 => return do:
@@ -42,6 +42,20 @@ rows contain spans, links or views.
 checked pool link. None copies data or extends an owner's lifetime.
 `values.view start end` uses an exclusive end, like `&values[start..end]`.
 `array.slice start count values` instead copies a range specified by count.
+
+Use `%[T]` for a packed stream consumed in order and `~[T]` for a sequence
+you plan to slice, concatenate or branch. An explicit `@copy` of a sequence
+shares storage until an edit. Declare these parameter types on functions
+that loop over them. With an unconstrained parameter, Squid can lower
+`for edit in edits` to an unavailable `.iter` member. Check an empty borrowed
+range with `view.length == 0`. Views lack `.is_empty`.
+
+Adjacent `use a <~ ...` and `use b <~ ...` defer independent work until the
+results are needed. Ink batches reservations for separate owners this way.
+Keep dependent edits in source order. Pure, allocation-free batches can
+emit a `squid:par::dispatch` import that Pen's ABI 8 guest rejects. Verify
+the compiled caller on Pen before relying on a batch. A successful batch
+can still run sequentially.
 
 Persistent rows contain fixed data and scalar spans into separately named
 payload pools. An access record gathers aliases for a call; assigning it does
@@ -508,10 +522,38 @@ definitions requirements roots destination` validates
 keys/spans/dependencies and reachable cycles, then writes dependency-first keys
 with declaration-order ties. Plan outside spawn loops. Apply runs overrides
 before missing defaults; presence checks and constructors are application
-functions. Relations use typed keys and named forward/inverse storage; cleanup
-and forest policy are explicit. Swap-removal can change incoming order, so sort
-when deterministic reduction requires it. See
-[incremental_ecs](../examples/incremental_ecs.sq).
+functions.
+
+### Relationships
+
+`relations.link` and `unlink` update a forward map. For one-off reverse
+lookups on arbitrary target types use `sources` or `fold_sources`. Feed an
+ordered `%[relations.Edit [s, t]]` to `relations.apply policy edits edges`.
+Use `apply_history` for a `~[relations.Edit [s, t]]` sequence or a slice of
+one. Both replay links and unlinks in order. Retargeting keeps a source's
+position. Unlinking and reinserting moves it to the end.
+
+For repeated reads of U32 targets in `0..count`, create a caller-owned
+`relations.index starts members` with separate `#[U32]` offsets and `#[s]`
+source storage. See [incremental_ecs](../examples/incremental_ecs.sq).
+
+1. Run `index := relations.prepare_incoming count edges self` after edits.
+   An unchanged revision and domain cost O(1). A single retarget in dense
+   rows moves the affected range in place. Other changes rebuild in
+   O(rows + count). The retarget also takes linear time in the worst case.
+2. Borrow `let groups = relations.groups edges index` once per read phase.
+   It rejects a stale revision. `relations.incoming target groups` returns
+   a borrowed `&[s]` in insertion order in O(1), empty outside the domain.
+   `relations.fold_incoming reduce initial target groups` visits just that range.
+3. Finish reads before editing. Revisions are local to one relation owner.
+   After replacing or restoring that owner, start cold with `relations.index`
+   even if the revision matches. `relations.copy_into` advances the
+   destination revision.
+
+Keep group borrows inside a helper if a loop also updates the two owners.
+When a conditional rebinds an owner inside the loop, Squid can reject the
+next `own` argument as aliased. A helper taking the owner and returning its
+successor keeps the conditional local to one invocation.
 
 ## Messages, journals, queues and derived values
 

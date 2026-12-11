@@ -1,8 +1,9 @@
 //! Forward lookup uses one caller-owned map, expected O(1). Incoming scans
 //! visit forward rows in insertion order. For repeated folds over bounded U32
-//! targets, prepare separate offset and source owners once per relation snapshot.
+//! targets, reuse a caller-owned incoming index across edits.
 //!
-//! Key items: [`Relations`], [`empty`], [`target`], [`link`], [`unlink`].
+//! Key items: [`Relations`], [`empty`], [`target`], [`link`], [`unlink`],
+//! [`apply`], [`prepare_incoming`], [`incoming`], [`fold_incoming`].
 //!
 //! ```squid
 //! import * as map from "ink/map"
@@ -21,18 +22,32 @@ pub type Relations [s, t] is data = $Relations {
   rows: #[map.Entry [s, t]],
   buckets: #[U32],
   targets: #[t],
+  revision: U64,
+  retarget: Maybe (U32, t),
 }
 
 pub func empty (): Relations [s, t] =>
   let forward: map.Map [s, t] = map.empty ()
   let targets: #[t] = #[]
-  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+  return $Relations {
+    rows: forward.rows,
+    buckets: forward.buckets,
+    targets,
+    revision: 1u64,
+    retarget: $Nothing,
+  }
+
+func advance (revision: U64): U64 =>
+  if revision == 0xFFFFFFFFFFFFFFFFu64:
+    return @panic "relationship revision exhausted"
+  return revision + 1u64
 
 pub func target policy -> source -> (edges: Relations [s, t]) =>
   return map.get policy source ($map.Map { rows: edges.rows, buckets: edges.buckets })
 
 pub func link policy -> source -> target -> (edges: own Relations [s, t]): Relations [s, t] =>
-  let $Relations { rows, buckets, targets } = edges
+  let $Relations { rows, buckets, targets, revision, retarget: _ } = edges
+  let retarget = $Nothing
   let before = rows.length
   let forward = $map.Map { rows, buckets }
   let hashed = policy.hash source
@@ -40,6 +55,7 @@ pub func link policy -> source -> target -> (edges: own Relations [s, t]): Relat
   if existing != map.tombstone:
     forward.rows[existing].item := map.replace_value target self
     if targets.length == before:
+      retarget := $Just (existing, targets[existing])
       targets[existing] := target
   else:
     forward := map.insert_absent source target hashed tomb slot forward
@@ -49,15 +65,64 @@ pub func link policy -> source -> target -> (edges: own Relations [s, t]): Relat
       for row in forward.rows:
         if let $Just (_, value) = row.item:
           targets := self.push value
-  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+  return $Relations {
+    rows: forward.rows,
+    buckets: forward.buckets,
+    targets,
+    revision: advance revision,
+    retarget,
+  }
 
 pub func unlink policy -> source -> (edges: own Relations [s, t]): Relations [s, t] =>
-  let $Relations { rows, buckets, targets } = edges
+  let $Relations { rows, buckets, targets, revision, retarget } = edges
   let before = buckets[0]
   let forward = map.remove policy source ($map.Map { rows, buckets })
   if forward.buckets[0] != before:
     targets := self.truncate 0
-  return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+    revision := advance self
+    retarget := $Nothing
+  return $Relations { rows: forward.rows, buckets: forward.buckets, targets, revision, retarget }
+
+pub type Edit [s, t] is data = $Link (s, t) | $Unlink s
+
+func apply_one policy -> (edit: Edit [s, t]) -> (edges: own Relations [s, t]): Relations [s, t] =>
+  return case edit of
+    $Link (source, destination) => link policy source destination edges
+    $Unlink source => unlink policy source edges
+
+// Reserve once for a fresh import. Bound speculation for repeated keys
+// and removals using the same limit as map.reserve_batch.
+func reserve_edits (count: U32) -> (edges: own Relations [s, t]): Relations [s, t] =>
+  if edges.rows.length != 0 or count == 0:
+    return edges
+  let $Relations { rows, buckets, targets, revision, retarget } = edges
+  use forward <~ map.reserve_batch count ($map.Map { rows, buckets })
+  use column <~ targets.reserve (min count 65536)
+  return $Relations {
+    rows: forward.rows,
+    buckets: forward.buckets,
+    targets: column,
+    revision,
+    retarget,
+  }
+
+/// Stream packed commands once in order. Retargeting keeps a source in place.
+pub func apply policy
+  -> (edits: %[Edit [s, t]])
+  -> (edges: own Relations [s, t]): Relations [s, t] =>
+    edges := reserve_edits edits.length self
+    for edit in edits:
+      edges := apply_one policy edit self
+    return edges
+
+/// Replay an editable sequence directly, including a slice of a branched history.
+pub func apply_history policy
+  -> (edits: ~[Edit [s, t]])
+  -> (edges: own Relations [s, t]): Relations [s, t] =>
+    edges := reserve_edits edits.length self
+    for edit in edits:
+      edges := apply_one policy edit self
+    return edges
 
 pub func sources (equal_target: t -> t -> Bool) -> (target: t) -> (edges: Relations [s, t]): #[s] =>
   let found: #[s] = #[]
@@ -101,51 +166,133 @@ pub func fold_sources equal_target -> reduce -> initial -> target -> (edges: Rel
           result := reduce self source
   return result
 
-// Snapshot incoming source IDs in forward insertion order. Prepare again after edits.
+/// Keep this index with one relation owner. Start cold after replacing
+/// the owner or restoring a checkpoint.
+pub type Incoming s is data = $Incoming {
+  starts: #[U32], members: #[s], revision: U64,
+}
+
+pub type Groups s is data = $Groups { starts: &[U32], members: &[s] }
+
+pub func index (starts: own #[U32]) -> (members: own #[s]): Incoming s =>
+  return $Incoming { starts, members, revision: 0u64 }
+
+// A retarget keeps its forward row. Its rank within either group is the
+// number of rows with that target before it, regardless of the changed row.
+func move_member (index: own Incoming s)
+  -> (targets: &[U32])
+  -> (at: U32)
+  -> (before: U32)
+  -> (revision: U64): Incoming s =>
+    let $Incoming { starts, members, revision: _ } = index
+    let after = targets[at]
+    if after >= starts.length - 1:
+      return @panic "incoming target outside domain"
+    if before != after:
+      // Count matches from the nearer end. The row at 'at' has already
+      // changed in targets, but still occupies a slot in the old group.
+      let suffix = at >= targets.length / 2
+      let lo = if suffix then at + 1 else 0
+      let hi = if suffix then targets.length else at
+      let old_rank = 0u32
+      let new_rank = 0u32
+      for i in lo..hi:
+        let target = targets[i]
+        if target == before:
+          old_rank := self + 1
+        else target == after:
+          new_rank := self + 1
+      let from = if suffix then starts[before + 1] - old_rank - 1 else starts[before] + old_rank
+      let to = if suffix then starts[after + 1] - new_rank else starts[after] + new_rank
+      let source = members[from]
+      if before < after:
+        to := self - 1
+        for i in from..to:
+          members[i] := members[i + 1]
+        for target in before + 1..after + 1:
+          starts[target] := self - 1
+      else:
+        for i in 0..from - to:
+          members[from - i] := members[from - i - 1]
+        for target in after + 1..before + 1:
+          starts[target] := self + 1
+      members[to] := source
+    return $Incoming { starts, members, revision }
+
+func clear_counts (count: U32) -> (starts: own #[U32]): #[U32] =>
+  starts := self.truncate 0
+  starts := self.reserve (count + 1)
+  for _ in 0..count + 1:
+    starts := self.push 0
+  return starts
+
+func reserve_sources (size: U32) -> (members: own #[s]): #[s] =>
+  members := self.truncate 0
+  return members.reserve size
+
+/// Prepare once before a batch of reads. Unchanged revisions and domains
+/// reuse both buffers. Target IDs must lie in 0..count.
 pub func prepare_incoming (count: U32)
   -> (edges: Relations [s, U32])
-  -> (starts: own #[U32])
-  -> (members: own #[s]): (#[U32], #[s]) =>
+  -> (index: own Incoming s): Incoming s =>
     if count == 0xFFFFFFFF:
       return @panic "incoming target count overflows"
-    members := self.truncate 0
-    let cursor = Array.create count 0
+    if index.starts.length == count + 1:
+      if index.revision == edges.revision:
+        return index
+      if index.revision != 0u64 and index.revision + 1u64 == edges.revision:
+        if let $Just (at, before) = edges.retarget:
+          return move_member index edges.targets at before edges.revision
+    let $Incoming { starts: offsets, members: sources, revision: _ } = index
+    use starts <~ clear_counts count offsets
+    use members <~ reserve_sources (map.count edges) sources
     let rows = edges.rows
-    members := self.reserve rows.length
     for row in rows:
       if let $Just (source, target) = row.item:
         if target >= count:
           return @panic "incoming target outside domain"
-        cursor[target] := self + 1
+        starts[target] := self + 1
         members := self.push source
-    starts := self.truncate 0
-    starts := self.reserve (count + 1)
-    starts := self.push 0
-    let total: U32 = 0
+    // Turn counts into end offsets. Reverse scatter leaves start offsets
+    // in the same buffer and preserves forward insertion order.
+    let total = 0u32
     for i in 0..count:
-      let size = cursor[i]
-      cursor[i] := total
-      total := self + size
-      starts := self.push total
-    for row in rows:
-      if let $Just (source, target) = row.item:
-        members[cursor[target]] := source
-        cursor[target] := self + 1
-    return (starts, members)
+      total := self + starts[i]
+      starts[i] := total
+    starts[count] := total
+    for i in 0..rows.length:
+      if let $Just (source, target) = rows[rows.length - 1 - i].item:
+        starts[target] := self - 1
+        members[starts[target]] := source
+    return $Incoming { starts, members, revision: edges.revision }
 
-pub func fold_incoming reduce -> initial -> (target: U32) -> starts -> members =>
-  let result = initial
+/// Borrow all prepared groups for this read phase. Reject a stale index.
+pub func groups (edges: Relations [s, U32]) -> (index: Incoming s): Groups s =>
+  if index.revision != edges.revision:
+    return @panic "prepare incoming relationships after edits"
+  return $Groups {
+    starts: &index.starts[0..index.starts.length],
+    members: &index.members[0..index.members.length],
+  }
+
+/// Read an insertion-ordered source range without allocating or copying.
+pub func incoming (target: U32) -> (groups: Groups s): &[s] =>
+  let starts = groups.starts
   if starts.length == 0 or target >= starts.length - 1:
-    return result
-  for i in starts.at target..starts.at (target + 1):
-    result := reduce self (members.at i)
+    return &groups.members[0..0]
+  return &groups.members[starts[target]..starts[target + 1]]
+
+pub func fold_incoming reduce -> initial -> (target: U32) -> (groups: Groups s) =>
+  let result = initial
+  for source in incoming target groups:
+    result := reduce self source
   return result
 
 pub func remove_target _source_policy
   -> equal_target
   -> target
   -> (edges: own Relations [s, t]): Relations [s, t] =>
-    let $Relations { rows, buckets, targets } = edges
+    let $Relations { rows, buckets, targets, revision, retarget } = edges
     let eq = equal_target target
     let removed: U32 = 0
     for i in 0..rows.length:
@@ -154,7 +301,7 @@ pub func remove_target _source_policy
           rows[i].item := $Nothing
           removed := self + 1
     if removed == 0:
-      return $Relations { rows, buckets, targets }
+      return $Relations { rows, buckets, targets, revision, retarget }
     let kept = buckets[0] - removed
     let old_cap: U32 = buckets.length - 2
     let capacity: U32 = if kept <= 8
@@ -168,7 +315,13 @@ pub func remove_target _source_policy
     for row in forward.rows:
       if let $Just (_, value) = row.item:
         targets := self.push value
-    return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+    return $Relations {
+      rows: forward.rows,
+      buckets: forward.buckets,
+      targets,
+      revision: advance revision,
+      retarget: $Nothing,
+    }
 
 pub func is_acyclic policy -> source -> target -> (edges: Relations [k, k]): Bool =>
   let at = target
@@ -193,11 +346,17 @@ pub func copy_into policy
   -> copy_value
   -> (destination: own Relations [s, t])
   -> (source: Relations [k, v]): Relations [s, t] =>
-    let $Relations { rows, buckets, targets } = destination
+    let $Relations { rows, buckets, targets, revision, retarget: _ } = destination
     let forward = map.copy_into policy copy_key copy_value ($map.Map { rows, buckets }) ($map.Map { rows: source.rows, buckets: source.buckets })
     targets := self.truncate 0
     targets := self.reserve forward.rows.length
     for row in forward.rows:
       if let $Just (_, value) = row.item:
         targets := self.push value
-    return $Relations { rows: forward.rows, buckets: forward.buckets, targets }
+    return $Relations {
+      rows: forward.rows,
+      buckets: forward.buckets,
+      targets,
+      revision: advance revision,
+      retarget: $Nothing,
+    }

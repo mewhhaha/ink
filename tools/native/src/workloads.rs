@@ -448,8 +448,33 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 "query_cached" | "query_uncached" => eq(vec![s * 32., 31.]),
                 "command_batch" | "immediate_edits" => eq(vec![s * (s + 1.) / 2., s - 1.]),
                 "streams" => eq(vec![sum, (size - size / 2) as f64, (size / 2) as f64]),
-                "relations_indexed" | "relations_scanned" => eq(vec![sum * 16.]),
-                "relations_reused" | "relations_rescanned" => eq(vec![sum * 128.]),
+                "relations_changes" | "relations_rebuilt" | "relations_unchanged" => {
+                    let mut targets: Vec<_> = (0..size).map(|i| i % 32).collect();
+                    let mut totals = [0u32; 32];
+                    for tick in 0..64 {
+                        if entry != "relations_unchanged" {
+                            targets[(tick * 4051) % size] = (tick * 17 + 7) % 32;
+                        }
+                        let mut counts = [0u32; 32];
+                        for &target in &targets {
+                            counts[target] += 1;
+                        }
+                        for (value, count) in totals.iter_mut().zip(counts) {
+                            *value = value.wrapping_mul(33).wrapping_add(count);
+                        }
+                        for (source, &target) in targets.iter().enumerate() {
+                            totals[target] =
+                                totals[target].wrapping_mul(31).wrapping_add(source as u32);
+                        }
+                    }
+                    eq(totals.into_iter().map(f64::from).collect());
+                }
+                "relations_indexed" | "relations_scanned" | "relations_packed"
+                | "relations_history" => eq(vec![sum * 16.]),
+                "relations_reused"
+                | "relations_serial"
+                | "relations_filtered"
+                | "relations_rescanned" => eq(vec![sum * 128.]),
                 "recipes" => eq(vec![s, sum]),
                 _ => panic!("missing incremental ECS witness {entry}"),
             }

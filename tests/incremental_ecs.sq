@@ -546,6 +546,9 @@ test "mixed batches match sequential writes across pages":
 @[test.suite]
 test "relationship inverse matches forward after repeated edits":
   let edges: relations.Relations [U32, U32] = relations.empty ()
+  let starts: #[U32] = #[]
+  let members: #[U32] = #[]
+  let index = relations.index starts members
   let reference: #[Maybe U32] = array.fill 97 $Nothing
   for i in 0..500:
     let source = (i * 41) % 97
@@ -556,10 +559,13 @@ test "relationship inverse matches forward after repeated edits":
     else:
       edges := relations.link map.u32 source target edges
       reference[source] := $Just target
+    index := relations.prepare_incoming 13 edges self
     if i % 31 == 0:
       for target in 0..13:
         let expected = #[source | source <- array.generate 97 identity, Maybe.unwrap_or 99 reference[source] == target]
         let found = relations.sources map.u32.equal target edges
+        let prepared = #[s | s <- relations.incoming target (relations.groups edges index)]
+        use test.eq "prepared order matches forward rows" found prepared
         let unique_found = changes.unique found
         use test.eq "inverse matches forward" expected unique_found
   return ()
@@ -786,4 +792,51 @@ test "tracked app codec restores values without saving journal history":
     return (saved, encoded_again, position after))
   use bits.bits_array "encoded identical" saved encoded_again
   use test.eq "restored position" 0xFFFFFFFF restored_pos
+  return ()
+
+@[test.suite]
+test "prepared relationships preserve order through retarget, removal and branching edits":
+  let seed: %[relations.Edit [U32, U32]] = %[
+    $relations.Link (0xFFFFFFFF, 1),
+    $relations.Link (2, 0),
+    $relations.Link (7, 1),
+    $relations.Link (5, 1),
+  ]
+  let edges: relations.Relations [U32, U32] = relations.apply map.u32 seed (relations.empty ())
+  let starts: #[U32] = #[]
+  let members: #[U32] = #[]
+  let index = relations.prepare_incoming 3 edges (relations.index starts members)
+  let original = #[s | s <- relations.incoming 1 (relations.groups edges index)]
+  edges := relations.link map.u32 5 0 self
+  index := relations.prepare_incoming 3 edges self
+  let lower = #[s | s <- relations.incoming 0 (relations.groups edges index)]
+  edges := relations.link map.u32 5 1 self
+  index := relations.prepare_incoming 3 edges self
+  let higher = #[s | s <- relations.incoming 1 (relations.groups edges index)]
+  let history: ~[relations.Edit [U32, U32]] = ~[$relations.Link (2, 1), $relations.Unlink 7]
+  let branch = @copy history
+  branch := self.push ($relations.Link (7, 1))
+  edges := relations.apply_history map.u32 branch self
+  index := relations.prepare_incoming 3 edges self
+  let moved = #[s | s <- relations.incoming 1 (relations.groups edges index)]
+  let empty = (relations.incoming 0xFFFFFFFF (relations.groups edges index)).length == 0
+  edges := relations.remove_target map.u32 map.u32.equal 1 self
+  index := relations.prepare_incoming 0 edges self
+  let cleared = (relations.incoming 0 (relations.groups edges index)).length == 0
+  use test.eq "initial forward order" #[0xFFFFFFFF, 7, 5] original
+  use test.eq "move to earlier group" #[2, 5] lower
+  use test.eq "move back to later group" original higher
+  use test.eq "retarget stays in place, reinsertion moves to end" #[0xFFFFFFFF, 2, 5, 7] moved
+  use test.eq "branch preserves edit history" 2 history.length
+  use test.holds "empty and out-of-domain groups are empty" (cleared and empty)
+  return ()
+
+@[test.suite]
+test expect_trap "prepared relationships reject stale reads after an edit":
+  let edges: relations.Relations [U32, U32] = relations.link map.u32 7 0 (relations.empty ())
+  let starts: #[U32] = #[]
+  let members: #[U32] = #[]
+  let index = relations.prepare_incoming 2 edges (relations.index starts members)
+  edges := relations.link map.u32 7 1 self
+  let _ = (relations.incoming 0 (relations.groups edges index)).length
   return ()
