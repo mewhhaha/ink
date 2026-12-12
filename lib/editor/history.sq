@@ -14,55 +14,46 @@ pub func clear (entries: own #[Entry]) -> (payload: own #[F32]) -> (metadata: ow
   metadata[0] := no_step
   return (entries, payload, metadata)
 
-// Find the surviving interval once. An edit after undo drops the redo
-// suffix before the entry and lane budgets evict old snapshots.
-func retained (entries: #[Entry]) -> (length: U32) -> (metadata: #[U32]) -> (adding: U32) =>
-  if metadata.length < 3 or metadata[1] == 0 or adding > metadata[2]:
-    return $Nothing
-  let end = entries.length
-  if metadata[0] < end:
-    end := metadata[0] + 1
-  let limit = length
-  if end < entries.length:
-    let last = entries[end - 1]
-    if last.start > length or last.count > length - last.start:
-      return $Nothing
-    limit := last.start + last.count
-  let first = 0u32
-  let offset = 0u32
-  for i in 0..end:
-    if end - first < metadata[1] and limit - offset <= metadata[2] - adding:
-      break
-    if entries[i].count > limit - offset:
-      return $Nothing
-    offset := self + entries[i].count
-    first := self + 1
-  if limit - offset > metadata[2] - adding:
-    return $Nothing
-  return $Just (first, end, offset, limit)
-
-func append_entry (entries: own #[Entry]) -> first -> end -> offset -> start -> count =>
-  if first > 0:
-    for i in first..end:
-      let entry = entries[i]
-      entry.start := if entry.start >= offset then entry.start - offset else 0
-      entries[i - first] := entry
-  entries := self.truncate (end - first)
-  return entries.push ($Entry { start, count })
-
 // End any existing history views before capturing another edit. Scratch must
 // be distinct from history payload.
 pub func checkpoint_lanes (scratch: &[F32])
   -> (entries: own #[Entry])
   -> (payload: own #[F32])
   -> (metadata: own #[U32]) =>
-    let $Just (first, end, offset, limit) = retained entries payload.length metadata scratch.length else:
+    if metadata.length < 3 or metadata[1] == 0 or scratch.length > metadata[2]:
       return (false, entries, payload, metadata)
+    // Drop the redo suffix, then evict the full prefix in one move.
+    let end = entries.length
+    let limit = payload.length
+    if metadata[0] < end and metadata[0] + 1 < end:
+      let last = entries[metadata[0]]
+      if last.start > limit or last.count > limit - last.start:
+        return (false, entries, payload, metadata)
+      end := metadata[0] + 1
+      limit := last.start + last.count
+    let room = metadata[2] - scratch.length
+    let first = 0u32
+    let offset = 0u32
+    for i in 0..end:
+      if end - first < metadata[1] and limit - offset <= room:
+        break
+      let count = entries[i].count
+      if count > limit - offset:
+        return (false, entries, payload, metadata)
+      offset := self + count
+      first := self + 1
+    if limit - offset > room:
+      return (false, entries, payload, metadata)
+    if first > 0:
+      for i in first..end:
+        let entry = entries[i]
+        entries[i - first] := $Entry { start: (max entry.start offset) - offset, count: entry.count }
     if offset > 0:
       for i in offset..limit:
         payload[i - offset] := payload[i]
     payload := self.truncate (limit - offset)
-    entries := append_entry self first end offset payload.length scratch.length
+    entries := self.truncate (end - first)
+    entries := self.push ($Entry { start: payload.length, count: scratch.length })
     payload := self.extend_view scratch
     metadata[0] := entries.length - 1
     return (true, entries, payload, metadata)
