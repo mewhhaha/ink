@@ -1575,3 +1575,47 @@ Wchair instrumented guest     bd9dc35e6c65e0e8 -> c56f35e7248e5b46
 Wchair exported game          ca6f57cf96b8fea2 -> c25175a221dcb395
 vision, bodies and contacts   f66552d298d44ff0
 ```
+
+## Convex edge projections
+
+Run `pen tool ink -- bench contact prepared-physics-brushes`. For each
+potential edge axis, the solver projects a vertex from each hull at a
+time. The minimum projection on the second hull can only decrease and
+the maximum on the first can only increase. Once the gap cannot beat
+the best accepted contact or separate the shapes, the solver stops
+projecting vertices on that axis. It still visits the remaining axes.
+
+A temporary native runner on CPU 4 alternated the original and updated
+modules for ten warmup pairs and 100 measured pairs per size with one
+Squid thread. At 256 iterations the contact witness stayed at
+`[256, -1408, 0]`. Median process CPU times went from 673.0 to 628.3 µs
+with an improvement in 84 pairs. The median paired reduction was 6.9%.
+At 128 rotating brush steps the paired reduction was 1.9% with 60 pairs
+improving. The witness stayed at `[742.4921264648438, 6144]`.
+
+On the Wchair fixture above, using the same angular spans on both sides,
+nine alternating pairs reduced median CPU time per step from 236 to
+203 µs over 900 isolated debris updates and from 409 to 378 µs over
+1,800 simulation steps. Every recorded word still matched. Both test
+guests used 2,944 KiB in the full simulation.
+
+A fresh comparison of both changes against `5ad6368` on a busier machine
+measured 1,170 to 404 µs per step over 1,800 steps in five alternating
+pairs. In six alternating pairs of 762-frame Pen replays, median process
+CPU time went from 0.623 to 0.543 seconds. Median guest frame time
+went from 0.670 to 0.625 ms. All inputs, packets and the final snapshot
+matched. Compare times within each run because machine load varied.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                      98a98cbfc1acad89
+nativeRunner (paired)         c34f99eb743074b4
+lib/physics/contact.sq        78bd5d71da6e713a -> ecea4f45043f5992
+tools/library-bench.sq        e1424a5e086af79d
+contact Wasm                  df1f8c496be6edbe -> 075375daecb8ae66
+prepared-physics.wasm         10cab564e5bbd443 -> 2862f4c1d9255f52
+Wchair instrumented guest     c56f35e7248e5b46 -> 34ab14c3d58928a2
+Wchair exported game          c25175a221dcb395 -> aaf1471caa22306e
+vision, bodies and contacts   f66552d298d44ff0
+```
