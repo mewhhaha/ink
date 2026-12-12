@@ -813,3 +813,62 @@ Editor new  c4c0013157cb46738d31078286a2e1d2e6983b14e73540aaa0b2949e1a75fd73
 Wasm old    bde6d1e025adbc502f26f8b61b15a5a9c0506a8e7a3437c171a8a6d011cce11b
 Wasm new    e94e019bd55b082072fa513c28d87a95424af70c36a2d79c58f6338620b686b2
 ```
+
+## Retained mesh runs and moving edges
+
+Run `pen tool ink -- bench render-cache- pipeline-adaptive_ pipeline-immediate`.
+The baseline is Ink `a7f87c0`. The updated mesh fixture seeds the plain
+draw stream in place of the general payload cache, including in the
+uncached control. Each call includes setup and 16 frames. Pipeline calls
+also include ECS writes, journal reads and Pen packet encoding.
+
+These are process CPU milliseconds per frame at 4,096 objects on a
+shared machine. Each value is the median of three run medians divided
+by 16, with 20 warmups and nine samples per run. We alternated build
+order on CPUs 2–3 with one Squid thread.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Static | 0.181 | 0.058 |
+| 40 moving | 0.189 | 0.055 |
+| All moving | 0.349 | 0.269 |
+| All moving, uncached | 0.247 | 0.265 |
+| Immediate, 1% | 0.333 | 0.163 |
+| Immediate, 25% | 0.480 | 0.212 |
+| Immediate, 50% | 0.455 | 0.280 |
+| Immediate, 100% | 0.500 | 0.477 |
+| Adaptive, 1% | 0.072 | 0.067 |
+| Adaptive, 25% | 0.255 | 0.186 |
+| Adaptive, 50% | 0.371 | 0.312 |
+| Adaptive, 100% | 0.553 | 0.597 |
+
+All numerical witnesses matched at every size. At 4,096 objects the
+draw counts were 65,536, with position sums of 134,156,336 for static
+frames, 134,157,184 for sparse frames and 134,246,384 for full motion.
+The adaptive packets contained 126,352, 483,488, 856,224 and 1,593,504
+words respectively, with a header sum of 74,728,560 and position sum
+of 120. Committed guest memory was unchanged across all comparisons.
+The cached mesh workloads used 2,560 KiB and uncached used 3,264 KiB.
+
+The biggest gains came from copying unchanged runs in bulk. The
+all-moving mesh stream finished within 0.004 ms of direct collection.
+Timing at 100% movement in the adaptive pipeline was inconsistent.
+The table shows an 8% slowdown. Repeating just `pipeline-adaptive_100`
+and `pipeline-immediate_100` for five alternating pairs on CPU 3 gave
+0.593 to 0.525 ms adaptive and 0.527 to 0.440 ms immediate. Treat the
+adaptive result at full motion as inconclusive. The immediate path still
+avoids confirmation and the initial retained upload for known motion.
+
+SHA-256 prefixes for the measured inputs and modules follow.
+
+```text
+compiler                 bf62d367c2d5e8be
+nativeRunner             a38b6c2c5177c46f
+lib/render.sq            c9f61deed487b6f5 -> e543b1668b2a621d
+lib/render/cache.sq      6e0839113ccf1c6a -> 3140b3fd309c35b7
+lib/pen/instances.sq     dd385def6c710578 -> f2f4363f4e9bf9f4
+tests/render-cache.sq    1fc7496f729b6494 -> aede993a00639765
+tests/pen-instances.sq   8a37732336b59307 -> bac102093dd2b64f
+pen-instances.wasm       b8aa706b9e5cf3c7 -> df64a3164d15ca75
+render-cache.wasm        550fcacb0516da9e -> 80f21ea6f4dcf715
+```

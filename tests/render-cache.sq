@@ -62,18 +62,18 @@ func step_batch_frame (retained: Bool)
   -> (appearances: &[Maybe render.Appearance])
   -> (alpha: F32)
   -> (dirty: #[U32])
-  -> (state: own (cache.Cache, #[Vec4], U32, F32)): (cache.Cache, #[Vec4], U32, F32) =>
-    let (c, p, cur_len, cur_sum) = state
+  -> (state: own (cache.Stream, U32, F32)): (cache.Stream, U32, F32) =>
+    let (c, cur_len, cur_sum) = state
     if retained:
-      let (c, p, fb) = cache.update_emit current previous appearances alpha dirty c p (render.empty_frame ())
+      let (c, fb) = cache.update_emit current previous appearances alpha dirty c (render.empty_frame ())
       for draw in fb.draws:
         cur_sum := self + draw.matrix.wx
-      return (c, p, cur_len + fb.draws.length, cur_sum)
+      return (c, cur_len + fb.draws.length, cur_sum)
     let draws = render.draw_views_using (func index => render.draw) render.always_visible current previous appearances alpha
     let fb = render.emit draws (render.empty_frame ())
     for draw in fb.draws:
       cur_sum := self + draw.matrix.wx
-    return (c, p, cur_len + fb.draws.length, cur_sum)
+    return (c, cur_len + fb.draws.length, cur_sum)
 
 func batch (retained: Bool) -> (divisor: U32) -> (count: U32) =>
   let changing = if divisor == 0 then 0 else count / divisor
@@ -84,18 +84,15 @@ func batch (retained: Bool) -> (divisor: U32) -> (count: U32) =>
     current := self.push ($Just (pose (U32.to_f32 i + (if i < changing then 2.0 else 0.0))))
     previous := self.push ($Just (pose (from i)))
     appearances := self.push ($Just (look i))
-  let cached = cache.empty ()
-  let payload: #[Vec4] = #[]
+  let cached = cache.stream ()
   let dirty = array.generate changing identity
-  let (cached, payload) = cache.update (&current[0..count]) (&previous[0..count]) (&appearances[0..count]) 0.0 #[] cached payload
-  let first = case cache.read cached 0 of
-    $Just draw => draw.matrix.wx
-    $Nothing => -1.0
-  let loop_state = (cached, payload, 0, 0.0)
+  cached := cache.prepare current previous appearances 0.0 self
+  let first = if cached.live[0] then cached.retained[0].matrix.wx else -1.0
+  let loop_state = (cached, 0, 0.0)
   for frame in 0..16:
     let alpha = U32.to_f32 frame / 15.0
     loop_state := step_batch_frame retained (&current[0..count]) (&previous[0..count]) (&appearances[0..count]) alpha dirty self
-  let (_, _, length, sum) = loop_state
+  let (_, length, sum) = loop_state
   return #[from length, sum, first]
 
 io static_frames (count: U32) => batch true 0 count
@@ -172,18 +169,48 @@ test "combined emission appends draws and keeps a dense refresh for later sparse
   let current = #[$Just (pose 2.0), $Nothing, $Just (pose 12.0)]
   let previous = #[$Just (pose 0.0)]
   let appearances = #[$Just (look 0), $Just (look 1), $Just (look 2)]
-  let cached = cache.empty ()
-  let payload: #[Vec4] = #[]
+  let cached = cache.stream ()
   let frame = render.empty_frame ()
-  let (cached, payload, frame) = cache.update_emit current previous appearances 0.0 #[] cached payload frame
-  let (cached, payload, frame) = cache.update_emit current previous appearances 0.5 #[0, 1, 2] cached payload frame
+  let (cached, frame) = cache.update_emit current previous appearances 0.0 #[] cached frame
+  let (cached, frame) = cache.update_emit current previous appearances 0.5 #[0, 1, 2] cached frame
   let xs = #[draw.matrix.wx | draw <- frame.draws]
   use test.near_array "appended in order" 0.0 #[0.0, 12.0, 1.0, 12.0] xs
   frame.draws := self.truncate 0
   current[2] := $Just (pose 13.0)
-  let (cached, _, frame) = cache.update_emit current previous appearances 1.0 #[2, 2, 99] cached payload frame
+  let (cached, frame) = cache.update_emit current previous appearances 1.0 #[2, 2, 99] cached frame
   use test.near_array "duplicate dirty IDs do not refresh row zero" 0.0 #[1.0, 13.0] #[draw.matrix.wx | draw <- frame.draws]
-  use test.near_array "cache matches" 0.0 #[0.0, 1.0, 1.0, 2.0, 13.0, 1.0] (summary cached)
+  cached := cache.freeze current previous appearances self
+  let held: #[F32] = #[]
+  for i in 0..cached.retained.length:
+    if cached.live[i]:
+      let d = cached.retained[i]
+      held := self.push (from d.mesh)
+      held := self.push d.matrix.wx
+      held := self.push (from d.material)
+  use test.near_array "cache matches" 0.0 #[0.0, 1.0, 1.0, 2.0, 13.0, 1.0] held
+  return ()
+
+@[test.suite]
+test "moving runs settle at the displayed alpha around holes and changing bounds":
+  let current = #[$Just (pose (from (i + 8))) | i <- 0..8]
+  let previous = #[$Just (pose (from i)) | i <- 0..8]
+  let looks = #[$Just (look i) | i <- 0..8]
+  looks[3] := $Nothing
+  let stream = cache.stream ()
+  stream := cache.prepare current previous looks 0.0 self
+  let runs = #[$render.Span { start: 0, count: 3 }, $render.Span { start: 4, count: 99 }]
+  let (stream, frame) = cache.update_ranges current previous looks 0.25 (&runs[0..2]) stream (render.empty_frame ())
+  use test.near_array "clipped" 0.0 #[2.0, 3.0, 4.0, 6.0, 7.0, 8.0, 9.0] #[d.matrix.wx | d <- frame.draws]
+  looks[3] := $Just (look 3)
+  current[6] := $Nothing
+  let (stream, frame) = cache.update_emit current previous looks 0.5 #[6, 4, 3, 2, 2, 1, 99] stream (render.begin_frame frame)
+  use test.near_array "intersections" 0.0 #[2.0, 5.0, 6.0, 7.0, 8.0, 7.0, 9.0] #[d.matrix.wx | d <- frame.draws]
+  current := self.truncate 4
+  let (stream, frame) = cache.update_emit current previous looks 1.0 #[] stream (render.begin_frame frame)
+  use test.near_array "shrink" 0.0 #[2.0, 5.0, 6.0, 7.0] #[d.matrix.wx | d <- frame.draws]
+  current := self.push ($Just (pose 33.0))
+  let (_, frame) = cache.update_emit current previous looks 1.0 #[] stream (render.begin_frame frame)
+  use test.near_array "regrow" 0.0 #[2.0, 5.0, 6.0, 7.0, 33.0] #[d.matrix.wx | d <- frame.draws]
   return ()
 
 func stored (start: U32) -> (count: U32) => $cache.Stored {

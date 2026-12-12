@@ -1419,12 +1419,44 @@ separately. Update reads borrowed group views and normalizes dirty IDs. Keyed
 update requests necessary keys; host rejection requires full replay, not another
 simulation advance. Independent forks copy all retained owners.
 
-For an unfiltered frame, `render/cache.update_emit` appends draws to the
-supplied frame and returns the updated cache, payload and frame. With a
-stable row count, an empty payload and all IDs dirty in ascending order,
-it samples each matrix once and writes both outputs together. Partial
-edits use the incremental update. Use separate `update` and `emit` calls
-for a visibility predicate, or `update_changes` for explicit removals.
+For unfiltered mesh frames keep a separate `cache.Stream` across frames.
+It appends unchanged draws in bulk and interpolates moving runs directly
+into the frame. Start with `cache.stream ()`. Here the first frame uses
+the previous pose, the second interpolates one moving mesh, and the third
+keeps its last displayed position.
+
+```squid
+import * as cache from "ink/render/cache"
+import * as render from "ink/render"
+import * as transform from "ink/transform"
+
+io mesh_frames (): #[F32] =>
+  let current = #[$Just (transform.from_xyz 8.0 0.0 0.0)]
+  let previous = #[$Just (transform.from_xyz 2.0 0.0 0.0)]
+  let looks = #[$Just ($render.Appearance { mesh: 0, material: 1 })]
+  let stream = cache.stream ()
+  let frame = render.empty_frame ()
+  let (stream, frame) = cache.update_emit current previous looks 0.0 #[] stream frame
+  let first = frame.draws[0].matrix.wx
+  let (stream, frame) = cache.update_emit current previous looks 0.5 #[0] stream (render.begin_frame frame)
+  let second = frame.draws[0].matrix.wx
+  let (_, frame) = cache.update_emit current previous looks 0.5 #[] stream (render.begin_frame frame)
+  return #[first, second, frame.draws[0].matrix.wx]
+```
+
+Include every slot whose pose, previous pose or appearance changed, plus
+interpolating slots when alpha changes. Duplicate and unsorted IDs are
+accepted. If you already have sorted, disjoint source intervals, call
+`cache.update_ranges` with a borrowed view of `render.Span` values instead
+of IDs. Both calls skip holes and append in source order.
+
+The first call samples all slots. After restore or replacement use
+`stream := cache.prepare current previous looks alpha self`. Moving slots
+are absent from the retained data or stale until they stop. To inspect
+all slots, call `stream := cache.freeze current previous looks self` before
+changing the source columns and check `stream.live[i]` before reading
+`stream.retained[i]`. For visibility predicates use the general cache with
+separate `update` and `emit` calls, or `update_changes` for explicit removals.
 
 For dense stored draws, pass borrowed row and payload ranges to
 `cache.emit_batch`. Both this path and filtered `cache.emit` combine adjacent
@@ -1494,6 +1526,16 @@ of preceding draws can vary. Pen reuses the retained draws and keeps GPU
 slots for eligible batches. Rebuilds send the whole group. For frequent
 individual edits use the tracked or adaptive pipeline below.
 
+For a fixed backdrop and scrolling strips, call `instances.begin_block reset`
+at the insertion point. On reset append the backdrop with
+`instances.group base build`. Each group needs its own non-overlapping
+range of IDs, which also determine draw order. For each strip call
+`instances.slide before after offset build` on every frame. The two
+spans are item indices. Item `i` emits one plain draw for each ID in
+`[offset i, offset (i+1))`. The builder runs only for entering items.
+A reset ignores the previous interval. Keep the last published interval
+and reset if the layout or the offset mapping changes.
+
 The direct backend can report an unbound local at the draw truncation
 when a test passes an unconditional `@panic` function as the unused warm
 builder. Use the actual builder with a guard, as in `tests/pen-instances.sq`.
@@ -1558,6 +1600,10 @@ from the current and previous calls. Inspect `state.strategy` after success.
 - `$Immediate` emits the whole scene directly when both calls touched every
   slot. Pen clears the retained scene, so returning to retained rendering
   requires a fresh upload.
+
+The pipeline samples moving edges directly into the frame. Its internal
+cache covers only the retained interval. When an edge stops moving, clean
+slots use their last displayed alpha and dirty slots use the new alpha.
 
 The planner uses entity indices for stable IDs and order. It appends after
 existing draws and takes over the frame's single retained stream. Further
@@ -1752,6 +1798,11 @@ lobe. Weights clamp to [0, 1].
 - `particles/ribbons` builds camera-facing mitered ribbon/trail triangle lists (`build`). `render/streaming` plans spatial cell loads and byte-budget LRU evictions (`plan_cells`) plus smooth LOD dither crossfades (`lod_crossfade`).
 
 ## Compiler quirks and limits
+
+To swap two owned arrays inside a record, destructure the record first
+and rebuild it with the owners exchanged. Binding one field to a local
+before assigning the other can leave the local borrowed and report
+`OWN_ARGUMENT` on truncation. See `render/cache.settle`.
 
 A loop that appends a view to an owner and immediately continues can
 report `SPENT_VALUE` on the loop itself. In Gdev's terrain row encoder,

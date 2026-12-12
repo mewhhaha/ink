@@ -66,30 +66,81 @@ pub func scene_block (reset: Bool)
     frame.settings[0].retained_after := frame.draws.length
     return (next, edits, frame)
 
-// Insert one ordered block between immediate draws. The builder appends
-// plain draws only. Rebuild on first use, after a skipped publication,
-// restore or rejection, and whenever the block's contents change.
+// One retained block may contain several disjoint groups. Callers assign
+// stable, non-overlapping order ranges and rebuild after a skipped frame,
+// restore or rejection. Only plain draws belong in a group builder.
+pub func begin_block (reset: Bool) -> (frame: own render.FrameAccess): render.FrameAccess =>
+  if frame.settings[0].retained_enabled:
+    return @panic "a frame can publish only one retained block"
+  frame.settings[0].retained_enabled := true
+  frame.settings[0].retained_reset := reset
+  frame.settings[0].retained_after := frame.draws.length
+  return frame
+
+pub func group (base: U32)
+  -> (build: own render.FrameAccess -> render.FrameAccess)
+  -> (frame: own render.FrameAccess): render.FrameAccess =>
+    let first = frame.draws.length
+    frame := build self
+    let count = frame.draws.length - first
+    if not frame.settings[0].retained_enabled or count > protocol.max_instances - frame.updates.length:
+      return @panic "invalid retained draw group"
+    if base > 16777215 or count > 16777216 - base:
+      return @panic "retained draw order exceeds host limit"
+    frame.updates := self.reserve count
+    for i in 0..count:
+      let draw = frame.draws[first + i]
+      if draw.extra.count != 0:
+        return @panic "static draws cannot refer to frame-local payloads"
+      frame.updates := self.push ($render.Instance { id: base + i, order: base + i, draw })
+    frame.draws := self.truncate first
+    return frame
+
 pub func static_block (rebuild: Bool)
   -> (build: own render.FrameAccess -> render.FrameAccess)
   -> (frame: own render.FrameAccess): render.FrameAccess =>
-    if frame.settings[0].retained_enabled:
-      return @panic "a frame can publish only one retained block"
-    let first = frame.draws.length
+    frame := begin_block rebuild self
     if rebuild:
-      frame := build self
-      let count = frame.draws.length - first
-      if count > protocol.max_instances:
-        return @panic "static draw block exceeds host limit"
-      frame.updates := self.reserve count
-      for i in 0..count:
-        let draw = frame.draws[first + i]
-        if draw.extra.count != 0:
-          return @panic "static draws cannot refer to frame-local payloads"
-        frame.updates := self.push ($render.Instance { id: i, order: i, draw })
-      frame.draws := self.truncate first
-    frame.settings[0].retained_enabled := true
-    frame.settings[0].retained_reset := rebuild
-    frame.settings[0].retained_after := first
+      frame := group 0 build self
+    return frame
+
+// A visible interval of static items. Each item i owns the consecutive IDs
+// [offset i, offset (i+1)). Only the entering strips run the builder.
+pub func slide (before: render.Span) -> (after: render.Span)
+  -> (offset: U32 -> U32)
+  -> (build: U32 -> (own render.FrameAccess -> render.FrameAccess))
+  -> (frame: own render.FrameAccess): render.FrameAccess =>
+    if not frame.settings[0].retained_enabled:
+      return @panic "begin a retained block before sliding its window"
+    if frame.settings[0].retained_reset:
+      before := render.no_span
+    if before.start == after.start and before.count == after.count:
+      return frame
+    if before.count > 4294967295 - before.start or after.count > 4294967295 - after.start:
+      return @panic "invalid retained window"
+    let old_end = before.start + before.count
+    let end = after.start + after.count
+    for side in 0..2:
+      let drop_from = if side == 0 then before.start else max before.start end
+      let drop_to = if side == 0 then min old_end after.start else old_end
+      if drop_from < drop_to:
+        let a = offset drop_from
+        let b = offset drop_to
+        if b < a or b > 16777216 or b - a > protocol.max_instance_removals - frame.removed.length:
+          return @panic "invalid retained removal range"
+        for id in a..b:
+          frame.removed := self.push id
+      let first = if side == 0 then after.start else max after.start old_end
+      let last = if side == 0 then min end before.start else end
+      if first < last:
+        let start = frame.updates.length
+        let base = offset first
+        frame := group base (func (own out) =>
+          for index in first..last:
+            out := build index self
+          return out) frame
+        if offset last != base + (frame.updates.length - start):
+          return @panic "retained window draw count disagrees with offsets"
     return frame
 
 // A single retained stream with entity index as both ID and draw order.
@@ -197,7 +248,7 @@ pub func tracked current
 // bounds refer to entity slots, including holes, never compressed draw IDs.
 pub type Strategy is data = $Retained | $Hybrid { first: U32, end: U32 } | $Immediate
 pub type Pipeline is data = $Pipeline {
-  reader: messages.Reader, strategy: Strategy, candidate: Strategy,
+  reader: messages.Reader, strategy: Strategy, candidate: Strategy, alpha: F32,
   ids: #[U32], cached: cache.Cache, published: Published,
 }
 
@@ -207,14 +258,13 @@ pub func pipeline (meta: messages.Metadata)
   -> (cached: own cache.Cache)
   -> (published: own Published): Pipeline =>
     return $Pipeline {
-      reader: journal.cursor meta, strategy: $Retained, candidate: $Retained,
+      reader: journal.cursor meta, strategy: $Retained, candidate: $Retained, alpha: 0.0,
       ids: ids.truncate 0, cached: cache.clear cached, published: rejected published,
     }
 
-// Keep simulation, cursor and sampled rows. Replay all live IDs next frame.
+// Keep the last moving bounds and alpha so a retry can recover those slots.
 pub func retry (state: own Pipeline): Pipeline =>
   state.published := rejected self
-  state.strategy := $Retained
   state.candidate := $Retained
   return state
 
@@ -329,41 +379,67 @@ pub func adaptive current
     let (reset, after, ids) = journal.affected_into state.reader log meta extra state.ids
     let n: U32 = current.length
     let old = start state.strategy
-    let candidate = if reset or n != state.cached.length then $Retained else choose n (&ids[0..ids.length])
+    let before = state.cached.length
+    let old_end = case state.strategy of
+      $Immediate => 0
+      $Hybrid { end } => end
+      _ => before
+    let candidate = if reset or n != before then $Retained else choose n (&ids[0..ids.length])
     // A one-frame burst should not evict the host's whole retained scene.
     let strategy = confirmed n state.candidate candidate
     state.reader := after
     state.candidate := candidate
-    state.strategy := strategy
     state.ids := ids
+    // For oversized sparse scenes, count actual live slots before publishing.
+    if frame.draws.length > protocol.max_draws or n > protocol.max_draws - frame.draws.length:
+      strategy := $Retained
+    state.strategy := strategy
     if let $Immediate = strategy:
-      if frame.draws.length <= protocol.max_draws and n <= protocol.max_draws - frame.draws.length:
-        let (cached, _, next) = cache.update_emit current previous appearances alpha state.ids state.cached #[] frame
-        state.cached := cached
-        state.published := rejected self
-        next.updates := self.truncate 0
-        next.removed := self.truncate 0
-        next.settings[0].retained_enabled := false
-        next.settings[0].retained_reset := false
-        next.settings[0].retained_after := 0
-        return (true, state, next)
-      state.strategy := $Retained
-    let change = changes.borrow reset state.ids #[]
-    let (cached, _) = cache.update_changes current previous appearances alpha change state.cached #[]
-    state.cached := cached
-    if not (fits (cache.rows state.cached) frame.draws.length):
-      return (false, retry state, frame)
-    let first = start state.strategy
-    let end = case state.strategy of
+      frame.draws := render.collect_mesh_draws_into current previous appearances alpha self
+      state.alpha := alpha
+      state.published := rejected self
+      frame.updates := self.truncate 0
+      frame.removed := self.truncate 0
+      frame.settings[0].retained_enabled := false
+      frame.settings[0].retained_reset := false
+      frame.settings[0].retained_after := 0
+      return (true, state, frame)
+    let first = start strategy
+    let end = case strategy of
       $Hybrid { end } => end
       _ => n
+    // Only slots crossing back into the retained block need their last
+    // displayed pose. Journal edits below override it with the current pose.
+    if not reset:
+      let left = min old end
+      let right = max first old_end
+      let limit = min before end
+      if first < left:
+        state.cached := cache.refresh_range current previous appearances previous.length appearances.length state.alpha 0 first left self
+      if right < limit:
+        state.cached := cache.refresh_range current previous appearances previous.length appearances.length state.alpha 0 right limit self
+    state.alpha := alpha
+    if let $Hybrid _ = strategy:
+      // Both edges are dirty by construction. Skip them in the retained
+      // store and sample them directly into the frame after validation.
+      for i in first..state.ids.length:
+        let id = state.ids[i]
+        if id >= end:
+          break
+        state.cached[id] := cache.sample_entry current previous appearances previous.length appearances.length alpha 0 id
+    else:
+      let change = changes.borrow reset state.ids #[]
+      let (cached, _) = cache.update_changes current previous appearances alpha change state.cached #[]
+      state.cached := cached
+    if not (fits (cache.rows state.cached) frame.draws.length):
+      return (false, retry state, frame)
     let (ok, active, next) = publish_window old first reset (&state.ids[0..state.ids.length]) (&state.cached[0..end]) state.published frame
     state.published := active
     if not ok:
       return (false, retry state, next)
     if first > 0:
-      next.draws := cache.emit_plain_rows cache.all (&state.cached[0..first]) self
+      next.draws := render.collect_mesh_range_into current previous appearances alpha 0 first self
     next.settings[0].retained_after := next.draws.length
     if end < n:
-      next.draws := cache.emit_plain_rows cache.all (&state.cached[end..n]) self
+      next.draws := render.collect_mesh_range_into current previous appearances alpha end n self
     return (true, state, next)

@@ -197,7 +197,7 @@ func pipeline (adaptive: Bool) -> (retain: Bool) -> (divisor: U32) -> (count: U3
   let rows = cache.empty ()
   let flags = instances.cold ()
   let state = instances.pipeline meta scratch_ids rows flags
-  let payload: #[Vec4] = #[]
+  let stream = cache.stream ()
   for i in 0..count:
     alive := ecs.spawn_entity self
     current := ecs.put_row alive self i (transform.from_xyz (from i) 0.0 0.0)
@@ -235,9 +235,8 @@ func pipeline (adaptive: Bool) -> (retain: Bool) -> (divisor: U32) -> (count: U3
       let (_, after, scratch) = journal.affected_into reader log meta #[] ids
       reader := after
       ids := scratch
-      let (next, vectors, frame) = cache.update_emit (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 ids cached payload access.frame
-      cached := next
-      payload := vectors
+      let (next, frame) = cache.update_emit (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 ids stream access.frame
+      stream := next
       access.frame := frame
       positions := self + frame.draws[0].matrix.wx
     let words = packed false access
@@ -513,4 +512,52 @@ test "scene deltas match affine resolution across edits, hiding, reparent and re
   use test.eq "retry" true (frame.settings[0].retained_reset and frame.updates.length == 4)
   let (_, _, frame) = instances.scene_block false (&nodes[0..0]) (&empty[0..0]) scene changed (render.begin_frame frame)
   use test.eq "clear retained block" true (frame.settings[0].retained_reset and frame.updates.length == 0)
+  return ()
+
+func strip_item (i: U32) -> (frame: own render.FrameAccess): render.FrameAccess =>
+  return render.push (draw i) frame
+
+@[test.suite]
+test "sliding groups keep intersecting IDs and replace disjoint windows":
+  let a = $render.Span { start: 4, count: 3 }
+  let b = $render.Span { start: 3, count: 5 }
+  let c = $render.Span { start: 9, count: 1 }
+  let offset = func (i: U32) => 100 + i
+  let frame = instances.begin_block true (render.empty_frame ())
+  frame := instances.slide a a offset strip_item self
+  use test.eq "reset ignores history" #[104, 105, 106] #[r.id | r <- frame.updates]
+  frame := instances.begin_block false (render.begin_frame frame)
+  frame := instances.slide a b offset strip_item self
+  use test.eq "only entering edges" #[103, 107] #[r.id | r <- frame.updates]
+  use test.eq "retain intersection" 0 frame.removed.length
+  frame := instances.begin_block false (render.begin_frame frame)
+  frame := instances.slide b c offset strip_item self
+  use test.eq "drop old window" #[103, 104, 105, 106, 107] frame.removed
+  use test.eq "new window" #[109] #[r.id | r <- frame.updates]
+  frame := instances.begin_block false (render.begin_frame frame)
+  frame := instances.slide c render.no_span offset strip_item self
+  use test.eq "empty" #[109] frame.removed
+  use test.eq "no additions" 0 frame.updates.length
+  return ()
+
+@[test.suite]
+test "adaptive retry preserves the last displayed interpolation when motion stops":
+  let current = #[$Just (transform.from_xyz 8.0 0.0 0.0) | _ <- 0..4]
+  let previous = #[$Just (transform.from_xyz 0.0 0.0 0.0) | _ <- 0..4]
+  let looks = #[$Just ($render.Appearance { mesh: i, material: 0 }) | i <- 0..4]
+  let log = journal.empty ()
+  let meta = journal.metadata 1 32
+  let ids: #[U32] = #[]
+  let cached = cache.empty ()
+  let published = instances.cold ()
+  let state = instances.pipeline meta ids cached published
+  let frame = render.empty_frame ()
+  let (_, state, frame) = instances.adaptive current previous looks 0.0 #[] log meta state frame
+  let (_, state, frame) = instances.adaptive current previous looks 0.25 #[0, 3] log meta state (render.begin_frame frame)
+  let (_, state, frame) = instances.adaptive current previous looks 0.5 #[0, 3] log meta state (render.begin_frame frame)
+  use test.near_array "edges" 0.0 #[4.0, 4.0] #[r.matrix.wx | r <- frame.draws]
+  state := instances.retry self
+  let (_, _, frame) = instances.adaptive current previous looks 1.0 #[3] log meta state (render.begin_frame frame)
+  use test.eq "replay" true frame.settings[0].retained_reset
+  use test.near_array "keep clean edge and refresh dirty edge" 0.0 #[4.0, 0.0, 0.0, 8.0] #[r.draw.matrix.wx | r <- frame.updates]
   return ()
