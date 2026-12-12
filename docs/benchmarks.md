@@ -1518,3 +1518,60 @@ Wchair debris_physics.sq      796e8855247b70ab -> c2baf9cee9ddb22a
 Wchair instrumented guest     aef8a1ebd8891a71 -> 6a5ec1b337bbe3a5
 debris and contact trace      bf8257e1e74b6f2a
 ```
+
+## Full-circle sight rays
+
+Run `pen tool ink -- bench ray-fan-room-`. Both cases build an evenly
+spaced fan and a square room with 32 panels along each wall. The reference
+keeps one nearest distance per ray while visiting all 128 panels. The
+second visits panels in the same order and uses `rays.fan_span` to clip
+only rays between the two tangent corners, including a rounding margin.
+Boxes at the origin still require the whole fan.
+
+Rust checks each individual distance against the analytic room boundary
+`8 / max(abs(sin(theta)), abs(cos(theta)))`. Both output arrays were
+identical at every size. Each guest used 128 KiB with zero replay growth.
+Median process CPU times in µs across five runs on CPU 4 with one Squid
+thread, 20 warmups and nine measured samples per size follow.
+
+| Directions | All panels | Angular spans |
+|---:|---:|---:|
+| 16 | 9.82 | 5.99 |
+| 256 | 131.16 | 12.85 |
+| 1,024 | 510.10 | 34.35 |
+
+Wchair keeps 1,024 directions and their reciprocal components in a
+caller-owned array. It reuses one edge buffer across blockers and shares
+hits between the two vision layers. In a separate 240-step comparison,
+keeping the array across frames reduced median simulation CPU time from
+288 to 274 µs per step compared with generating it each frame.
+
+For the 1,800-step debris scenario, a temporary fixture recorded both
+visibility layers, metadata, body snapshots and contacts every tick.
+The traces matched byte for byte. With Node 24.19.0 on CPU 4, five
+alternating pairs after warmup took 857 and 335 µs of median CPU time
+per simulation step. Linear memory went from 2,880 to 2,944 KiB in this
+fixture. The test guest includes initialization in the timed run.
+
+In the exported game, all 762 recorded inputs, output packets and the
+final snapshot matched. Across six alternating pairs on CPUs 2–5 the
+median process CPU cost of the full Pen replay fell from 0.474 to
+0.446 seconds. The median of guest frame medians after 120 warmup frames
+fell from 0.555 to 0.510 ms. Linear memory stayed at 3,776 KiB in
+`tools/profile-frames.mjs`. The 95th percentile of heap bytes requested
+per frame fell from 27,564 to 23,816. These measurements exclude GPU time.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                      98a98cbfc1acad89
+nativeRunner                  ab411b6e84912447
+lib/spatial/rays.sq           83c634a259fd063f -> 24d2b25a58e6f426
+tests/perf/ray_fan.sq         cf879e964963591e
+ray_fan.wasm                  8b61535b6fa41e15
+Wchair camera_vision.sq       426d895672017282 -> 7bee64e69b69eca7
+Wchair game.sq                14388b3e2f092630 -> 4c7d8d337e04f846
+Wchair instrumented guest     bd9dc35e6c65e0e8 -> c56f35e7248e5b46
+Wchair exported game          ca6f57cf96b8fea2 -> c25175a221dcb395
+vision, bodies and contacts   f66552d298d44ff0
+```

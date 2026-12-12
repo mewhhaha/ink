@@ -363,6 +363,14 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/ray_fan.sq" if matches!(entry, "room_all" | "room_spans") => {
+            assert_eq!(v.len(), size);
+            for (i, &t) in v.iter().enumerate() {
+                let (x, y) = (std::f64::consts::TAU * i as f64 / s).sin_cos();
+                near(t, 8. / x.abs().max(y.abs()), 0.00001);
+            }
+            return;
+        }
         "../tests/perf/ray_fan.sq" => {
             assert_eq!(v.len(), size);
             // The two near faces are x = 1 + |y|, ending at (2, ±1).

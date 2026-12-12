@@ -2,8 +2,9 @@
 //! Prepare bounds and convex edges once per origin. Directions and reach
 //! stay in the caller's coordinate system.
 //!
-//! Key items: [`bounds`], [`ray`], [`clip`], [`append_convex`], [`entry`].
+//! Key items: [`bounds`], [`ray`], [`clip`], [`fan`], [`fan_span`], [`append_convex`], [`entry`].
 
+import * as math from "../math"
 import { Vec2 } from "std/vector"
 
 pub type Bounds = { x0: F32, x1: F32, y0: F32, y1: F32 }
@@ -19,6 +20,42 @@ pub func ray (direction: Vec2): Ray =>
     inverse_x: if abs direction.x < 0.00001 then 0.0 else 1.0 / direction.x,
     inverse_y: if abs direction.y < 0.00001 then 0.0 else 1.0 / direction.y,
   }
+
+pub type Sample = { direction: Vec2, ray: Ray }
+
+// A full turn from -Y toward +X. Reuse these directions across all origins.
+pub func fan (count: U32): #[Sample] =>
+  return @array.generate count (func (i: U32) =>
+    let theta = (U32.to_f32 i / U32.to_f32 count) * tau
+    let direction = math.vec2 (sin theta) (F32.neg (cos theta))
+    return { direction, ray: ray direction })
+
+// Conservative circular range in fan order. Visit (first + i) % count
+// for i in 0..length, then use clip for the exact closed-box test.
+pub func fan_span (count: U32) -> (box: Bounds): (U32, U32) =>
+  // Inside or touching the origin, even a zero-length entry can matter.
+  // Very small offsets are also inside atan2's zero-vector tolerance.
+  if box.x0 <= 1.0e-6 and box.x1 >= -1.0e-6 and box.y0 <= 1.0e-6 and box.y1 >= -1.0e-6:
+    return (0, count)
+  // F32 no longer distinguishes consecutive sample indices past 2^24.
+  if count == 0 or count > 16777216:
+    return (0, count)
+  // Tangents to the box in increasing angle order.
+  // If the box straddles the Y axis, both tangents lie on its nearer face.
+  let nearest = if box.y0 > 0.0 then box.y0 else box.y1
+  let ay = if box.x0 >= 0.0 then box.y0 else if box.x1 <= 0.0 then box.y1 else nearest
+  let by = if box.x0 >= 0.0 then box.y1 else if box.x1 <= 0.0 then box.y0 else nearest
+  let ax = if ay > 0.0 then box.x1 else box.x0
+  let bx = if by < 0.0 then box.x1 else box.x0
+  use a <~ math.atan2 ax (-ay)
+  use b <~ math.atan2 bx (-by)
+  let last = if b < a then b + tau else b
+  // Cover atan2 approximation, F32 rounding and the parallel cutoff in ray.
+  let pad = 0.0001
+  let scale = U32.to_f32 count / tau
+  let first = F32.to_u32 (ceil ((a + tau - pad) * scale))
+  let end = F32.to_u32 (floor ((last + tau + pad) * scale)) + 1
+  return (first % count, min count (end - first))
 
 // A hit at zero is useful for broad phase. The origin may still be outside
 // a more precise convex shape enclosed by the box.

@@ -781,6 +781,19 @@ each direction with `rays.ray direction`. For a nonnegative reach,
 A hit at zero means the origin is in or on the box. Keep testing any
 more precise geometry inside it.
 
+For a full circle, keep `let samples = rays.fan count` across frames.
+Sample zero points along −Y. Increasing indices turn toward +X in equal
+steps. Each sample stores its unit `direction` and the matching `ray`.
+When the origin moves, rebuild the relative bounds and reuse the samples.
+
+For each box, take `let (first, length) = rays.fan_span samples.length box`.
+For each `offset` in `0..length`, test index
+`(first + offset) % samples.length` with `rays.clip`. This range can wrap
+through zero. It includes a small angular margin, so always check the
+exact hit. A box touching or surrounding the origin covers the entire
+fan. For several height layers, share the hit and keep separate nearest
+distances. See [the room benchmark](../tests/perf/ray_fan.sq).
+
 For a convex polygon, save `first = edges.length` before calling
 `edges := rays.append_convex origin count vertex self` on a named
 `#[rays.Edge]` buffer. The callback supplies counterclockwise vertices
