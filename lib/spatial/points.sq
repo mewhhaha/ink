@@ -5,7 +5,6 @@
 //! Key items: [`Index`], [`Storage`], [`Stored`], [`build_into`], [`read`].
 
 import { Vec3 } from "std/vector"
-import * as array from "../arrays"
 import * as spatial from "../spatial"
 
 pub type Index is data = $Index { base: U32, bounds: &[F32], order: &[U32] }
@@ -14,17 +13,17 @@ pub type Stored is data = $Stored { base: U32, count: U32 }
 pub const empty = $Stored { base: 0, count: 0 }
 
 pub func build_into (storage: own Storage) -> (points: #[Vec3]): (Stored, Storage) =>
-  for point in points:
-    if not (is_finite point.x and is_finite point.z):
+  let items = @array.generate points.length (func (i: U32) =>
+    let p = points[i]
+    if not (is_finite p.x and is_finite p.z):
       return @panic "point index requires finite coordinates"
-  let bounds = array.map (func p =>
     let point = $Vec3 { x: p.x, y: 0.0, z: p.z }
-    return $spatial.Bounds { low: point, high: point }) points
-  let (base, tree_bounds, order, leaves) = spatial.build_columns bounds
-  storage.bounds := array.replace_into self tree_bounds
-  storage.order := array.replace_into self order
-  storage.leaves := array.replace_into self leaves
-  return ($Stored { base, count: points.length }, storage)
+    return $spatial.Bounds { low: point, high: point })
+  let $Storage { bounds, order, leaves } = storage
+  let tree = spatial.build_into (spatial.access 0 bounds order leaves) items
+  return ($Stored { base: tree.base, count: points.length }, $Storage {
+    bounds: tree.bounds, order: tree.order, leaves: tree.leaves,
+  })
 
 pub func read (storage: Storage) -> (stored: Stored) => $Index {
   base: stored.base, bounds: &storage.bounds[0..if stored.count == 0 then 0 else stored.base * 12], order: &storage.order[0..stored.count]
@@ -85,7 +84,11 @@ pub func nearest_where_offset (vertical_squared: F32) -> eligible -> (index: Ind
     return $Nothing
   let vertical_half = sqrt vertical_squared * 0.5
   let stack: #[64; U32] = Array.create 64 0
+  // Ordering the children already computes their lower bounds. Keep
+  // those distances beside the pending nodes until they are visited.
+  let distances: #[64; F32] = Array.create 64 0.0
   stack[0] := 1
+  distances[0] := distance_offset vertical_squared index.bounds 1 at
   let top = 1
   let best = 4294967295
   let closest = 1.0 / 0.0
@@ -95,9 +98,9 @@ pub func nearest_where_offset (vertical_squared: F32) -> eligible -> (index: Ind
       break
     top := self - 1
     let node = stack[top]
-    let apart = distance_offset vertical_squared index.bounds node at
+    let apart = distances[top]
     let apart_ok = is_finite apart
-    let hd = if apart_ok and is_finite closest
+    let hd = if is_finite closest or (apart_ok and not (is_finite closest_half))
       then 0.0
       else half_distance vertical_half index.bounds node at
     let may_improve = if is_finite closest
@@ -114,9 +117,8 @@ pub func nearest_where_offset (vertical_squared: F32) -> eligible -> (index: Ind
           if eligible id and better:
             best := id
             closest := apart
-            closest_half := if apart_ok
-              then half_distance vertical_half index.bounds node at
-              else hd
+            if not apart_ok:
+              closest_half := hd
       else:
         let a = node * 2
         let b = a + 1
@@ -128,10 +130,16 @@ pub func nearest_where_offset (vertical_squared: F32) -> eligible -> (index: Ind
         let first = if a_first then a else b
         stack[top] := if first == a then b else a
         stack[top + 1] := first
+        distances[top] := if a_first then db else da
+        distances[top + 1] := if a_first then da else db
         top := self + 2
   return if best == 4294967295 then $Nothing else $Just best
 
 pub func within_into (index: Index) -> (at: Vec3) -> (radius: F32) -> (out: own #[U32]): #[U32] =>
+  return fold_within index at radius out (func (ids: own #[U32]) -> id => ids.push id)
+
+// Visit hits in the same order as within_into, without storing a hit list.
+pub func fold_within (index: Index) -> (at: Vec3) -> (radius: F32) -> (own out) -> visit =>
   if index.order.length == 0 or not (is_finite at.x and is_finite at.z) or not (is_finite radius) or radius < 0.0:
     return out
   let r2 = radius * radius
@@ -152,7 +160,7 @@ pub func within_into (index: Index) -> (at: Vec3) -> (radius: F32) -> (out: own 
       if node >= index.base:
         let leaf = node - index.base
         if leaf < index.order.length:
-          out := self.push index.order[leaf]
+          out := visit (own self) index.order[leaf]
       else:
         let a = node * 2
         let b = a + 1

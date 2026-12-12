@@ -81,60 +81,92 @@ pub func part_inertia (s: Shape) -> (mass: F32): Vec3 =>
       let ix = ix_cyl + ix_sph
       break $Vec3 { x: ix, y: iy, z: ix }
 
+func rotated_inertia (diag: Vec3) -> (q: math.Quat): Inertia =>
+  if q.x == 0.0 and q.y == 0.0 and q.z == 0.0:
+    return $Inertia { xx: diag.x, yy: diag.y, zz: diag.z, xy: 0.0, xz: 0.0, yz: 0.0 }
+  // Columns of rotation matrix R = [r0, r1, r2]: R * diag(d) * R^T.
+  let r0 = math.Quat.rotate q math.right
+  let r1 = math.Quat.rotate q math.up
+  let r2 = math.Quat.rotate q ($Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+  let lxx = diag.x * r0.x * r0.x + diag.y * r1.x * r1.x + diag.z * r2.x * r2.x
+  let lyy = diag.x * r0.y * r0.y + diag.y * r1.y * r1.y + diag.z * r2.y * r2.y
+  let lzz = diag.x * r0.z * r0.z + diag.y * r1.z * r1.z + diag.z * r2.z * r2.z
+  let lxy = diag.x * r0.x * r0.y + diag.y * r1.x * r1.y + diag.z * r2.x * r2.y
+  let lxz = diag.x * r0.x * r0.z + diag.y * r1.x * r1.z + diag.z * r2.x * r2.z
+  let lyz = diag.x * r0.y * r0.z + diag.y * r1.y * r1.z + diag.z * r2.y * r2.z
+  return $Inertia { xx: lxx, yy: lyy, zz: lzz, xy: lxy, xz: lxz, yz: lyz }
+
 // Combine child parts into total mass, center of mass, symmetric 3x3 inertia
 // tensor (rotated by each part's local orientation + parallel-axis shifted),
 // and conservative bounding sphere radius around the center of mass.
 pub func combine (parts: #[Part]): Maybe Summary =>
   if parts.is_empty:
     return $Nothing
-  let total_mass = 0.0
-  let weighted_pos = math.zero3
+  // Opposing first moments can cancel after a large partial sum.
+  // Round once at the F32 boundary, keeping the authored order.
+  let mass = 0.0f64
+  let x = 0.0f64
+  let y = 0.0f64
+  let z = 0.0f64
   for p in parts:
     if not (valid_shape p.shape and math.finite3 p.position and math.finite_quat p.rotation and is_finite p.mass and p.mass > 0.0):
       return $Nothing
-    total_mass := self + p.mass
-    weighted_pos := self + p.position * p.mass
+    let m = F32.to_f64 p.mass
+    mass := self + m
+    x := self + F32.to_f64 p.position.x * m
+    y := self + F32.to_f64 p.position.y * m
+    z := self + F32.to_f64 p.position.z * m
+  let total_mass = F64.to_f32 mass
   if not (is_finite total_mass and total_mass > 0.0):
     return $Nothing
-  let com = weighted_pos * (1.0 / total_mass)
-  let xx = 0.0
-  let yy = 0.0
-  let zz = 0.0
-  let xy = 0.0
-  let xz = 0.0
-  let yz = 0.0
-  let max_r = 0.0
-  for p in parts:
-    let diag = part_inertia p.shape p.mass
-    let q = math.Quat.normalized p.rotation
-    // Columns of rotation matrix R = [r0, r1, r2]: R * diag(d) * R^T.
-    let r0 = math.Quat.rotate q math.right
-    let r1 = math.Quat.rotate q math.up
-    let r2 = math.Quat.rotate q ($Vec3 { x: 0.0, y: 0.0, z: 1.0 })
-    let lxx = diag.x * r0.x * r0.x + diag.y * r1.x * r1.x + diag.z * r2.x * r2.x
-    let lyy = diag.x * r0.y * r0.y + diag.y * r1.y * r1.y + diag.z * r2.y * r2.y
-    let lzz = diag.x * r0.z * r0.z + diag.y * r1.z * r1.z + diag.z * r2.z * r2.z
-    let lxy = diag.x * r0.x * r0.y + diag.y * r1.x * r1.y + diag.z * r2.x * r2.y
-    let lxz = diag.x * r0.x * r0.z + diag.y * r1.x * r1.z + diag.z * r2.x * r2.z
-    let lyz = diag.x * r0.y * r0.z + diag.y * r1.y * r1.z + diag.z * r2.y * r2.z
-    // Parallel-axis shift by d = p.position - com.
-    let d = p.position - com
-    let d2 = vector.Vec3.length_squared d
-    xx := self + lxx + p.mass * (d2 - d.x * d.x)
-    yy := self + lyy + p.mass * (d2 - d.y * d.y)
-    zz := self + lzz + p.mass * (d2 - d.z * d.z)
-    xy := self + lxy - p.mass * d.x * d.y
-    xz := self + lxz - p.mass * d.x * d.z
-    yz := self + lyz - p.mass * d.y * d.z
-    max_r := max self (vector.Vec3.length d + shape_radius p.shape)
+  let com = math.vec3 (F64.to_f32 (x / mass)) (F64.to_f32 (y / mass)) (F64.to_f32 (z / mass))
+  let rows = &parts[..]
+  use inertia <~ tensor rows com
+  use max_r <~ bounding_radius rows com
+  let $Inertia { xx, yy, zz, xy, xz, yz } = inertia
   if not (math.finite3 com and is_finite xx and is_finite yy and is_finite zz and is_finite xy and is_finite xz and is_finite yz and is_finite max_r):
     return $Nothing
   return $Just ($Summary {
     mass: total_mass,
     center_of_mass: com,
-    inertia: $Inertia { xx, yy, zz, xy, xz, yz },
+    inertia,
     radius: max_r,
   })
+
+func bounding_radius (parts: &[Part]) -> (com: Vec3): F32 =>
+  let max_r = 0.0
+  for p in parts:
+    max_r := max self (vector.Vec3.length (p.position - com) + shape_radius p.shape)
+  return max_r
+
+func tensor (parts: &[Part]) -> (com: Vec3): Inertia =>
+  let xx = 0.0f64
+  let yy = 0.0f64
+  let zz = 0.0f64
+  let xy = 0.0f64
+  let xz = 0.0f64
+  let yz = 0.0f64
+  for p in parts:
+    let diag = part_inertia p.shape p.mass
+    let q = math.Quat.normalized p.rotation
+    let local = rotated_inertia diag q
+    let $Inertia { xx: lxx, yy: lyy, zz: lzz, xy: lxy, xz: lxz, yz: lyz } = local
+    // Parallel-axis shift by d = p.position - com.
+    let d = p.position - com
+    let dx = F32.to_f64 d.x
+    let dy = F32.to_f64 d.y
+    let dz = F32.to_f64 d.z
+    let m = F32.to_f64 p.mass
+    xx := self + F32.to_f64 lxx + m * (dy * dy + dz * dz)
+    yy := self + F32.to_f64 lyy + m * (dx * dx + dz * dz)
+    zz := self + F32.to_f64 lzz + m * (dx * dx + dy * dy)
+    xy := self + F32.to_f64 lxy - m * dx * dy
+    xz := self + F32.to_f64 lxz - m * dx * dz
+    yz := self + F32.to_f64 lyz - m * dy * dz
+  return $Inertia {
+    xx: F64.to_f32 xx, yy: F64.to_f32 yy, zz: F64.to_f32 zz,
+    xy: F64.to_f32 xy, xz: F64.to_f32 xz, yz: F64.to_f32 yz,
+  }
 
 // World position and orientation of a child part given the compound body's
 // center-of-mass world pose.

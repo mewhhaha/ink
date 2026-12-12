@@ -70,7 +70,11 @@ with `@copy` copied nested scene data in the retained-forks benchmark.
 Slicing its sequence explicitly avoided this cost.
 
 Adjacent `use a <~ ...` and `use b <~ ...` defer independent work until the
-results are needed. Ink batches reservations for separate owners this way.
+results are needed. Ink uses this for independent reservations, track
+samples, crowd queries, compound inertia and radius, and streaming sorts.
+These batches can execute locally in source order. The main savings in
+the local builds come from blending in one pass, folding neighbours
+without a hit list, and keeping distance keys only for load candidates.
 Keep dependent edits in source order. For pure, allocation-free work,
 Squid can emit `squid:par::dispatch`. Pass shareable captures such as
 scalars or individual `&[T]` ranges. Wrapping the same views in a record

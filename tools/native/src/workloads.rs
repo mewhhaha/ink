@@ -43,6 +43,17 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
     let eq = |expected: Vec<f64>| assert_eq!(v, expected, "{}({size})", w.name);
     match fixture {
         "../tests/perf/storage_paths.sq" => {
+            if entry == "crowd_queries" {
+                assert_eq!(v.len(), 2 * size);
+                for (i, row) in v.chunks_exact(2).enumerate() {
+                    let force: f64 = (i.saturating_sub(15)..size.min(i + 17))
+                        .map(|j| 1. / (i as f64 + 0.25 - j as f64))
+                        .sum();
+                    assert_eq!(row[0], i as f64);
+                    near(row[1], force, 0.00001);
+                }
+                return;
+            }
             eq(match entry {
                 "input_rows" | "input_staged" | "input_packed" => vec![s - 2., 1., 9., 0.],
                 "audio_rows" | "audio_staged" | "audio_packed" => vec![s, s, s * s],
@@ -377,7 +388,14 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             assert_eq!(v[0], s, "{}({size})", w.name);
             match entry {
                 "triggers_batch" => assert!(v[1] >= s, "{v:?}"),
-                "compound_batch" => assert_eq!(v[1], s, "{v:?}"),
+                "compound_batch" => {
+                    assert_eq!(v[1], s, "{v:?}");
+                    assert_eq!(v[2], -0.5);
+                    assert_eq!(v[3], 0.5 * s);
+                    near(v[4], 0.1 * s, s * 0.00005);
+                    let yy = s * (s * s - 1.) / 12. + 0.1 * s;
+                    near(v[5], yy, yy * 0.00005);
+                }
                 "vehicle_batch" => assert!(v[1] > 0., "{v:?}"),
                 "soft_batch" => assert_eq!(v[1], 2.0, "{v:?}"),
                 "fracture_batch" => assert_eq!(v[1], 2.0, "{v:?}"),
@@ -423,7 +441,7 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 }
                 "net_interest_batch" => assert_eq!(v[1], (size.min(16)) as f64, "{v:?}"),
                 "particles_ribbons_batch" => assert_eq!(v[1], ((size - 1) * 6) as f64, "{v:?}"),
-                "render_streaming_batch" => assert!(v[1] > 0.0 && v[2] > 0.0, "{v:?}"),
+                "render_streaming_batch" => eq(vec![s, 6., s / 2.]),
                 _ => panic!("unknown systems_advanced workload {entry}"),
             }
             return;

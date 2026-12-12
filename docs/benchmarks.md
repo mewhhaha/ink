@@ -28,6 +28,21 @@ eight-command suffix. Undo keeps 16 edited futures live after replacing
 the redo entry and decoding the preceding scene. Both check that the
 original timeline is intact. Sizes count commands or lanes per scene.
 
+## Independent calculations
+
+Run `pen tool ink -- bench storage-crowd blend_sync_batch compound_batch render_streaming_batch nearest-points`.
+The crowd fixture checks every nearest index and horizontal force against
+a direct sum. The compound fixture checks mass, center, radius and inertia
+for a row of spheres. The 16,384-part case exposes cancellation in F32
+first moments. Compound summaries now accumulate mass, first moments
+and tensor entries in F64 and return F32 values.
+
+Use `SQUID_THREADS=1` and `SQUID_THREADS=2` for the same sizes and compiler.
+The local compiler emitted sequential code for these `<~` groups. Splitting
+individual part calculations into worker calls was substantially slower,
+so work stays grouped by compound. Parallel speedups depend on what the
+compiler dispatches and on the cost of copying captures.
+
 ## Ordering and selection
 
 Run `pen tool ink -- bench 'stable sorting' ranking- net_interest profile_grouped`
