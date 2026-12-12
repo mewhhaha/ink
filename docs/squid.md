@@ -98,7 +98,10 @@ without calling it. Squid now exports `squid:par_run` whenever it imports
 dispatch, even when specialization leaves no worker table.
 
 Native Pen uses Wasmtime for these modules. Automatic dispatch compares
-local and worker wall time per call site and transfer size class. It includes
+local and worker wall time per call site and transfer size class. Before
+starting replicas, the host takes two local samples and checks whether even
+perfect load balancing could cover dispatch overhead. With warm replicas,
+a new class needs one sample. The comparison includes
 queueing, transfer and merge time, skips a full pool and backs off after two
 consecutive runs without a 5% win. It retries after 16 local runs and
 resamples local cost after 31 worker runs. An explicit thread count bypasses
@@ -1377,7 +1380,11 @@ encoding. Emit copies draw rows into the pool; finish borrows current
 RenderFrame. It neither copies a snapshot nor flushes a hidden chunk builder.
 Copy stage-local text/extra vectors/nested draws into older frame payload owners
 before publishing rows. Solids borrow faces, fields borrow numeric patches and
-insets borrow draws.
+insets borrow draws. For a texture patch shared by several materials, call
+`render.store_field_values` once and use its returned span in each
+`render.Field`. The span survives growth of the current frame pool. All
+descriptors referencing it see the same data. The encoder still writes one
+complete patch per descriptor in order.
 
 `render.layer draw access presentation` offsets only new inset boundaries by the
 prior sprite count. Equal boundaries preserve order. Standalone column helpers
@@ -1652,6 +1659,11 @@ lobe. Weights clamp to [0, 1].
 - `particles/ribbons` builds camera-facing mitered ribbon/trail triangle lists (`build`). `render/streaming` plans spatial cell loads and byte-budget LRU evictions (`plan_cells`) plus smooth LOD dither crossfades (`lod_crossfade`).
 
 ## Compiler quirks and limits
+
+A loop that appends a view to an owner and immediately continues can
+report `SPENT_VALUE` on the loop itself. In Gdev's terrain row encoder,
+putting the remaining appends in an explicit `else` kept the same owner
+live across both paths.
 
 In `#for field in #fields t`, `value.(field)` reads the reflected field,
 `value.(field) := expr` updates it in place (including `self`), and expression-position

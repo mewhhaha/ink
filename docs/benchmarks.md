@@ -153,3 +153,89 @@ Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incr
   Compare automatic scheduling with `SQUID_THREADS=1` and `SQUID_THREADS=2`
   using the same Wasm hash and CPU affinity. Keep contention measurements
   separate from runs with idle workers.
+
+## Game frame replays, 12 December 2026
+
+Use a development export with its runtime symbols and the same scene and
+script for each candidate. Keep game sources fixed, including animation
+data. Changing the pose source during a Wchair run changed frame 302.
+
+```sh
+dir=$(mktemp -d /var/tmp/ink-replay.XXXXXX)
+game=wchair
+script='down=w wait=185 up=w key=c wait=400 down=w wait=160 up=w wait=12'
+# For Gdev, use the following pair instead.
+# game=gdev
+# script='wait=100 console=7,0 wait=20 console=3,12 wait=40 click=470,150 wait=15 click=470,152 wait=15 click=471,150 wait=15 console=6 wait=60 move=480,330 wait=120'
+pen export --project "../$game" --out "$dir/game"
+pen packets "$dir/packets" --game "$dir/game" --script "$script"
+node tools/profile-frames.mjs "$dir/game" "$dir/packets"
+```
+
+Compare the two packet directories with `diff -qr`, including inputs and
+the final native snapshot. For allocation counts, the Node probe replays the
+recorded inputs against an instrumented in-memory copy, verifies every
+output byte, and omits the first 120 frames from the statistics. It targets
+Squid ABI 8, session protocol 2 and version 1 scene files. The temporary
+array and heap counters record nonempty requests, including reused blocks.
+A temporary array may spill to the heap, so the two totals can overlap.
+Linear memory is the final Wasm buffer size. Host RSS is separate.
+
+The table reports median guest milliseconds from three Wasmtime packet
+replays with CPU affinity 2–5, reversing candidate order on the second
+pass. It excludes GPU work. Every output and final snapshot matched.
+Concurrent builds made tail times particularly noisy.
+
+| Game | Frames | Baseline | Bulk encoding | With game changes | Baseline / final p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gdev crowd | 392 | 0.36 | 0.33 | 0.29 | 0.95 / 0.49 |
+| Wchair movement and recovery | 762 | 2.16 | 1.00 | 1.00 | 3.96 / 2.27 |
+
+In Wchair, 65 materials read one span of 3,072 floats. The guest avoids
+768 KiB of repeated field stores on that frame. Median temporary array
+requests fell from 146 to 128 and linear memory from 6,272 to 5,312 KiB.
+The outgoing packet still contains each material's values. In Gdev, changed
+rows retain their clearing bounds so untouched wear can be copied in bulk.
+Median temporary requests stayed at 126. Linear memory grew from 3,392 to
+3,456 KiB. Neither game imported the parallel dispatcher in these builds.
+
+### Query and worker measurements
+
+Run `pen tool ink -- bench incremental-query_ incremental-group_hashes incremental-record_hashes`.
+The join fixtures prepare the same intersection for 32 frames. At 8,192
+entities, five paired runs on CPUs 4–5 gave the following median times.
+They include creating both columns. The payload-only case built once and
+returned 262,144 IDs in total. The edit case built 32 times, returned
+261,616 IDs and ended at ID 8,159.
+
+| 32 frames | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Cached single column | 0.102 | 0.107 |
+| Rebuilt single column | 0.425 | 0.368 |
+| Cached intersection | 0.244 | 0.125 |
+| Intersection with removals | 6.240 | 0.293 |
+
+The cached single-column ranges overlapped. Its fast path is unchanged.
+The cached intersection used 256 KiB, down from 320 KiB.
+
+`firstCallsMs` records the first four calls at each size, including the
+initial witness. The fold workloads start at 192 rows to exercise a cold
+pool near the dispatch threshold. In five alternating runs on CPUs 6–7,
+pooling the direct and record variants, the median sum of these four calls
+fell from 0.620 to 0.497 ms. At 1,024 rows it rose from 2.535 to 2.665 ms.
+At 8,192 rows it fell from 21.18 to 19.61 ms. Steady 192-row calls took
+0.105 and 0.111 ms respectively. The main gain was avoiding cold setup on
+short jobs. Worker timing remains sensitive to other processes.
+
+Wasm SHA-256 values for the paired runs follow in baseline and final order.
+Both worker runs used the same guest.
+
+```text
+Gdev    1112cfcb755f908bcc7827d663cc96642286e755cabc981c9e8e35ff1b734e45
+        0f2fa2693482a2d18f3a9f074119640f8c46a8f187bcb56b0a0ba0916adbbd49
+Wchair  09c0c95640b932352a34fd80aa531b38dbfff19d94a2b95c7b38bb0ac266a621
+        825dec3faa49066ad6e5519b167eae36c139a54798a20bbd51b9d9f10be890e2
+Queries 63328f036786f3c1657734dd2555f9649a048c665f368d09ae13c679d780be2a
+        d8fc325bf8ff16dfdaa0ce0c5f85e2b05c236eb2e797517cecec6e98041f1b21
+Folds   762e7172ff7fe9d3d43c41484997a62002431570b5e873d3542eb7d343c5ebe2
+```

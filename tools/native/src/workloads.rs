@@ -490,6 +490,8 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         "../tests/perf/incremental_ecs.sq" => {
             match entry {
                 "query_cached" | "query_uncached" => eq(vec![s * 32., 31.]),
+                "query_join_cached" => eq(vec![s * 32., 1., s - 1.]),
+                "query_join_edits" => eq(vec![s * 32. - 528., 32., s - 33.]),
                 "command_batch" | "command_packed" | "immediate_edits" => {
                     eq(vec![s * (s + 1.) / 2., s - 1.])
                 }

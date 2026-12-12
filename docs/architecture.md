@@ -40,6 +40,10 @@ A payload write changes its payload revision; adding or removing membership
 changes the structural revision. The application's static schema clears its
 registered columns on despawn and supplies previous-state copies when needed.
 Query keys, selections and build metadata belong to the caller.
+A current key reuses the selection without allocating resolution scratch.
+A two-column intersection clips to the shorter dense extent or enumerates
+the smaller indexed pool and checks membership in the other column.
+More complex filters use the postfix evaluator.
 `ecs.indices` lists individual live component IDs. `ecs.live_ranges` returns the
 same selection as consecutive half-open ID ranges, with a total row count.
 Payload updates can reuse a selection. Entity or component membership changes
@@ -189,11 +193,12 @@ GPU checks run headlessly. Generators own their outputs: change the model or
 template, then regenerate. Consumers can export the library, shaders, examples,
 documentation and content inventory with `pen tool ink -- pack DIR`.
 
-The protocol fixtures in `tests/fixtures/pen/` come from `pen codegen --project
-tests/fixtures`. Pen's generator does not write `provenance.json`; update it by
+Regenerate the protocol fixtures from the Pen checkout using
+`cargo run -p pen-codegen -- --project ../ink/tests/fixtures`. This fixture
+has no game entry point. The generator leaves `provenance.json` for you to update by
 hand after regenerating: `pen_base_commit` is the Pen commit used, `schema_sha256`
 is the plain SHA-256 of Pen's `protocol/schema.json`, `generator_sha256` is the
-SHA-256 over the sorted `crates/pen-codegen/src/*.{rs,squid}` files each hashed as
+SHA-256 over the sorted `crates/pen-codegen/src/*.{rs,sq}` files each hashed as
 basename, a NUL byte and contents, and `files` has the SHA-256 of each fixture.
 A Rust test checks the fixtures' hashes; the other hashes are only as fresh as
 that update.

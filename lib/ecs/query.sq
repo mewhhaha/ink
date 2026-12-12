@@ -119,15 +119,9 @@ func required_source (filter: Filter) -> (resolved: #[U32]) -> (sources: #[Sourc
 
 func size (s: Source): U32 => if s.flags == 0 then s.extent else s.meta.at 0
 
-pub func locate (key: U32) -> (sources: #[Source]) =>
+pub func locate (key: U32) -> sources =>
   for i in 0..sources.length:
-    if sources[i].key == key:
-      return i
-  return @panic "query references an unbound component key"
-
-func locate_meta (key: U32) -> (sources: #[SourceMeta]) =>
-  for i in 0..sources.length:
-    if sources[i].key == key:
+    if (sources.at i).key == key:
       return i
   return @panic "query references an unbound component key"
 
@@ -206,7 +200,7 @@ pub func append_identity (filter: Filter) -> (words: own #[U32]): #[U32] =>
 // without binding the component pools.
 pub func is_current (entity_meta: ecs.Metadata)
   -> (filter: Filter)
-  -> (sources: #[SourceMeta])
+  -> sources
   -> (key: #[U32])
   -> (meta: #[U32]): Bool =>
     if meta[0] == 0:
@@ -230,13 +224,13 @@ pub func is_current (entity_meta: ecs.Metadata)
       pos := self + 2
     for idx in 0..filter.length:
       let selected = case filter[idx] of
-        $With k => $Just (locate_meta k sources)
-        $Without k => $Just (locate_meta k sources)
+        $With k => $Just (locate k sources)
+        $Without k => $Just (locate k sources)
         _ => $Nothing
       if let $Just index = selected:
         if pos + 3 > key_len:
           return false
-        let s = sources[index]
+        let s = sources.at index
         if key[pos] != s.key or key[pos + 1] != s.epoch or key[pos + 2] != s.structure:
           return false
         pos := self + 3
@@ -304,6 +298,36 @@ pub func step_match (filter: Filter)
       out := self.push id
     return (next_s, out)
 
+// A dense column only sets an upper bound. For two indexed columns
+// enumerate the smaller one in order, then compact the intersection in place.
+func intersect (alive: ecs.Entities) -> (a: Source) -> (b: Source) -> (ids: own #[U32]): #[U32] =>
+  let limit = min alive.count (min a.extent b.extent)
+  let live = $ecs.Entities { count: limit, words: alive.words }
+  if a.flags == 0:
+    return candidates live b ids
+  if b.flags == 0 or a.key == b.key:
+    return candidates live a ids
+  let (small, other) = if size a <= size b then (a, b) else (b, a)
+  ids := candidates live small self
+  let kept = 0
+  for i in 0..ids.length:
+    let id = ids[i]
+    if has other id:
+      ids[kept] := id
+      kept := self + 1
+  return ids.truncate kept
+
+func pair_filter (filter: Filter) =>
+  if filter.length != 3:
+    return false
+  let $With _ = filter[0] else:
+    return false
+  let $With _ = filter[1] else:
+    return false
+  let $All n = filter[2] else:
+    return false
+  return n == 2
+
 pub func prepare (alive: ecs.Entities)
   -> (entity_meta: ecs.Metadata)
   -> (filter: Filter)
@@ -339,46 +363,20 @@ pub func prepare (alive: ecs.Entities)
         key := self.push s.structure
         meta[0] := builds
         return (key, indices, meta)
-    let hit = meta[0] != 0 and key_len >= 2 + flen * 2 and key[0] == ep and key[1] == mr
-    let pos: U32 = 2
-    if hit:
-      for idx in 0..flen:
-        let (tag, value) = case filter[idx] of
-          $With k => (0, k)
-          $Without k => (1, k)
-          $Optional k => (2, k)
-          $All count => (3, count)
-          $Any count => (4, count)
-        if key[pos] != tag or key[pos + 1] != value:
-          hit := false
-          break
-        pos := self + 2
+    if is_current entity_meta filter sources key meta:
+      // Optional sources must still be bound, even though their membership
+      // does not invalidate the selection.
+      for term in filter:
+        if let $Optional k = term:
+          let _ = locate k sources
+      return (key, indices, meta)
     let resolved = array.fill flen 0
     for idx in 0..flen:
-      case filter[idx] of
-        $With k => do:
-          let index = locate k sources
-          resolved[idx] := index
-          if hit:
-            let s = sources[index]
-            if pos + 3 > key_len or key[pos] != s.key or key[pos + 1] != s.epoch or key[pos + 2] != s.structure:
-              hit := false
-            else:
-              pos := self + 3
-        $Without k => do:
-          let index = locate k sources
-          resolved[idx] := index
-          if hit:
-            let s = sources[index]
-            if pos + 3 > key_len or key[pos] != s.key or key[pos + 1] != s.epoch or key[pos + 2] != s.structure:
-              hit := false
-            else:
-              pos := self + 3
-        $Optional k => do:
-          resolved[idx] := locate k sources
-        _ => ()
-    if hit and pos == key_len:
-      return (key, indices, meta)
+      resolved[idx] := case filter[idx] of
+        $With k => locate k sources
+        $Without k => locate k sources
+        $Optional k => locate k sources
+        _ => 0
     let builds = ecs.bumped_revision meta[0]
     let a_words = alive.words
     let n_alive = alive.count
@@ -386,11 +384,14 @@ pub func prepare (alive: ecs.Entities)
     let one64: U64 = 1u64
     let full_alive = n_alive >> 6
     let rem_alive = n_alive & 63
-    let anchor = if flen > 1 then required_source filter resolved sources else sources.length
+    let pair = pair_filter filter
+    let anchor = if flen > 1 and not pair then required_source filter resolved sources else sources.length
     let anchored = anchor < sources.length and size sources[anchor] < n_alive
-    if not anchored:
+    if not anchored and not pair:
       indices := self.truncate 0
-    if anchored:
+    if pair:
+      indices := intersect alive sources[resolved[0]] sources[resolved[1]] self
+    else anchored:
       indices := candidates alive sources[anchor] self
       let kept = 0
       if flen <= 32:

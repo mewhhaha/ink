@@ -179,14 +179,19 @@ pub fn run(filters: &[String]) -> Result<()> {
         let mut sizes = Vec::new();
         let mut witnesses = Vec::new();
         for &size in &w.sizes {
+            // Keep the first calls separate. Lazy worker setup and admission
+            // decisions are otherwise invisible after the steady-state warmup.
+            let started = Instant::now();
             let expected = bounded_call(&mut f, &w, size, deadline)?;
+            let mut startup = vec![started.elapsed().as_secs_f64() * 1000.];
             workloads::check(&w, size, &expected);
-            for _ in 0..warmup {
-                ensure!(
-                    bounded_call(&mut f, &w, size, deadline)? == expected,
-                    "{} is not deterministic",
-                    w.name
-                );
+            for i in 0..warmup {
+                let started = Instant::now();
+                let actual = bounded_call(&mut f, &w, size, deadline)?;
+                if i < 3 {
+                    startup.push(started.elapsed().as_secs_f64() * 1000.);
+                }
+                ensure!(actual == expected, "{} is not deterministic", w.name);
             }
             let mut milliseconds = Vec::with_capacity(samples);
             #[cfg(target_os = "linux")]
@@ -236,6 +241,7 @@ pub fn run(filters: &[String]) -> Result<()> {
                 "size": size,
                 "milliseconds": stats,
                 "samplesMs": milliseconds,
+                "firstCallsMs": startup,
                 "nsPerUnit": stats.median * 1e6 / (size as f64).powi(w.dimension as i32),
                 "witness": expected,
                 "ownershipTraffic": traffic,
