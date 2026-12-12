@@ -877,6 +877,27 @@ A ray starting inside a brush returns zero and the exit face.
 `editor.unobstructed_distance source ray limit` counts them as blockers
 and caps the result at the supplied limit.
 
+`brush.stored_world_bounds row faces` validates the row's face span.
+It uses translated extents for an unturned brush and computes corners
+from the transformed planes for a turned brush. No owning copy of the
+source faces is needed.
+
+`editor.declare_toolbar access title edit edit_keys details` declares
+the title and mode toggle in both modes. In edit mode it then invokes
+`details` once with the updated owner. Resolve the other labels there
+and call `editor.declare_tools access settings words presentation`.
+`editor.Words` takes fixed arrays of four tool names and eleven command
+names, with matching shortcut labels. Each entry borrows a codepoint
+view until declaration copies it into the UI label pool. The brush
+list stops after 64 live entries. Selection is independent of that cap.
+
+Keep label owners separate from the record that receives the UI nodes.
+With the local compiler, a view returned by reading Gdev's locale cache
+through its frame record kept the whole record borrowed. Even passing
+only `access.ui_labels` as an owner produced `OWN_ARGUMENT`. Binding
+the resolved labels to local arrays first lets the record move into
+the declaration while those labels are borrowed.
+
 Scene Sources carry world pose, collider, optional rigid/walker and borrowed
 planes. Persistent authored source storage splits optional `Rigid`/`Walker`
 payloads into a separate `scene.Bodies` side pool so static `SourceRow` entries

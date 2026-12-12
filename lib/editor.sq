@@ -988,10 +988,15 @@ pub func erase hooks -> (own access) =>
       return access
   return delete hooks access
 
+func bounds_at (source: BrushSource) -> (entity: U32): Maybe (Vec3, Vec3) =>
+  if let $Just row = stored_at source entity:
+    return $Just (brush.stored_world_bounds row source.faces)
+  return $Nothing
+
 pub func selected_bounds access -> selected: Maybe (Vec3, Vec3) =>
-  return case selection_of selected (brushes access ()) of
-    $Just (_, solid) => $Just (brush.world_bounds solid)
-    $Nothing => $Nothing
+  if let $Just entity = selected:
+    return bounds_at (brushes access ()) entity
+  return $Nothing
 
 pub func edit_key hooks
   -> (own access)
@@ -1028,16 +1033,26 @@ pub func edit_key hooks
         $Nothing => access
       _ => access
 
+func append_point (p: Vec3) -> (places: U32) -> (separator: &[U32]) -> (out: own #[U32]): #[U32] =>
+  out := self.extend (ui.decimal p.x places)
+  out := self.extend_view separator
+  out := self.extend (ui.decimal p.y places)
+  out := self.extend_view separator
+  return out.extend (ui.decimal p.z places)
+
 // The selected brush's corners as it stands, low then high, in metres:
 // "-1.5 0 2, 1.5 1 3", to the clipboard (the host's clipboard service).
 pub func copy_selection (own access) -> settings -> (selected: Maybe U32) =>
   let $Settings { copy } = settings
   let $Just (low, high) = selected_bounds access selected else:
     return access
-  let number = func (value: F32) => ui.decimal value 4
   let space = #[32]
-  let corner = func (point: Vec3) => array.concat (array.concat (array.concat (array.concat (number point.x) space) (number point.y)) space) (number point.z)
-  return copy (own access) (array.concat (array.concat (corner low) (#[44, 32])) (corner high))
+  let text: #[U32] = Array.with_capacity 64
+  text := append_point low 4 space self
+  text := self.push 44
+  text := self.push 32
+  text := append_point high 4 space self
+  return copy (own access) text
 
 pub func key_action hooks
   -> (own access)
@@ -1395,13 +1410,12 @@ pub func initialize settings -> (own access) =>
   return access
 
 pub type Words is data = $Words {
-  toolbar: &[U32], edit: &[U32], edit_keys: &[U32],
-  tools: #[&[U32]], tool_keys: #[&[U32]],
+  tools: #[4; &[U32]], tool_keys: #[4; &[U32]],
   grid: &[U32], grid_keys: &[U32], metres: &[U32],
   material: &[U32], material_keys: &[U32], out_of: &[U32],
   brushes: &[U32], brush: &[U32], selection: &[U32], nothing: &[U32],
   by: &[U32], at: &[U32], comma: &[U32],
-  commands: #[&[U32]], command_keys: #[&[U32]],
+  commands: #[11; &[U32]], command_keys: #[11; &[U32]],
 }
 
 // The commands, in the order of Words.commands: delete, duplicate, undo,
@@ -1476,78 +1490,89 @@ pub func on_screen (lens: camera.Lens) =>
         return ui.nowhere
       return $ui.Rect { x, y, width: across, height: down }
 
-// What a brush is, in words: its size and where it stands.
-pub func brush_words (words: Words) => func (solid: brush.Brush) =>
-  let (low, high) = brush.world_bounds solid
-  let size = high - low
-  let middle = (low + high) * 0.5
-  return array.concat (array.concat (array.concat (array.concat (array.concat (array.concat (array.concat (array.concat (array.concat (array.concat (ui.decimal size.x 2) words.by) (ui.decimal size.y 2)) words.by) (ui.decimal size.z 2)) words.at) (ui.decimal middle.x 2)) words.comma) (ui.decimal middle.y 2)) words.comma) (ui.decimal middle.z 2)
+// Keep the description and projected rectangle on the same world bounds.
+func describe (words: Words) -> (low: Vec3) -> (high: Vec3) -> (text: own #[U32]): #[U32] =>
+  text := append_point (high - low) 2 words.by self
+  text := self.extend_view words.at
+  return append_point ((low + high) * 0.5) 2 words.comma text
 
-pub func brush_name (words: Words) =>
-  func (entity: U32) => array.concat words.brush (ui.digits entity)
-
-pub func push_stored_node (nodes: own #[tree.StoredNode])
-  -> (stored: tree.StoredNode): #[tree.StoredNode] =>
-    nodes := self.push stored
-    return nodes
-
-pub func declare_node (own access) -> (node: tree.Node) =>
-  let (stored, labels) = tree.store_node node access.ui_labels
+func declare_node (own access) -> (node: tree.Node) =>
+  let (labels, nodes) = tree.declare_owned node access.ui_labels access.ui_nodes
   access.ui_labels := labels
-  access.ui_nodes := push_stored_node self stored
+  access.ui_nodes := nodes
   return access
 
-pub func declare_toolbar (own access)
-  -> settings
-  -> (words: Words)
-  -> (presentation: app.Presentation)
-  -> (_frame: render.FrameAccess) =>
-    let lens: camera.Lens = access.lens[0]
-    let view: camera.Camera = access.camera[0]
-    let $Settings { materials } = settings
+// Play mode only exposes the toolbar and the edit toggle. Build the
+// remaining localized controls once when the full toolbar is visible.
+pub func declare_toolbar (access: own a)
+  -> (title: &[U32])
+  -> (edit: &[U32])
+  -> (edit_keys: &[U32])
+  -> (details: own a -> a ! {|ef}) =>
     let state: StoredEditor = access.editor[0]
     let editing = case state.mode of
       $Edit => true
       $Play => false
-    access := declare_node self (ui.toolbar_node toolbar_node 0 words.toolbar ui.nowhere)
-    access := declare_node self (ui.described words.edit_keys (ui.toggle_node edit_node toolbar_node words.edit editing ui.nowhere))
+    access := declare_node self (ui.toolbar_node toolbar_node 0 title ui.nowhere)
+    access := declare_node self (ui.described edit_keys (ui.toggle_node edit_node toolbar_node edit editing ui.nowhere))
     if not editing:
       return access
+    use declared <- details (own access)
+    return declared
+
+pub func declare_tools (own access)
+  -> settings
+  -> (words: Words)
+  -> (presentation: app.Presentation) =>
+    let state: StoredEditor = access.editor[0]
+    let lens: camera.Lens = access.lens[0]
+    let view: camera.Camera = access.camera[0]
+    let $Settings { materials } = settings
     for index in 0..tools.length:
       access := declare_node self (ui.described words.tool_keys[index] (ui.toggle_node (tool_node index) toolbar_node words.tools[index] (same_tool state.tool tools[index]) ui.nowhere))
     let grid_words = array.concat (ui.decimal state.grid 4) words.metres
     access := declare_node self (ui.described words.grid_keys (ui.spin_node grid_node toolbar_node words.grid state.grid min_grid max_grid state.grid (text_view grid_words) ui.nowhere))
     let material_words = array.concat (array.concat (ui.digits (state.paint + 1)) words.out_of) (ui.digits materials.length)
     access := declare_node self (ui.valued (text_view material_words) (ui.described words.material_keys (ui.button_node material_node toolbar_node words.material ui.nowhere)))
-    let chosen = selection_of state.selected (brushes access ())
+    // The extent is outside the entity range and cannot select a row.
+    let picked = Maybe.unwrap_or access.brushes.length state.selected
+    let chosen = bounds_at (brushes access ()) picked
     let clipping = same_tool state.tool $Clipper
     for index in 0..shortcuts.length:
       let shortcut = shortcuts[index]
       if index != split_command or clipping:
         access := declare_node self (ui.disabled_when (shortcut.selection and not (Maybe.is_some chosen))
           (ui.described words.command_keys[index] (ui.button_node (command_node index) toolbar_node words.commands[index] ui.nowhere)))
-    let shown = func (solid: brush.Brush) =>
-      let (low, high) = brush.world_bounds solid
-      return on_screen lens view low high presentation.width presentation.height
-    if let $Just (entity, solid) = chosen:
-      let text = array.concat (array.concat (brush_name words entity) words.comma) (brush_words words solid)
-      access := declare_node self (ui.status_node selection_node 0 words.selection (text_view text) (shown solid))
+    let text: #[U32] = Array.with_capacity 64
+    if let $Just (low, high) = chosen:
+      text := self.extend_view words.brush
+      text := self.extend (ui.digits picked)
+      text := self.extend_view words.comma
+      text := describe words low high self
+      let rect = on_screen lens view low high presentation.width presentation.height
+      access := declare_node self (ui.status_node selection_node 0 words.selection (text_view text) rect)
     else:
       access := declare_node self (ui.status_node selection_node 0 words.selection words.nothing ui.nowhere)
     access := declare_node self (ui.list_node brushes_node 0 words.brushes ui.nowhere)
-    let brush_count = access.brushes.length
     let listed = 0
-    for entity in 0..brush_count:
-      if let $Just solid = solid_at (brushes access ()) entity:
-        if listed < most_listed:
-          listed := self + 1
-          let name = brush_name words entity
-          let desc = brush_words words solid
-          let item = ui.operable ui.pressable (ui.item_node (brush_node entity) brushes_node (text_view name) (shown solid))
-          item.selected := ui.state (case state.selected of
-            $Just picked => picked == entity
-            $Nothing => false)
-          access := declare_node self (ui.valued (text_view desc) item)
+    for entity in 0..access.brushes.length:
+      if listed == most_listed:
+        break
+      let selected = picked == entity
+      let bounds = if selected then chosen else bounds_at (brushes access ()) entity
+      if let $Just (low, high) = bounds:
+        listed := self + 1
+        // declare_node stores the name and description in the label pool
+        // before this scratch array is reused for the next visible brush.
+        text := self.truncate 0
+        text := self.extend_view words.brush
+        text := self.extend (ui.digits entity)
+        let split = text.length
+        text := describe words low high self
+        let rect = on_screen lens view low high presentation.width presentation.height
+        let item = ui.operable ui.pressable (ui.item_node (brush_node entity) brushes_node (&text[0..split]) rect)
+        item.selected := ui.state selected
+        access := declare_node self (ui.valued (&text[split..text.length]) item)
     return access
 
 // The toolbar supplies its own modifiers, independent of held controls.

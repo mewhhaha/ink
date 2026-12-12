@@ -363,6 +363,20 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/editor_toolbar.sq" => {
+            let listed = size.min(64);
+            let shape = "3x1x2@-0.5,0.5,0";
+            let mut labels = format!("AAB{}AB0.5BAB1B2{}", "AB".repeat(4), "AB".repeat(10));
+            labels.push_str(&format!("AB{},{shape}A", 2 * size - 1));
+            for i in 0..listed {
+                labels.push_str(&format!("B{}{shape}", 2 * i + 1));
+            }
+            let hash = labels.bytes().fold(2166136261u32, |h, c| {
+                (h ^ u32::from(c)).wrapping_mul(16777619)
+            });
+            eq(vec![(20 + listed) as f64, labels.len() as f64, hash as f64]);
+            return;
+        }
         "../tests/perf/spheres.sq" => {
             // Integer coordinates in quarter units make tangency exact.
             let point = |i: usize| [i % 4, i / 4 % 4, i / 16 % 4].map(|v| 4 * v);

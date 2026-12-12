@@ -1678,3 +1678,70 @@ compiler (earlier and Gdev)     c67511a5450fd952
 earlier Wchair game.wasm        1aa7acb39d819575 -> 3f56f2645117dc23
 Gdev game.wasm                  a00c1f87c6b9a1db
 ```
+
+## Editor toolbar and brush list
+
+Run `pen tool ink -- bench editor-toolbar`. The reference uses Ink
+`29106c2` and the same workload with the former toolbar call. Each call
+builds a brush pool with every other entity vacant, selects the last
+brush, declares the toolbar and hashes the label pool. Rust constructs
+the expected text independently, including the selected brush beyond
+the first 64 entries. The toolbar now stops at 64 live entries, shares
+each brush's bounds between its description and screen rectangle and
+reuses one scratch array for names and descriptions.
+
+The table reports median process CPU microseconds per call across five
+runs per version on CPU 4 with one Squid thread. Each size used 20
+warmups and nine samples per run. Both versions used 384 KiB of linear
+memory. The witness contains node count, label length and a U32 hash.
+
+| Live brushes | Before (µs) | After (µs) | Witness |
+|---:|---:|---:|---|
+| 1 | 12.70 | 10.47 | `[21, 81, 2110765573]` |
+| 64 | 138.92 | 90.16 | `[84, 1290, 3957380902]` |
+| 1,024 | 353.11 | 160.19 | `[84, 1291, 4068642035]` |
+
+In Gdev, play mode needs only two of the 24 localized toolbar labels.
+Deferring the remaining controls removed 29 temporary arrays per typical
+gameplay frame. During editing, passing views of the resolved labels
+directly removed the intermediate text pool. Fixed arrays check the
+four tool and eleven command slots at compile time. Their measured
+allocation counts matched those of the variable-length arrays.
+
+The [gameplay replay](#game-frame-replays-12-december-2026) covers 392
+frames. The 344-frame editor replay uses the following Pen script.
+
+```text
+wait=100 console=7,0 wait=20 console=3,12 wait=40 key=Tab wait=90 key=c wait=45 key=Tab wait=44
+```
+
+All inputs, packets and final snapshots matched in both replays and in
+Wchair's 762 frames. Median requests per frame after 120 warmups follow.
+Linear memory stayed at 3,392 KiB in gameplay and 4,160 KiB in the
+editor replay.
+
+| Gdev replay | Temporary arrays | Temporary bytes | Heap calls | Heap bytes |
+|---|---:|---:|---:|---:|
+| Gameplay | 126 → 97 | 12,604 → 10,652 | 74 → 68 | 18,660 → 16,648 |
+| Editor | 81 → 77 | 5,000 → 4,320 | 52 → 35 | 11,012 → 8,280 |
+
+Across eight alternating pairs on CPUs 2–5, median process CPU time
+including startup and file writes went from 0.200 to 0.196 seconds for
+gameplay and 0.151 to 0.148 seconds for the editor replay. The first
+gameplay reference took 11.744 seconds and is included. The run ranges
+overlap and the editor improved in only three pairs. Whole-game
+timings remain inconclusive under this load.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                      04eb1b2e86d7dafc
+nativeRunner                  4b6178a82ab20bb0
+lib/editor.sq                 c4c0013157cb4673 -> 205b8fbda7c69133
+lib/brush.sq                  9d5be0ed9daf98fb -> f11db4c0152683a4
+tests/perf/editor_toolbar.sq  050f2700168b20df -> 9d7913437b76a468
+editor_toolbar.wasm           4186a20c9a8a0d20 -> 79e0acc9b76d56df
+Gdev game/presentation.sq     b2534089dafb09c6 -> 3f29bd4c46fa6a6f
+Gdev game.wasm                22bf1a9f709af8ee -> a42bde071e04c7b0
+Wchair game.wasm              706be03ea711dc1c -> 097f76ad87521a86
+```
