@@ -246,6 +246,8 @@ fn documentation_and_workload_inventory_cover_the_source_library() {
                 assert_eq!(f.words("doubled", 4), [0, 2, 4, 6]);
             } else if code.contains("io checkpoint") {
                 assert_eq!(f.words("checkpoint", ()), [3, 5]);
+            } else if code.contains("io scene_draws") {
+                assert_eq!(f.words("scene_draws", ()), [2, 2, 0, 30]);
             } else if code.contains("io tracked_draws") {
                 assert_eq!(f.words("tracked_draws", ()), [1, 0, 1]);
             } else if code.contains("io item") {
@@ -257,5 +259,5 @@ fn documentation_and_workload_inventory_cover_the_source_library() {
             }
         }
     }
-    assert_eq!(examples, 6);
+    assert_eq!(examples, 7);
 }

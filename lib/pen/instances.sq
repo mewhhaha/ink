@@ -1,7 +1,9 @@
 //! Optional Pen adapter attaching retained instance updates onto wire frames.
 //!
-//! Key items: [`Pipeline`], [`pipeline`], [`adaptive`], [`retry`], [`tracked`], [`static_block`], [`attach`].
+//! Key items: [`Pipeline`], [`pipeline`], [`adaptive`], [`retry`], [`tracked`], [`scene_block`], [`static_block`], [`attach`].
 
+import * as graph from "../scene_graph"
+import * as transform from "../transform"
 import * as render from "../render"
 import * as cache from "../render/cache"
 import * as changes from "../changes"
@@ -32,6 +34,37 @@ pub func attach reset -> updates -> removals -> (frame: own render.FrameAccess) 
   frame.settings[0].retained_enabled := true
   frame.settings[0].retained_reset := reset
   return (true, frame)
+
+// Update and publish a hierarchy between immediate draws. Node IDs are
+// stable Pen identities, source indices are draw order. On rejection or
+// restore, reset from authoritative nodes without advancing the simulation.
+pub func scene_block (reset: Bool)
+  -> (nodes: &[graph.Node])
+  -> (dirty: &[U32])
+  -> (scene: own graph.Scene)
+  -> (changed: own #[U32])
+  -> (frame: own render.FrameAccess): (graph.Scene, #[U32], render.FrameAccess) =>
+    if frame.settings[0].retained_enabled:
+      return @panic "a frame can publish only one retained block"
+    if nodes.length > protocol.max_instances or nodes.length > protocol.max_instance_removals:
+      return @panic "scene exceeds retained instance limits"
+    let (rebuild, next, edits) = graph.update reset nodes dirty scene changed
+    for i in 0..edits.length:
+      let index = edits[i]
+      let row = next[index]
+      let node = row.value
+      if graph.drawable node:
+        let draw = $render.Draw {
+          mesh: node.mesh, material: node.material, matrix: transform.affine_to_mat4 node.world,
+          parameters: $Nothing, extra: render.no_span,
+        }
+        frame.updates := self.push ($render.Instance { id: node.id, order: index, draw })
+      else row.was_drawn:
+        frame.removed := self.push node.id
+    frame.settings[0].retained_enabled := true
+    frame.settings[0].retained_reset := rebuild or nodes.length == 0
+    frame.settings[0].retained_after := frame.draws.length
+    return (next, edits, frame)
 
 // Insert one ordered block between immediate draws. The builder appends
 // plain draws only. Rebuild on first use, after a skipped publication,

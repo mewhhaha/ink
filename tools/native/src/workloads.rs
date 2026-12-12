@@ -1430,6 +1430,14 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             near(v[1], 8.0, 0.05);
             assert!(v[2].is_finite() && v[3].is_finite() && v[3] > 0.);
         }
+        "scene_edits_full" | "scene_edits_sparse" => {
+            let visited = if w.name == "scene_edits_full" {
+                32.0 * s
+            } else {
+                s + 31.0 * 8.0
+            };
+            assert_eq!(v, [s, 496.0 + 32.0 * 7.0, visited]);
+        }
         "scene_graph_batch" => {
             assert_eq!(v.len(), 4);
             assert_eq!(v[0], s);

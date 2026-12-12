@@ -2,6 +2,7 @@ import * as sound from "ink/sound"
 import * as test from "std/test"
 import * as cache from "ink/render/cache"
 import * as transform from "ink/transform"
+import * as graph from "ink/scene_graph"
 import * as ecs from "ink/ecs"
 import * as journal from "ink/journal"
 import { Vec4 } from "std/vector"
@@ -470,3 +471,46 @@ func stream_stats (packet: #[F32]) =>
 
 io packed_host (size: U32) => stream_stats (stream_packet true size)
 io staged_host (size: U32) => stream_stats (stream_packet false size)
+
+@[test.suite]
+test "scene deltas match affine resolution across edits, hiding, reparent and retry":
+  let nodes = #[
+    graph.root_node 91 transform.identity graph.no_mesh 0,
+    graph.root_node 82 transform.identity 1 1,
+    graph.child_node 4294967295 0 transform.identity 2 3,
+    graph.child_node 64 1 transform.identity 1 1,
+    graph.child_node 55 2 transform.identity 4 5,
+  ]
+  let empty: #[U32] = #[]
+  let frame = render.empty_frame ()
+  frame.draws := self.push (draw 1)
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&empty[0..0]) (graph.empty ()) #[] frame
+  use test.eq "ordered reset" #[82, 4294967295, 64, 55] #[row.id | row <- frame.updates]
+  use test.eq "insert after prefix" true (frame.settings[0].retained_reset and frame.settings[0].retained_after == 1)
+  nodes[0].local.scale := math.vec3 2.0 3.0 5.0
+  nodes[2].local.rotation := math.Quat.yaw 0.6
+  nodes[4].local.position := math.vec3 1.0 2.0 3.0
+  let dirty = #[4, 2, 0, 2]
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&dirty[0..4]) scene changed (render.begin_frame frame)
+  let reference = graph.resolve (&nodes[0..5])
+  use test.eq "overlapping edits coalesce" 3 changed.length
+  use test.eq "interleaved branch stays resident" #[2, 4] #[row.order | row <- frame.updates]
+  use test.near_array "shear preserved" 0.0 (math.Mat4.lanes (transform.affine_to_mat4 reference[4].world)) (math.Mat4.lanes frame.updates[1].draw.matrix)
+  let root = #[0]
+  nodes[0].visible := false
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&root[0..1]) scene changed (render.begin_frame frame)
+  use test.eq "remove subtree" #[4294967295, 55] frame.removed
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&root[0..1]) scene changed (render.begin_frame frame)
+  use test.eq "hidden edits need no transaction" 0 (frame.updates.length + frame.removed.length)
+  nodes[2].parent := 1
+  let child = #[2]
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&child[0..1]) scene changed (render.begin_frame frame)
+  use test.eq "relink" true frame.settings[0].retained_reset
+  use test.eq "visible under new parent" 4 frame.updates.length
+  let (scene, changed, frame) = instances.scene_block false (&nodes[0..5]) (&empty[0..0]) scene changed (render.begin_frame frame)
+  use test.eq "quiet" 0 (changed.length + frame.updates.length + frame.removed.length)
+  let (scene, changed, frame) = instances.scene_block true (&nodes[0..5]) (&empty[0..0]) scene changed (render.begin_frame frame)
+  use test.eq "retry" true (frame.settings[0].retained_reset and frame.updates.length == 4)
+  let (_, _, frame) = instances.scene_block false (&nodes[0..0]) (&empty[0..0]) scene changed (render.begin_frame frame)
+  use test.eq "clear retained block" true (frame.settings[0].retained_reset and frame.updates.length == 0)
+  return ()

@@ -353,3 +353,81 @@ Queries 63328f036786f3c1657734dd2555f9649a048c665f368d09ae13c679d780be2a
         d8fc325bf8ff16dfdaa0ce0c5f85e2b05c236eb2e797517cecec6e98041f1b21
 Folds   762e7172ff7fe9d3d43c41484997a62002431570b5e873d3542eb7d343c5ebe2
 ```
+
+### Incremental scene hierarchies
+
+Run `pen tool ink -- bench scene_edits scene_graph_batch`. Both edit
+fixtures build the same forest of eight-node chains, start cold, then move
+one root per tick for 31 ticks. The full path resolves all worlds each
+tick. The incremental path keeps the world table and child links alive.
+The sampled leaf translations sum to 720 in both paths. At 4,096 nodes,
+the two paths visit 131,072 and 4,344 nodes respectively.
+
+| Nodes | Full resolve, 32 ticks | Incremental, 32 ticks |
+| ---: | ---: | ---: |
+| 64 | 0.200 ms | 0.038 ms |
+| 512 | 1.975 ms | 0.095 ms |
+| 4,096 | 20.076 ms | 0.524 ms |
+
+These are median wall times on a shared machine. At 4,096 nodes, median
+process CPU time was 14.577 and 0.524 ms respectively. Both reached 960
+KiB of Wasm memory. This measures Ink's hierarchy work in isolation.
+The benefit depends on how much of the forest changes. A parent edit
+visits all its descendants, and a topology change rebuilds the table.
+Wasm SHA-256 was
+`d6342b42f6a85fe53871809852b788f190a881c0e8099557dfdfe9532a2dcc21`.
+
+### Resident culling and draw preparation
+
+Pen `b737807` retains culling inputs and copies clean indirect templates
+on the GPU before testing visibility. `PEN_GPU_TIMES=1` reports the
+fixed instance count (`resident`), bytes a full culling upload would
+require (`cull_input`) and bytes actually sent (`cull_upload`). These
+exclude instance data and GPU-local copies. The full size includes the
+padded view uniform that Pen `b390f7e` always uploaded.
+
+Using the same frozen games for both hosts at 1280×720 on an RTX 4080
+SUPER, discard 120 frames and include the final capture and quit frames.
+Draw counts, instanced draw counts, instances, triangles and local shadow
+counts matched on every measured frame.
+
+| Game | Frames | Full culling bytes | Actual bytes | Frames with zero culling writes | Peak instance bytes before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wchair | 644 | 1,979,188 | 303,372 | 248 | 97,360 → 45,840 |
+| Gdev | 274 | 689,384 | 39,160 | 169 | 57,360 → 16,400 |
+
+Wchair had 224 fixed GPU slots at the median. Gdev's single retained draw
+stayed on the CPU. Its larger immediate batches reused culling inputs.
+Splitting CPU and GPU instance uploads avoids sending unused alignment
+space. This cost 10 additional instance writes across the Wchair sample
+and four across Gdev. Median instance bytes stayed at 10,800 and 5,760.
+
+Use the Wchair movement script above. For Gdev use the same headless
+command with this script before the final capture and quit.
+
+```sh
+script='wait=100 console=7,0 wait=20 console=3,12 wait=40 click=470,150 wait=15 click=470,152 wait=15 click=471,150 wait=15 console=6 wait=60 move=480,330 wait=120'
+```
+
+With GPU timestamps off, three alternating pairs gave median frame times
+of 6.07 → 6.30 ms for Wchair and 1.51 → 1.31 ms for Gdev. Wchair's
+baseline medians alone ranged from 4.63 to 7.19 ms under concurrent
+load. Mean absolute differences between final images were 0.40–0.42
+levels per channel out of 255 for Wchair and below 0.001 for Gdev,
+similar to repeats of the same host.
+
+Repeating three Wchair pairs on CPUs 2–5 gave 4.704 → 4.756 ms at the
+median and 7.081 → 6.686 ms at p95. The frame-time results are mixed.
+The reduction in bytes was repeatable. All six runs sent 10,543,440
+instance bytes on the old host or 10,389,120 on the new host, including
+warmup.
+
+SHA-256 witnesses for the frozen guests and the two local release builds
+include the concurrent work present in the checkouts at build time.
+
+```text
+Wchair  8fb45185b7b7d739ae7efe3d5294b2d25b208ef3db3c205c8d81284740c8aeb1
+Gdev    beb8f705da24647a57bec310331218da2ebc2ae5fafc4cb438e31a317a123ff4
+Before  cdd85f64899675c3bef30005725c8b01341fd3313025b949569d2aacd9e1dcd2
+After   e2fa55cabc41b5a700cb14b8d5e3db083d971aea6977fb14a6a08b2f744bb20a
+```

@@ -4,9 +4,10 @@
 //! non-uniform scales preserve shear without losing precision, and visibility
 //! propagates top-down.
 //!
-//! Key items: [`Node`], [`WorldNode`], [`PrefabOverride`], [`root_node`], [`child_node`].
+//! Key items: [`Node`], [`WorldNode`], [`PrefabOverride`], [`update`], [`root_node`], [`child_node`].
 
 import { Vec3 } from "std/vector"
+import * as changes from "./changes"
 import * as math from "./math"
 import * as transform from "./transform"
 
@@ -120,22 +121,108 @@ pub func valid_topology (nodes: &[Node]): Bool =>
         return false
   return true
 
-// Propagates hierarchical world transforms and visibility across a topologically
-// ordered node slice (`parent < index` for every child).
+@[inline]
+func compose (n: Node) -> (parent: Maybe WorldNode): WorldNode =>
+  let world = transform.affine3 n.local
+  let visible = n.visible
+  if let $Just p = parent:
+    world := transform.compose3 p.world self
+    visible := p.visible and self
+  return $WorldNode { id: n.id, world, visible, mesh: n.mesh, material: n.material, tag: n.tag }
+
+// Propagates hierarchical world transforms and visibility in source order.
 pub func resolve (nodes: &[Node]): #[WorldNode] =>
   let out: #[WorldNode] = #[]
-  let count = nodes.length
-  for i in 0..count:
+  out := self.reserve nodes.length
+  for i in 0..nodes.length:
     let n = nodes[i]
-    let local_aff = transform.affine3 n.local
-    let world_aff = local_aff
-    let vis = n.visible
-    if n.parent != no_parent and n.parent < i:
-      let p = out[n.parent]
-      world_aff := transform.compose3 p.world local_aff
-      vis := p.visible and n.visible
-    out := self.push ($WorldNode { id: n.id, world: world_aff, visible: vis, mesh: n.mesh, material: n.material, tag: n.tag })
+    let parent = if n.parent < i then $Just out[n.parent] else $Nothing
+    out := self.push (compose n parent)
   return out
+
+// A live world table. Child links support interleaved branches without a
+// full scan. Previous membership lets a presenter emit removals exactly once.
+pub type Slot is data = $Slot {
+  value: WorldNode, parent: U32, first_child: U32, sibling: U32, touched: Bool, was_drawn: Bool,
+}
+
+pub type Scene = #[Slot]
+pub func empty (): Scene => #[]
+pub func drawable (node: WorldNode): Bool => node.visible and node.mesh != no_mesh
+
+// Sorted roots guarantee a dirty ancestor is processed before a dirty
+// descendant. The journal doubles as a queue, including on deep chains.
+func propagate (nodes: &[Node])
+  -> (roots: &[U32])
+  -> (scene: own Scene)
+  -> (changed: own #[U32]): (Scene, #[U32]) =>
+    for r in 0..roots.length:
+      let root = roots[r]
+      if scene[root].touched:
+        continue
+      let cursor = changed.length
+      changed := self.push root
+      while cursor < changed.length:
+        let i = changed[cursor]
+        let n = nodes[i]
+        let parent = if n.parent == no_parent then $Nothing else $Just scene[n.parent].value
+        let old = scene[i].value
+        scene[i].was_drawn := drawable old
+        scene[i].value := compose n parent
+        scene[i].touched := true
+        let child = scene[i].first_child
+        while child != no_parent:
+          changed := self.push child
+          child := scene[child].sibling
+        cursor := self + 1
+    for i in 0..changed.length:
+      scene[changed[i]].touched := false
+    return (scene, changed)
+
+// Report every edited source index. Size, identity or parent changes
+// rebuild the topology. Force reset on restore, rejection or replacement.
+// As for resolve, supply valid parent-before-child nodes with unique IDs.
+pub func update (reset: Bool)
+  -> (nodes: &[Node])
+  -> (dirty: &[U32])
+  -> (scene: own Scene)
+  -> (changed: own #[U32]): (Bool, Scene, #[U32]) =>
+    changed := self.truncate 0
+    let rebuild = reset or scene.length != nodes.length
+    if not rebuild:
+      for r in 0..dirty.length:
+        let i = dirty[r]
+        if i >= nodes.length:
+          return @panic "dirty scene index outside graph"
+        if scene[i].parent != nodes[i].parent or scene[i].value.id != nodes[i].id:
+          rebuild := true
+          break
+    if rebuild:
+      scene := self.truncate 0
+      scene := self.reserve nodes.length
+      changed := self.reserve nodes.length
+      for i in 0..nodes.length:
+        let n = nodes[i]
+        if n.parent != no_parent and n.parent >= i:
+          return @panic "scene parent must precede child"
+        let parent = if n.parent == no_parent then $Nothing else $Just scene[n.parent].value
+        let sibling = no_parent
+        if n.parent != no_parent:
+          sibling := scene[n.parent].first_child
+          scene[n.parent].first_child := i
+        scene := self.push ($Slot {
+          value: compose n parent, parent: n.parent, first_child: no_parent, sibling, touched: false, was_drawn: false,
+        })
+        changed := self.push i
+      return (true, scene, changed)
+    if dirty.length == 0:
+      return (false, scene, changed)
+    if changes.strictly_increasing dirty:
+      let (next, edits) = propagate nodes dirty scene changed
+      return (false, next, edits)
+    let roots = changes.unique dirty
+    let (next, edits) = propagate nodes (&roots[0..roots.length]) scene changed
+    return (false, next, edits)
 
 func finite_pose (p: transform.Pose3): Bool =>
   return math.finite3 p.position and math.finite_quat p.rotation and math.finite3 p.scale

@@ -1414,6 +1414,54 @@ For dense stored draws, pass borrowed row and payload ranges to
 `cache.emit_batch`. Both this path and filtered `cache.emit` combine adjacent
 vector spans, preserving order and offsets in a partially filled frame.
 
+### Editable scene hierarchies
+
+Keep nodes in parent-before-child order, with unique U32 IDs. Parents
+refer to source indices. Keep a separate live world table and change list
+per scene. Call `instances.scene_block` between immediate draws. Here a
+hidden group removes its child while the other root stays in place.
+
+```squid
+import * as graph from "ink/scene_graph"
+import * as instances from "ink/pen/instances"
+import * as render from "ink/render"
+import * as transform from "ink/transform"
+
+io scene_draws (): #[U32] =>
+  let nodes = #[
+    graph.root_node 10 transform.identity graph.no_mesh 0,
+    graph.root_node 20 transform.identity 1 1,
+    graph.child_node 30 0 transform.identity 2 1,
+  ]
+  let scene = graph.empty ()
+  let changed: #[U32] = #[]
+  let dirty = #[0]
+  let frame = render.empty_frame ()
+  let (scene, changed, frame) = instances.scene_block true (&nodes[0..3]) (&dirty[0..0]) scene changed frame
+  let count = frame.updates.length
+  nodes[0].visible := false
+  frame := render.begin_frame self
+  let (_, changed, frame) = instances.scene_block false (&nodes[0..3]) (&dirty[0..1]) scene changed frame
+  return #[count, changed.length, frame.updates.length, frame.removed[0]]
+```
+
+Pass every edited source index in `dirty`. Ordered, distinct indices skip
+sorting. Ancestor edits include descendants even when other branches
+interleave them. `changed` lists each visited index once, in traversal
+order. `scene[i].value` holds the resolved affine and inherited visibility.
+Hidden nodes and `graph.no_mesh` groups draw nothing. Visible meshes use
+node ID for identity and source index for draw order. The adapter uses
+default material parameters. This consumes the frame's one retained block.
+
+A changed length or a reported edit to an ID or parent rebuilds the table.
+Set `reset` on replacement, restore, skipped publication or host rejection.
+Resume from authoritative nodes without ticking the simulation again.
+Treat the table and journal as derived scratch. For non-Pen callers,
+`graph.update reset nodes dirty scene changed` takes borrowed inputs and
+returns the rebuild flag and both updated owners. Use `graph.resolve` for
+a one-off traversal. Affine matrix conversion now lives in
+`transform.affine_to_mat4`.
+
 ### Static Pen draws
 
 For a contiguous group of fixed meshes, use
