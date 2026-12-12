@@ -992,3 +992,100 @@ protocol_render.sq       68a48ff9e9e38b04
 pen-instances.wasm       98a7797a995eaf45 -> 0d6c214e4b07e02b
 Wchair game.wasm         eea22ac6ec703d57 -> 152959763e30b00a
 ```
+
+## World-space branch rotations
+
+Run `pen tool ink -- bench animation_rig-branch`. The two workloads make
+eight overlapping branch edits per 67-node rig. The scalar loop rotates
+the relative position and each basis vector separately. The SIMD loop
+rotates all four together. Both include pose setup and a checksum.
+A Rust reference permutes axes in both directions around the current
+pivot. At 64 rigs the position sums were (318912, 283008, 247104) and
+the weighted basis sums were (8416, 8576, 8736) for both loops.
+
+Median process CPU milliseconds per call across three runs on CPUs 2–3,
+one Squid thread, 20 warmups and nine samples per size follow. Both
+versions committed 64 KiB.
+
+| Rigs | Scalar | SIMD |
+| ---: | ---: | ---: |
+| 1 | 0.018 | 0.007 |
+| 16 | 0.245 | 0.073 |
+| 64 | 0.953 | 0.288 |
+
+The [Wchair replay](#game-frame-replays-12-december-2026) compared Ink
+`a31d9cc`, the new branch operation, then an additional Wchair change
+that skips joint pairs outside conservative body bounds. Those bounds
+grow with corrections during each contact pass. All six run orders used
+CPUs 2–5. The process CPU column includes startup, warmup and writing
+all 762 packets. The frame column gives the median of Wasmtime medians
+after 120 warmup frames, excluding GPU time. Shared machine load made
+wall time noisier than CPU time.
+
+| Wchair variant | Process CPU (s) | Frame (ms) |
+| --- | ---: | ---: |
+| Baseline | 0.960 | 1.195 |
+| Branch rotation | 0.807 | 0.935 |
+| Rotation and contact filtering | 0.645 | 0.670 |
+
+Every input, output and final snapshot matched. Wchair linear memory
+stayed at 3,072 KiB. Gdev's 392 frames and snapshot also matched.
+
+SHA-256 prefixes for the measured inputs and modules follow.
+
+```text
+compiler                 67e5eb5f643dbf98
+nativeRunner             108037422a544705
+lib/animation.sq         142bbad4fe2c5445
+tests/perf/animation_rig.sq  28f5e96d154b899f
+animation_rig.wasm       cd8e826bcb2a43c0
+Wchair rider_pose.sq     b8637e5831912ec9 -> 98f4c1b9c1afa81c
+Wchair ragdoll.sq        ff2e3f00defa9d4f -> df19956d3759454b
+Wchair game.wasm         d8900c7e7b5dcacf -> db73c1e6ce15d911 -> 5f904259ea936af0
+```
+
+## Placing moving collision hulls
+
+Run `pen tool ink -- bench geometry-place-hulls`. Each call scales and
+rotates a local hull, translates each copy, appends the results to one
+geometry pool, then checks the bounds of all stored hulls. For 256 hulls
+the sums of maximum X, minimum Y and maximum Z were 35712, −256 and
+2304, with 1536 planes. The shared-pool test also checks every vertex
+against the plane of its transformed face.
+
+The table gives median process CPU milliseconds across three runs per
+variant with the same settings as the branch benchmark. Writing directly
+to the destination removes four temporary arrays per hull. Both runs
+committed 320 KiB. The single-hull result was within run-to-run variation.
+
+| Hulls | Temporary arrays | Direct |
+| ---: | ---: | ---: |
+| 1 | 0.0045 | 0.0047 |
+| 32 | 0.045 | 0.039 |
+| 256 | 0.340 | 0.290 |
+
+Wchair's 1,800-step debris check trapped in `runtime.stack_slow` on
+`a31d9cc` and passed with direct placement. Four alternating replay pairs
+compared that original baseline to the final build with all three changes.
+Median process CPU time fell from 0.818 to 0.580 seconds, and median
+guest frame time from 1.060 to 0.625 ms. These pairs ran separately
+from the three-way comparison above. The contact bounds added one heap
+request per median frame, taking requested bytes from 30,080 to 30,608.
+Committed linear memory stayed at 3,072 KiB. Both games matched every
+baseline packet and snapshot.
+
+Two further experiments changed affine composition across the library.
+Wchair replay CPU medians were 0.614 seconds before, 0.619 with forced
+inlining, and 0.615 with SIMD composition. Neither change was retained.
+
+SHA-256 prefixes for the measured inputs and modules follow.
+
+```text
+compiler                 67e5eb5f643dbf98
+nativeRunner             2d072a324d668c00
+lib/physics/shapes.sq    2fa20221b25a9a44 -> 6746cc0530c2ae1e
+tests/perf/geometry.sq   d8e0a4a6a0efebdb
+geometry.wasm            3638c1885f13a0b4 -> 7526a3b74208799a
+Wchair game.wasm         d8900c7e7b5dcacf -> 7e521d9b3771f24b
+Gdev game.wasm           97eb885bc024c34a
+```

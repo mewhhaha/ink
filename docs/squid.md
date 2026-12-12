@@ -228,6 +228,12 @@ record-returning closures inside large `0 .. n` loops) can pin tens of MiB on
 the stack across nested owners and trap in `runtime.stack_slow`; populate large
 caller-owned buffers in place instead.
 
+For repeated hull placement, generating fresh arrays of transformed
+vertices, planes, centers and directions before packing them into the
+geometry pools also exhausted the invocation stack in Wchair's 1,800-step
+debris check. Reserve and append to the caller's pools directly. Resolve
+face anchors relative to the start of the newly appended vertex span.
+
 Even a helper that returns an unchanged `Vec3` can matter in a long loop.
 With the local compiler, calling `render.follow_probe_center` on every tick
 of Wchair's 1,800-step debris test triggered `runtime.stack_slow` inside
@@ -1339,6 +1345,13 @@ durations and flags are explicit, and dt zero advances nothing.
 `animation.bind_inverses rest parents joints` computes inverse bind affines
 from a rest pose. `animation.socket world_pose bone local` computes an
 attachment point's world transform.
+
+When a rig stores each subtree contiguously in preorder, use
+`world := animation.rotate_branch joint end rotation self` to rotate the
+world transforms in `[joint, end)` around the joint's current position.
+Pass the first index after the subtree as `end`. The joint's axes rotate
+along with its descendants, preserving scale and shear. Apply parent edits
+first so each child uses its updated pivot. An empty range does nothing.
 
 For a rig used once per frame, call
 `render.push_skin_pose inset draw world joints inverse_bind frame` with

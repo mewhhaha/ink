@@ -363,9 +363,55 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/geometry.sq" => {
+            assert_eq!(entry, "place_hulls");
+            // Cycling the scaled half-extents (2,6,12) gives (12,2,6).
+            eq(vec![s, s * (s - 1.) / 2. + 12. * s, -s, 9. * s, 6. * s]);
+            return;
+        }
         "../tests/perf/animation_rig.sq" => {
             assert_eq!(v[0], s, "{}({size})", w.name);
             match entry {
+                "branch_scalar" | "branch_simd" => {
+                    // A unit quaternion with components (1,1,1,±1)/2 cyclically
+                    // permutes the three axes. For these initial basis weights
+                    // the weighted axis sum rotates like a point at the origin.
+                    let mut sums = [0.; 6];
+                    for rig in 0..size {
+                        let mut points = std::array::from_fn::<_, 67, _>(|i| {
+                            [i, 2 * i, 3 * i].map(|x| x as f64)
+                        });
+                        let mut axes = [[1., 2., 3.]; 67];
+                        for (first, end) in [
+                            (2, 67),
+                            (14, 67),
+                            (17, 40),
+                            (18, 40),
+                            (19, 40),
+                            (44, 67),
+                            (45, 67),
+                            (46, 67),
+                        ] {
+                            let pivot = points[first];
+                            let shift = if (first + rig) % 2 == 0 { 2 } else { 1 };
+                            for i in first..end {
+                                let p = points[i];
+                                points[i] = std::array::from_fn(|k| {
+                                    let j = (k + shift) % 3;
+                                    pivot[k] + p[j] - pivot[j]
+                                });
+                                axes[i].rotate_left(shift);
+                            }
+                        }
+                        for (p, basis) in points.into_iter().zip(axes) {
+                            for k in 0..3 {
+                                sums[k] += p[k];
+                                sums[k + 3] += basis[k];
+                            }
+                        }
+                    }
+                    assert_eq!(&v[1..], &sums);
+                }
                 // Worst end error and bone-length error, in metres.
                 "ik_two_bone_batch" => assert!(v[1] <= 0.0005 && v[2] <= 0.00002, "{v:?}"),
                 // Worst distance between the tip's forward axis and the aim.

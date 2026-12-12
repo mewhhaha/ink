@@ -4,6 +4,7 @@
 
 import { Vec3 } from "std/vector"
 import * as math from "./math"
+import * as simd from "std/simd"
 import * as transform from "./transform"
 
 pub type Key is data = $Key { time: F32, pose: transform.Pose3 }
@@ -142,6 +143,40 @@ pub func world (local: #[transform.Pose3]) => func (parents: #[U32]) =>
         basis := transform.compose3 result[parent] basis
     result[i] := basis
   return result
+
+// Rotate a contiguous world-space subtree about its first joint. Keep
+// position relative to the pivot and all three basis vectors in parallel
+// lanes. The two crosses and additions match Quat.rotate, including shear.
+pub func rotate_branch (joint: U32) -> (end: U32) -> (rotation: math.Quat)
+  -> (world: own #[transform.Affine3]): #[transform.Affine3] =>
+    if joint >= end:
+      return world
+    let pivot = world[joint].position
+    let qx = simd.f32_splat rotation.x
+    let qy = simd.f32_splat rotation.y
+    let qz = simd.f32_splat rotation.z
+    let qw = simd.f32_splat rotation.w
+    let two = simd.f32_splat 2.0
+    for i in joint..end:
+      let bone = world[i]
+      let p = bone.position - pivot
+      let x = (p.x, bone.x.x, bone.y.x, bone.z.x)
+      let y = (p.y, bone.x.y, bone.y.y, bone.z.y)
+      let z = (p.z, bone.x.z, bone.y.z, bone.z.z)
+      let tx = @simd.f32x4.mul (@simd.f32x4.sub (@simd.f32x4.mul qy z) (@simd.f32x4.mul qz y)) two
+      let ty = @simd.f32x4.mul (@simd.f32x4.sub (@simd.f32x4.mul qz x) (@simd.f32x4.mul qx z)) two
+      let tz = @simd.f32x4.mul (@simd.f32x4.sub (@simd.f32x4.mul qx y) (@simd.f32x4.mul qy x)) two
+      let ex = @simd.f32x4.sub (@simd.f32x4.mul qy tz) (@simd.f32x4.mul qz ty)
+      let ey = @simd.f32x4.sub (@simd.f32x4.mul qz tx) (@simd.f32x4.mul qx tz)
+      let ez = @simd.f32x4.sub (@simd.f32x4.mul qx ty) (@simd.f32x4.mul qy tx)
+      let (px, xx, yx, zx) = @simd.f32x4.add (@simd.f32x4.add x (@simd.f32x4.mul tx qw)) ex
+      let (py, xy, yy, zy) = @simd.f32x4.add (@simd.f32x4.add y (@simd.f32x4.mul ty qw)) ey
+      let (pz, xz, yz, zz) = @simd.f32x4.add (@simd.f32x4.add z (@simd.f32x4.mul tz qw)) ez
+      world[i] := $transform.Affine3 {
+        position: pivot + math.vec3 px py pz,
+        x: math.vec3 xx xy xz, y: math.vec3 yx yy yz, z: math.vec3 zx zy zz,
+      }
+    return world
 
 pub func rotation_cycles (rotation: math.Quat) => func (cycles: F32) =>
   let q = math.Quat.normalized rotation
