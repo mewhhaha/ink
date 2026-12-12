@@ -926,6 +926,11 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             });
             return;
         }
+        "../tests/cache.sq" => {
+            let order: usize = (0..8).map(|id| id * (id + 1)).sum();
+            eq(vec![8. * s, order as f64 * s]);
+            return;
+        }
         "../tests/prepared-physics.sq" => {
             assert_eq!(v.len(), 2);
             assert!(v[0] >= 50. && v[0] <= 70.);

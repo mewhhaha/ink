@@ -240,6 +240,14 @@ metadata in a separate span per palette eliminated both. Check the generated
 Wasm and the replay probe's `runtime.stack.bytes` counter when changing
 these loops.
 
+A changing bank selector inside a large simulation record kept the
+Wchair debris loop from reclaiming solver scratch. Keeping one contact
+array at a stable owner removed that selector. A separate issue arose
+when an `@array.generate` closure captured the owned cache to resolve
+proxy ids. Even after the last lookup, updating the cache in that
+function produced `aliased_update`. Pass a borrowed cache into the
+solver and update its owner after the solver returns.
+
 For repeated hull placement, generating fresh arrays of transformed
 vertices, planes, centers and directions before packing them into the
 geometry pools also exhausted the invocation stack in Wchair's 1,800-step
@@ -861,13 +869,24 @@ Scoped cell/area constructors keep scratch alive through known consumers.
 Nonfinite points or invalid bounds are omitted. Stored point grids preserve
 source identity; query order is not a tie policy. Resolve ties explicitly.
 
-`physics.StepAccess` holds source rows, geometry, two-bank contact cache and
-results. `step_into` and `step_joints_into` take it with `own` and return it
-(`step := physics.step_into config dt step`). `simulate_into` does the same
-with a built scene. Source payloads, contact banks and results have named
-owners. The active bank is a scalar on the cache. Contacts retain exact U32 IDs,
-point, normal and impulses. Replacing IDs
-discards stale contacts. Triggers are queryable but not solver contacts.
+Start with `physics.empty_step ()` to allocate independent owners for the
+source rows, bodies, geometry, contacts and results. Populate them with
+`step := physics.load_sources_into sources step`. Loading clears the cache
+and results. To restore a saved contact array after loading, use
+`step.cache := self.extend saved` with the original sorted U32 id pairs.
+
+`step := physics.step_into config dt step` solves and applies the results.
+Use `step_joints_into` for joints or `simulate_into` to solve against a
+built scene without applying results. Each solve reads the old contacts,
+keeps sleeping pairs in order and merges the solved contacts into the
+same array. Stale ids are discarded. Triggers are queryable and excluded
+from the solver.
+
+`physics.read_cache step.cache` borrows the current contacts including
+their points, normals and impulses. Finish using that view before the
+next step. Use `physics.copy_cache_into (physics.read_cache step.cache) saved`
+with a separate owner to keep a snapshot. Low-level simulation calls
+return `(cache, results)` directly. No bank selection is needed.
 
 Config controls gravity/substeps/sleep. Static sources stay fixed; kinematic
 motion belongs to callers. Walkers receive velocity including caller gravity/

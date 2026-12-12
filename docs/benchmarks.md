@@ -1352,3 +1352,91 @@ Wchair presentation.sq   bbe2218be0ce2a5e -> 430687cb99469074
 Wchair game.wasm         0c4d320b89072094 -> af0bf0f9516d368f
 Gdev game.wasm           9de034ca05ac4c32 -> a00c1f87c6b9a1db
 ```
+
+## Sustained contact solves
+
+The previous cache selected one of two arrays with a changing Boolean.
+In the large Wchair simulation record, that change prevented the loop
+from reclaiming solver scratch. Wchair stored the selector in a separate
+one-element array and restored it for each solve. This kept the stack
+bounded at the cost of an extra owner and a per-tick handoff.
+
+Ink now finishes all warm-start reads before modifying the same contact
+array. It reuses the first endpoint column of the wake graph to identify
+surviving contacts, compacts them in order and merges from the end.
+The all-awake case bulk-appends the new rows. At a steady 81 contacts
+the two arrays previously held 7,776 bytes of contact values. One array
+holds 3,888 bytes. These counts exclude capacity rounding and scratch.
+
+The local Wchair comparison used the same in-place collision hull updates
+in every variant. A private copy ran the original 1,800-step debris test
+for 3,600 steps, kicking all 12 bodies every 30 ticks. Pen ran the test
+without instrumentation. A separate Wasm probe sampled live stack bytes
+after each simulation step before the enclosing loop could rewind.
+
+| Cache | Step 600 | Step 1,800 | Step 3,600 |
+|---|---:|---:|---:|
+| Two arrays, selector directly in the record | 45,348,416 | trapped after 1,780 | — |
+| Two arrays, Wchair workaround | 1,540,368 | 1,540,368 | 1,540,368 |
+| One array | 1,466,608 | 1,466,608 | 1,466,608 |
+
+The peak sample fell from 1,541,216 to 1,467,440 bytes versus the working
+baseline. A separate trace compared every debris snapshot and all 249,016
+contact rows, including full-width ids, points, normals and both impulses.
+The two completed runs matched across all 14,587,968 bytes.
+
+Run `pen tool ink -- bench physics-mixed-contacts prepared-physics-workload`.
+The first fixture solves eight sphere supports per tick and puts alternate
+spheres to sleep after the cold solve. It verifies row count and a weighted
+sum of ordered U32 ids. At 512 ticks both versions returned
+`[4096, 86016]`. The prepared fixture builds a static scene and runs
+16 solves with eight moving bodies. All sizes returned
+`[54.2900505065918, 128]`.
+
+At 8,192 fixed boxes, the cache change alone left the prepared
+fixture at 18,432 KiB. Checking body and collider fields without loading
+whole source rows cut that to 15,616 KiB. Packing primitive rows directly
+from the source fields brought it to 14,208 KiB. The mixed contact
+fixture stayed at 64 KiB. Neither fixture grew on replay.
+
+Timing separate processes was noisy on the shared machine. Across six
+alternating pairs of runs on CPU 4, medians at 512 ticks were 8.281 and
+9.094 ms. At 8,192 boxes they were 3.578 and 3.622 ms. To separate load
+variation from solver cost, a temporary native runner loaded both modules
+in one process. Their Wasm hashes matched the ordinary benchmark exactly.
+It alternated which guest ran first on each pair, using one Squid thread,
+20 warmup pairs and 200 measured pairs per size. Each call had to pass
+the same numerical witness. The last column is the median of the individual
+paired CPU time changes. Times in the middle columns are separate medians.
+
+| Workload | `d6eaf3d` (µs) | One array and narrower reads (µs) | Paired CPU change |
+|---|---:|---:|---:|
+| 16 ticks | 240.8 | 237.3 | −1.7% |
+| 128 ticks | 1,894.8 | 1,862.7 | −1.7% |
+| 512 ticks | 8,347.8 | 8,063.9 | −1.4% |
+| 256 boxes | 491.1 | 485.7 | −0.5% |
+| 2,048 boxes | 1,057.9 | 994.0 | −5.6% |
+| 8,192 boxes | 3,583.5 | 3,317.7 | −8.4% |
+
+The largest prepared case improved in 145 of 200 pairs. The 256-box
+case improved in 108, so the small difference there is inconclusive.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                      af5895250f1c1785
+nativeRunner (paired copies)  5ef2c3e5ae13b19a
+nativeRunner (interleaved)    f1303746cdb65338
+lib/physics.sq                b20307c1d0d13e7d -> 8f2e3b892424e293
+lib/physics/prepared.sq       325d71b8c4349c16 -> 2d86c4478225e88d
+lib/physics/scene.sq          594d3a773f944f4f -> 39116ee711c7387c
+tests/physics_support.sq      701d726bdee78443 -> d6b4d89d2f545d15
+tests/cache.sq                079e43e510062c08
+tests/prepared-physics.sq     9f9200c1dc1dd334
+cache.wasm                    f67d3d10fce74883 -> 4ec9f4a277a9411a
+prepared-physics.wasm         31bbf1accfdb3525 -> ae5de2ba68f854be
+Wchair game.sq                31e60a4291a7b588
+Wchair debris_physics.sq      3f842081342f601e -> 796e8855247b70ab
+3,600-step test Wasm          45fbc2c918b5b78b -> cf483e9a5c9bfb2c
+debris and contact trace      fb95c49d14bf22d9
+```
