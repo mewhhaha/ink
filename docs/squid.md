@@ -60,6 +60,13 @@ At the Pen boundary, `host.append_frame_with_streams` appends packed draws,
 sounds and voices after each corresponding frame section. Draw spans still
 refer to the frame's vector pool. Supply empty streams for unused sections.
 
+For 32 or more main draws, the adapter writes the mesh rows in blocks
+using the generated protocol offsets. Parameters, extra vectors and a
+packed suffix can share this path. If an inset uses extra vectors, the
+generated encoder handles the whole packet so inset vectors stay last.
+Keep an existing contiguous draw buffer as a borrowed view. If the
+producer already emits a packed stream, pass it through directly.
+
 For packed U32 command IDs, `history.record` starts a log. Pass the log
 returned by `history.play log first end state apply` to the next call.
 Whole playback reads the packed stream directly. Partial playback indexes
@@ -1798,6 +1805,13 @@ lobe. Weights clamp to [0, 1].
 - `particles/ribbons` builds camera-facing mitered ribbon/trail triangle lists (`build`). `render/streaming` plans spatial cell loads and byte-budget LRU evictions (`plan_cells`) plus smooth LOD dither crossfades (`lod_crossfade`).
 
 ## Compiler quirks and limits
+
+In a loop over a borrowed view of large records, compare indexed access
+with iteration by value. In the Pen encoder, changing a pass from
+`for draw in frame.draws` to `for i in 0..frame.draws.length` with
+`let draw = frame.draws[i]` saved about 448 KiB at 4,096 draws. Packed
+streams only support sequential iteration, so validate each row while
+writing it to avoid a separate pass.
 
 To swap two owned arrays inside a record, destructure the record first
 and rebuild it with the owners exchanged. Binding one field to a local

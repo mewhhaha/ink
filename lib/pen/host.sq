@@ -108,6 +108,14 @@ pub func draw_parameters (draw: render.Draw) => case draw.parameters of
 
 pub func extra_count (draw: render.Draw) => min draw.extra.count protocol.max_draw_extra
 
+// Both the generated encoder and the block writer check the clamped
+// span as they encode each row. Packed draws need no validation pass.
+func checked_extra_count context -> (draw: render.Draw): U32 =>
+  let count = extra_count draw
+  let length: U32 = context.vectors.length
+  lanes.require (draw.extra.start <= length and count <= length - draw.extra.start)
+  return count
+
 pub func append_extra context -> (draw: render.Draw) -> (encoded: own #[F32]): #[F32] =>
   let vectors: &[Vec4] = context.vectors
   for i in 0..extra_count draw:
@@ -493,15 +501,24 @@ pub func inset_draws_of context -> (inset: render.Inset): &[render.Draw] =>
   let all: &[render.Draw] = context.inset_draws
   return &all[inset.draws.start..inset.draws.start + inset.draws.count]
 
-// Plain mesh rows use the generated draw offsets. Parameter and extra lanes
-// are zero; all other packet sections still come from the generated encoder.
-const draw_padding: #[F32] = #run (Array.create (256 * protocol.draw_floats) 0.0)
-const draw_padding_one: #[F32] = #run (Array.create protocol.draw_floats 0.0)
+// Reserve complete rows before asking the generated encoder for the header
+// and remaining sections. Empty parameters and zero counts keep their zeros.
+const block_lanes = 16 * protocol.draw_floats
+const draw_padding: #[F32] = #run (Array.create block_lanes 0.0)
 
-func write_plain_meshes (draws: &[render.Draw]) -> (base: U32) -> (rows: own #[F32]): #[F32] =>
-  for i in 0..draws.length:
-    let d = draws[i]
-    let at = base + i * protocol.draw_floats
+func pad_lanes (length: U32) -> (rows: own #[F32]): #[F32] =>
+  for 0..length / block_lanes:
+    rows := @storage.extend self draw_padding
+  let tail = length % block_lanes
+  if tail > 0:
+    rows := self.extend_view (&draw_padding[0..tail])
+  return rows
+
+// Both borrowed rows and packed streams keep their source order. The
+// extra vectors follow all fixed sections in that same order.
+func write_mesh (d: render.Draw) -> (at: U32) -> context
+  -> (rows: own #[F32]): #[F32] =>
+    let count = checked_extra_count context d
     rows[at + protocol.draw_mesh_lane] := U32.to_f32 d.mesh
     rows[at + protocol.draw_material_lane] := U32.to_f32 d.material
     let first = at + protocol.draw_transform_lane
@@ -510,7 +527,14 @@ func write_plain_meshes (draws: &[render.Draw]) -> (base: U32) -> (rows: own #[F
     rows := @simd.store self (first + 4) (m.yx, m.yy, m.yz, m.yw)
     rows := @simd.store self (first + 8) (m.zx, m.zy, m.zz, m.zw)
     rows := @simd.store self (first + 12) (m.wx, m.wy, m.wz, m.ww)
-  return rows
+    if let $Just p = d.parameters:
+      let lane = at + protocol.draw_parameters_lane
+      rows[lane] := 4.0
+      rows := @simd.store self (lane + 1) (p.x, p.y, p.z, p.w)
+    if count != 0:
+      rows[at + protocol.draw_extra_lane] := U32.to_f32 count
+      rows := append_extra context d self
+    return rows
 
 // Known projections produce one fixed row at a time. Only borrowed views enter
 // variable rows; no owning nominal RenderFrame or nested row arrays are built.
@@ -518,7 +542,7 @@ pub const projections = {
   draw_metadata: func context -> draw => draw_metadata draw,
   draw_transform: func context -> draw => draw_transform draw,
   draw_parameters: func context -> draw => draw_parameters draw,
-  extra_count: func context -> draw => extra_count draw,
+  extra_count: checked_extra_count,
   append_extra,
   inset_draws: inset_draws_of,
   sprite_rect: func context -> value => sprite_rect value,
@@ -797,43 +821,43 @@ pub func append_frame_with_streams (schema: U32)
     lanes.require (frame.extensions.length <= protocol.max_extensions)
     for extension in frame.extensions:
       lanes.require (extension.tag <= protocol.max_extension_tag and extension.values.count <= protocol.max_extension_lanes and extension.values.start <= frame.extension_values.length and extension.values.count <= frame.extension_values.length - extension.values.start)
-    for draw in draws:
-      let c = extra_count draw
-      lanes.require (draw.extra.start <= frame.vectors.length and c <= frame.vectors.length - draw.extra.start)
-    let plain = draws.length == 0 and frame.draws.length >= 32 and frame.draws.length <= 4294967295 / protocol.draw_floats
-    for draw in frame.draws:
-      let c = extra_count draw
-      lanes.require (draw.extra.start <= frame.vectors.length and c <= frame.vectors.length - draw.extra.start)
-      if c != 0 or Maybe.is_some draw.parameters:
-        plain := false
+    let count = frame.draws.length + draws.length
+    let bulk = count >= 32
     for solid in frame.solids:
       lanes.require (solid.faces.start <= frame.faces.length and solid.faces.count <= frame.faces.length - solid.faces.start)
     for inset in frame.insets:
       lanes.require (inset.draws.start <= frame.inset_draws.length and inset.draws.count <= frame.inset_draws.length - inset.draws.start)
-      for i in 0..inset.draws.count:
-        let d = frame.inset_draws[inset.draws.start + i]
-        let c = extra_count d
-        lanes.require (d.extra.start <= frame.vectors.length and c <= frame.vectors.length - d.extra.start)
+      // Inset payloads follow main draw payloads. Leave their ordering
+      // to the generated encoder whenever an inset uses extra vectors.
+      if bulk:
+        for i in 0..inset.draws.count:
+          if frame.inset_draws[inset.draws.start + i].extra.count != 0:
+            bulk := false
+            break
     for field in frame.fields:
       lanes.require (field.values.start <= frame.field_values.length and field.values.count <= frame.field_values.length - field.values.start)
-    if plain:
+    if bulk:
       collections.draws := &frame.draws[0..0]
       let base = destination.length
-      let count = frame.draws.length
-      destination := self.reserve (count * protocol.draw_floats)
-      for 0..count / 256:
-        destination := @storage.extend self draw_padding
-      for 0..count & 255:
-        destination := @storage.extend self draw_padding_one
+      destination := self.reserve (protocol.packet_header_floats + count * protocol.draw_floats)
+      destination := pad_lanes (count * protocol.draw_floats) self
       let header_at = destination.length
-      destination := protocol_render.append_render_streams header collections projections context draws sounds voices self
-      // Move only the fixed header. Clear its former location before writing
-      // the mesh rows so absent parameter and extra fields retain their zeros.
+      let empty: %[render.Draw] = %[]
+      destination := protocol_render.append_render_streams header collections projections context empty sounds voices self
+      // At 32 rows the gap exceeds the fixed header. Move the header
+      // back and clear its old lanes before writing optional fields.
       for lane in 0..protocol.packet_header_floats:
         destination[base + lane] := destination[header_at + lane]
         destination[header_at + lane] := 0.0
       destination[base + protocol.header_draw_count_lane] := U32.to_f32 count
-      destination := write_plain_meshes frame.draws (base + protocol.packet_header_floats) self
+      let at = base + protocol.packet_header_floats
+      for i in 0..frame.draws.length:
+        let d = frame.draws[i]
+        destination := write_mesh d at context self
+        at := self + protocol.draw_floats
+      for d in draws:
+        destination := write_mesh d at context self
+        at := self + protocol.draw_floats
     else:
       destination := protocol_render.append_render_streams header collections projections context draws sounds voices self
     if frame.extensions.length > 0:

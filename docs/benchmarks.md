@@ -872,3 +872,64 @@ tests/pen-instances.sq   8a37732336b59307 -> bac102093dd2b64f
 pen-instances.wasm       b8aa706b9e5cf3c7 -> df64a3164d15ca75
 render-cache.wasm        550fcacb0516da9e -> 80f21ea6f4dcf715
 ```
+
+## Mixed mesh packets
+
+Run `pen tool ink -- bench storage-staged_host storage-packed_host pen-instances- pipeline-adaptive_ pipeline-immediate_`.
+The reference is Ink `3e6709e` with the same packet fixture. Previously a
+single parameter or extra vector sent the entire frame through scalar
+encoding. Both contiguous rows and packed streams now write the fixed
+mesh lanes directly, validating each vector span as they go. Inset
+payloads still use the generated encoder to keep their position at the
+end of the packet.
+
+Times below are median process CPU milliseconds per call across three
+alternating pairs on CPUs 2–3 with one Squid thread, 20 warmups and
+nine samples per size. Each call builds and encodes a frame with one
+initial mesh, the indicated parameterized draws, one extra vector per
+draw, and up to 128 spatial sounds and voices.
+
+| Draws | Staged before | Staged after | Packed before | Packed after |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.039 | 0.028 | 0.042 | 0.025 |
+| 256 | 0.091 | 0.078 | 0.114 | 0.064 |
+| 4,096 | 0.920 | 0.562 | 0.950 | 0.443 |
+
+Committed guest memory fell from 3,520 to 2,624 KiB staged and from
+2,496 to 2,048 KiB packed. Replaying all sizes produced no further
+growth. Both paths preserved the largest witness of 117,467 lanes,
+4,097 draws, 129 sounds, 128 voices and a final scalar of 6. The packet
+test also compares a mixed frame with two copies of a smaller generated
+draw section, including a prefix, absent parameters and clamped spans.
+
+The machine was shared. Results for ordinary moving meshes varied more
+than the mixed packet results. At 4,096 moving entities the full
+adaptive pipeline took 0.688 to 0.652 ms per frame and immediate took
+0.480 to 0.459 ms. At half motion adaptive went from 0.345 to 0.350 ms
+and immediate from 0.346 to 0.357 ms.
+
+Plain immediate packets took 0.226 to 0.260 ms per frame in that run.
+A focused repeat over five alternating pairs on CPU 4 measured 0.259
+to 0.262 ms, with 512 KiB less committed memory. The packed mixed case
+still improved from 0.977 to 0.571 ms in that repeat.
+
+Using the [game replays](#game-frame-replays-12-december-2026) above,
+762 of 762 Wchair frames and 292 of 392 Gdev frames had at least 32
+main draws with parameters or extra vectors. Every input, output and
+final snapshot matched byte for byte. Across three alternating pairs,
+Gdev's median guest time moved from 0.27 to 0.25 ms and Wchair's from
+1.23 to 1.24 ms. Whole-frame timings overlapped. Wchair's final Wasm
+linear memory fell from 3,136 to 3,072 KiB and Gdev stayed at 3,392 KiB.
+
+SHA-256 prefixes for the measured inputs and modules follow.
+
+```text
+compiler                 bf62d367c2d5e8be
+nativeRunner             89490219b440d394
+lib/pen/host.sq          730cb691ac645804 -> 57ad7fcf0101bbca
+tests/pen-instances.sq   9b3aeaf56978f611
+protocol_render.sq       68a48ff9e9e38b04
+pen-instances.wasm       df64a3164d15ca75 -> 7c5a9fbe8175cc3d
+Gdev game.wasm           558e73778822fe7f -> e14ffd9c5ec2ad1d
+Wchair game.wasm         e94340920b759b74 -> eea22ac6ec703d57
+```

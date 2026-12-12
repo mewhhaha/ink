@@ -12,6 +12,7 @@ import * as math from "ink/math"
 import * as render from "ink/render"
 import * as instances from "ink/pen/instances"
 import * as host from "ink/pen/host"
+import * as protocol from "pen/protocol"
 import * as persist from "ink/persist"
 import * as services from "ink/services"
 import * as preferences from "ink/preferences"
@@ -463,6 +464,46 @@ test "packed frame rows retain complete packet order and trailing vectors":
   for i in 0..staged.length:
     same := self and staged[i] == direct[i]
   use test.holds "same packet" same
+  return ()
+
+// A small packet runs the generated encoder. Repeating its draw section
+// as a packed suffix crosses the block threshold and moves the header.
+func mixed_packet (repeat: Bool) =>
+  return owners.with_output (func (own access) -> (own state) -> requests -> (own output) =>
+    for i in 0..34:
+      access.frame.vectors := self.push (math.vec4 (from i) 1.0 2.0 3.0)
+    let suffix: %[render.Draw] = %[]
+    for i in 0..17:
+      let d = draw i
+      if i % 2 == 0:
+        d.parameters := $Just (math.vec4 (from i) 0.125 (-3.0) 10.0)
+      if i == 1 or i == 16:
+        d.extra := $render.Span { start: 2, count: if i == 1 then 33 else 2 }
+      access.frame.draws := self.push d
+      if repeat:
+        suffix := self.push d
+    let empty: #[F32] = #[]
+    let services = &access.service_output[..]
+    output := self.push 123.0
+    return host.append_frame_with_streams 1 requests (sound.read access.audio) kept (&access.ui_nodes[..])
+      (&access.ui_labels[..]) (render.finish access.frame) services state services (&empty[..]) suffix %[] %[] output)
+
+@[test.suite]
+test "mixed rows preserve header offsets, optional parameters and clamped payload order":
+  let small = mixed_packet false
+  let large = mixed_packet true
+  let start = 1 + protocol.packet_header_floats
+  let rows = 17 * protocol.draw_floats
+  let tail = 4 * (protocol.max_draw_extra + 2)
+  let header = array.slice 0 start small
+  header[1 + protocol.header_draw_count_lane] := 34.0
+  let expected = header
+  for 0..2:
+    expected := self.extend_view (&small[start..start + rows])
+  expected := self.extend_view (&small[start + rows..small.length - tail])
+  for 0..2:
+    expected := self.extend_view (&small[small.length - tail..small.length])
+  use test.near_array "complete prefixed packet" 0.0 expected large
   return ()
 
 func stream_stats (packet: #[F32]) =>
