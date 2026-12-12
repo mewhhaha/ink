@@ -431,3 +431,63 @@ Gdev    beb8f705da24647a57bec310331218da2ebc2ae5fafc4cb438e31a317a123ff4
 Before  cdd85f64899675c3bef30005725c8b01341fd3313025b949569d2aacd9e1dcd2
 After   e2fa55cabc41b5a700cb14b8d5e3db083d971aea6977fb14a6a08b2f744bb20a
 ```
+
+### Resident light lists and filtered probe lighting
+
+Pen `9ae81a9` shares the 32 × 32 BRDF table's binding with two bordered
+probe cascades. Forward materials request two filtered samples for each
+of eight corners instead of reading and interpolating eight texels per
+corner. The atlas costs about 2.24 MiB extra per environment on supported
+devices. The renderer copies the live tiles on the GPU and packs texels
+for secondary rays only when ray tracing is active. It keeps updating
+temporal lighting, including when a light changes colour without moving.
+Wchair uses Pen's environment, lights and surface includes with its own
+shadows. Gdev already includes Pen's environment module.
+
+Repeat the two scripts above with the previous host (`b737807`) and the
+new host, the same guests, CPUs 2–5 and a 1280×720 headless target.
+With `PEN_GPU_TIMES=1`, discard frames 1–120. The new counters compare
+the bytes needed to upload each full active table with the actual writes.
+The totals exclude uniform and light parameter updates, GPU copies and
+driver acceleration structure builds.
+
+| Replay | Table | Full bytes | Uploaded bytes |
+|---|---|---:|---:|
+| Wchair, 644 frames | Cluster ranges and light indices | 24,690,728 | 435,436 |
+| Wchair, 644 frames | Ray scene records | 44,349,760 | 8,048,160 |
+| Gdev, 274 frames | Cluster ranges and light indices | 8,033,680 | 0 |
+
+All three Wchair runs gave the same byte counts. Gdev had no ray scene
+updates. Per-frame draw and triangle counts matched across both games.
+Mean absolute RGB differences in final captures were 0.409–0.414 levels
+out of 255 for Wchair (0.409 between two baseline runs) and 0.0003 for
+Gdev.
+
+On the shared RTX 4080 SUPER, median Wchair scene time across three
+alternating pairs went from 4.37 to 3.64 ms. Run medians varied from
+3.59 to 4.57 ms before and 1.80 to 4.53 ms after. Two pairs had slightly
+slower scene medians. The 10th percentile improved in all three pairs
+(median 2.22 → 1.70 ms). GPU timestamps are asynchronous and can repeat.
+One Gdev pair measured 0.467 → 0.455 ms for the scene.
+
+With GPU timestamps off, Wchair frame medians were 15.79, 10.62 and
+9.44 ms before and 8.77, 7.81 and 10.75 ms after. Median p95 fell from
+25.95 to 21.13 ms. Concurrent workloads varied enough that these timings
+do not establish a stable speedup. The upload reductions were repeatable.
+
+The CPU still resolves edited branches. At 4,096 nodes, repeating
+`pen tool ink -- bench scene_edits` gave 19.093 ms full and 0.571 ms incremental,
+with the same 720 translation witness. These figures measure the existing
+Ink code independently of the renderer changes.
+
+SHA-256 witnesses for the frozen inputs and local builds follow. The
+builds include concurrent changes in the working trees.
+
+```text
+Wchair  8fb45185b7b7d739ae7efe3d5294b2d25b208ef3db3c205c8d81284740c8aeb1
+Gdev    beb8f705da24647a57bec310331218da2ebc2ae5fafc4cb438e31a317a123ff4
+Before  e2fa55cabc41b5a700cb14b8d5e3db083d971aea6977fb14a6a08b2f744bb20a
+After   2209f76f562107ae9e695ceeeed0995e629084cde970656dde578c10142a52b2
+Env     e2d386b64b2d76e9fa19fde0d332acd9e8f873bad7fbdbf91a0aaf8ef9ac2baa
+DDGI    27ad674af1a519da7e8003fb1839ff030ad72175b261e59d94a63974843e0f0a
+```
