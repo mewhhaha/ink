@@ -1,6 +1,6 @@
 //! Optional Pen adapter attaching retained instance updates onto wire frames.
 //!
-//! Key items: [`Pipeline`], [`pipeline`], [`adaptive`], [`retry`], [`tracked`], [`attach`].
+//! Key items: [`Pipeline`], [`pipeline`], [`adaptive`], [`retry`], [`tracked`], [`static_block`], [`attach`].
 
 import * as render from "../render"
 import * as cache from "../render/cache"
@@ -32,6 +32,32 @@ pub func attach reset -> updates -> removals -> (frame: own render.FrameAccess) 
   frame.settings[0].retained_enabled := true
   frame.settings[0].retained_reset := reset
   return (true, frame)
+
+// Insert one ordered block between immediate draws. The builder appends
+// plain draws only. Rebuild on first use, after a skipped publication,
+// restore or rejection, and whenever the block's contents change.
+pub func static_block (rebuild: Bool)
+  -> (build: own render.FrameAccess -> render.FrameAccess)
+  -> (frame: own render.FrameAccess): render.FrameAccess =>
+    if frame.settings[0].retained_enabled:
+      return @panic "a frame can publish only one retained block"
+    let first = frame.draws.length
+    if rebuild:
+      frame := build self
+      let count = frame.draws.length - first
+      if count > protocol.max_instances:
+        return @panic "static draw block exceeds host limit"
+      frame.updates := self.reserve count
+      for i in 0..count:
+        let draw = frame.draws[first + i]
+        if draw.extra.count != 0:
+          return @panic "static draws cannot refer to frame-local payloads"
+        frame.updates := self.push ($render.Instance { id: i, order: i, draw })
+      frame.draws := self.truncate first
+    frame.settings[0].retained_enabled := true
+    frame.settings[0].retained_reset := rebuild
+    frame.settings[0].retained_after := first
+    return frame
 
 // A single retained stream with entity index as both ID and draw order.
 // A zero-length publication owner starts cold, including after rejection.

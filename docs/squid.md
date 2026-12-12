@@ -1414,6 +1414,26 @@ For dense stored draws, pass borrowed row and payload ranges to
 `cache.emit_batch`. Both this path and filtered `cache.emit` combine adjacent
 vector spans, preserving order and offsets in a partially filled frame.
 
+### Static Pen draws
+
+For a contiguous group of fixed meshes, use
+`frame := instances.static_block rebuild (fixtures layout) self` between
+immediate draws. Import `ink/pen/instances` as `instances`. The builder
+takes an `own render.FrameAccess`, appends plain draws and returns the
+frame. Keep animation, draw indices, lights and frame-local extra vectors
+outside the builder. Pen owns one retained block per frame.
+
+Pass `true` on first use, after a restore, skipped frame publication or
+host rejection, and whenever the layout changes. On other frames the
+builder is skipped. The call still sets the insertion point, so the number
+of preceding draws can vary. Pen reuses the retained draws and keeps GPU
+slots for eligible batches. Rebuilds send the whole group. For frequent
+individual edits use the tracked or adaptive pipeline below.
+
+The direct backend can report an unbound local at the draw truncation
+when a test passes an unconditional `@panic` function as the unused warm
+builder. Use the actual builder with a guard, as in `tests/pen-instances.sq`.
+
 ### Adaptive Pen rendering
 
 For one draw per entity, share a journal across the pose and
