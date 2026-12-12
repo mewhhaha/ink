@@ -20,18 +20,26 @@ pub type State = { ready: Bool, revision: Key }
 pub const initial: State = { ready: false, revision: { lineage: 0, revision: 0 } }
 
 pub type Access is data = $Access {
-  state: State, sources: #[scene.SourceRow], bodies: scene.Bodies,
+  state: State, sources: #[physics.SolverSource], rigids: #[scene.Rigid],
   scene: scene.Scene, ids: #[U32], by_id: #[U32],
 }
 
 pub type Static is data = $Static {
   revision: Key,
-  sources: &[scene.SourceRow],
-  bodies: scene.BodiesRead,
+  sources: &[physics.SolverSource],
+  rigids: &[scene.Rigid],
   scene: scene.Read,
   ids: &[U32],
   by_id: &[U32],
 }
+
+pub func empty (): Access =>
+  let sources: #[physics.SolverSource] = #[]
+  let rigids: #[scene.Rigid] = #[]
+  let world = scene.empty ()
+  let ids: #[U32] = #[]
+  let by_id: #[U32] = #[]
+  return $Access { state: initial, sources, rigids, scene: world, ids, by_id }
 
 pub func read (destination: Access): Static =>
   if not destination.state.ready:
@@ -39,7 +47,7 @@ pub func read (destination: Access): Static =>
   return $Static {
     revision: destination.state.revision,
     sources: destination.sources.view 0 destination.sources.length,
-    bodies: scene.read_bodies destination.bodies,
+    rigids: (&destination.rigids[..]),
     scene: scene.read destination.scene,
     ids: destination.ids.view 0 destination.ids.length,
     by_id: destination.by_id.view 0 destination.by_id.length
@@ -69,14 +77,19 @@ pub func prepare_into (revision: Key)
     if not (admissible sources):
       return @panic "prepared geometry requires static sources"
     destination.scene.geometry := shapes.clear self
-    destination.bodies := scene.clear_bodies self
     destination.scene := scene.build_into self sources
-    let (rows, geometry, bodies) = scene.pack_sources_into destination.scene.geometry destination.bodies destination.sources sources
-    destination.scene.geometry := geometry
-    destination.bodies := bodies
-    destination.sources := rows
-    let n = scene.count destination.scene
-    let $Access { state: _, sources: s_rows, bodies: s_bodies, scene: sc, ids, by_id } = destination
+    let $Access { state: _, sources: poses, rigids, scene: sc, ids, by_id } = destination
+    // Include noncolliding joint anchors. Collider payloads already live in sc.
+    poses := self.truncate 0
+    poses := self.reserve sources.length
+    rigids := self.truncate 0
+    for i in 0..sources.length:
+      let rigid = scene.no_body
+      if let $Just body = sources[i].rigid:
+        rigid := rigids.length
+        rigids := self.push body
+      poses := self.push { position: sources[i].position, rotation: sources[i].rotation, rigid }
+    let n = scene.count sc
     let id_len = ids.length
     let common = min id_len n
     for i in 0..common:
@@ -91,8 +104,8 @@ pub func prepare_into (revision: Key)
     let by_id = array.replace_into by_id order
     return $Access {
       state: { ready: true, revision },
-      sources: s_rows,
-      bodies: s_bodies,
+      sources: poses,
+      rigids,
       scene: sc,
       ids,
       by_id,
@@ -177,19 +190,6 @@ pub func remap (moving: U32) => func (selected: #[U32]) => func (source: U32) =>
     return moving + low
   return moving + selected.length
 
-pub func copy_geometry (g: shapes.Geometry): shapes.Geometry => $shapes.Geometry {
-  points: @copy g.points, planes: @copy g.planes, rings: @copy g.rings,
-  indices: @copy g.indices, heights: @copy g.heights, source_planes: @copy g.source_planes,
-  hulls: @copy g.hulls, heightfields: @copy g.heightfields, meshes: @copy g.meshes,
-}
-
-pub func pack_proxy_step (p: scene.Proxy)
-  -> (acc: own (shapes.Geometry, #[scene.ProxyRow])): (shapes.Geometry, #[scene.ProxyRow]) =>
-    let (geom, rows) = acc
-    let (packed, next_geom) = scene.pack_proxy geom p
-    rows := self.push packed
-    return (next_geom, rows)
-
 pub func select_for_cache (fixed: Static)
   -> (walk: physics.Walkers)
   -> (seconds: F32)
@@ -213,10 +213,9 @@ pub func run_prepared_step (fixed: Static)
     let queries = scene.together (scene.queries built) (scene.single fixed.scene)
     let (walk_geom, walk) = physics.run_walkers_with queries source_rows (func (i: U32): scene.Rigid => physics.rigid_of_row step_bodies source_rows[i]) (func (i: U32): Maybe scene.Walker => scene.row_walker step_bodies source_rows[i]) built seconds true
     let selected = select_for_cache fixed walk seconds cache moving_count links
-    // The solver reads only pose, body, and controller fields from these rows.
-    // Authored collider spans stay in their separate moving and fixed pools.
-    let sources: #[scene.SourceRow] = Array.with_capacity (moving_count + selected.length)
-    sources := self.extend_view source_rows
+    let sources: #[physics.SolverSource] = Array.with_capacity (moving_count + selected.length)
+    for i in 0..moving_count:
+      sources := self.push { position: source_rows[i].position, rotation: source_rows[i].rotation, rigid: source_rows[i].rigid }
     for sel in selected:
       sources := self.push fixed.sources[sel]
     let fixed_count = scene.count fixed.scene
@@ -249,9 +248,10 @@ pub func run_prepared_step (fixed: Static)
       mapped := self.push link
     let expanded = physics.extend_walkers_with walk sources work true
     let rigid_at = func (i: U32): scene.Rigid =>
-      if i < moving_count
-        then physics.rigid_of_row step_bodies sources[i]
-        else physics.rigid_of_row fixed.bodies sources[i]
+      let slot = sources[i].rigid
+      if slot == scene.no_body:
+        return physics.default_static_rigid
+      return if i < moving_count then step_bodies.rigids[slot] else fixed.rigids[slot]
     return physics.simulate_prepared_rows queries mapped config seconds sources rigid_at work cache results walk_geom expanded moving_proxies fixed.scene.geometry
 
 pub func simulate_joints_into (fixed: Static)
@@ -277,3 +277,9 @@ pub func simulate_into (fixed: Static)
   -> (seconds: F32)
   -> (step: own physics.StepAccess): physics.StepAccess => return
     simulate_joints_into fixed #[] config seconds step
+
+pub func step_into (fixed: Static)
+  -> (config: physics.Config)
+  -> (seconds: F32)
+  -> (step: own physics.StepAccess): physics.StepAccess =>
+    return physics.apply_into (simulate_into fixed config seconds step)

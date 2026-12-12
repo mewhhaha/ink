@@ -931,6 +931,12 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             eq(vec![8. * s, order as f64 * s]);
             return;
         }
+        "../tests/prepared-physics.sq" if entry == "brush_steps" => {
+            assert_eq!(v.len(), 2);
+            assert!((5.7 * s..=6.1 * s).contains(&v[0]));
+            assert_eq!(v[1], 48. * s);
+            return;
+        }
         "../tests/prepared-physics.sq" => {
             assert_eq!(v.len(), 2);
             assert!(v[0] >= 50. && v[0] <= 70.);

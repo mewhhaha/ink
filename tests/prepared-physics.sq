@@ -1,3 +1,4 @@
+import { Vec4 } from "std/vector"
 import * as test from "std/test"
 import * as array from "std/array"
 import * as math from "ink/math"
@@ -55,6 +56,34 @@ io walker_reference count => batch false 1 count
 io joint_workload count => batch true 2 count
 io joint_reference count => batch false 2 count
 
+const brush_planes: #[Vec4] = #[
+  math.vec4 1.0 0.0 0.0 0.5, math.vec4 (-1.0) 0.0 0.0 0.5,
+  math.vec4 0.0 1.0 0.0 0.5, math.vec4 0.0 (-1.0) 0.0 0.5,
+  math.vec4 0.0 0.0 1.0 0.5, math.vec4 0.0 0.0 (-1.0) 0.5,
+]
+
+func brushes () =>
+  array.generate 12 (func i =>
+    let source = scene.dynamic (scene.holding (16777217 + i) (math.vec3 (U32.to_f32 i * 4.0) 0.48 0.0) scene.default_collider $Nothing)
+    source.scale := math.vec3 (-0.75) 1.0 1.25
+    source.planes := &brush_planes[..]
+    return source)
+
+io brush_steps (ticks: U32) =>
+  return owned.with_prepared { lineage: 0, revision: 0 } (fixed 12) (func destination => owned.with_step (brushes ()) #[] (func (own step) =>
+    let world = prepared.read destination
+    let height = 0.0
+    let contacts = 0
+    for tick in 0..ticks:
+      let rotation = math.yaw_pitch (U32.to_f32 tick * 0.01) 0.0
+      for i in 0..step.sources.length:
+        step.sources[i].rotation := rotation
+      step := prepared.simulate_into world physics.default_config (1.0 / 60.0) step
+      contacts := self + step.cache.length
+      for value in step.results:
+        height := self + value.position.y
+    return #[height, U32.to_f32 contacts]))
+
 func append_packed (step: physics.StepAccess) -> (values: own #[U32]): #[U32] =>
   for item in step.results:
     values := self.push item.source
@@ -79,6 +108,38 @@ func append_packed (step: physics.StepAccess) -> (values: own #[U32]): #[U32] =>
       values := self.push (codec.float_word value)
   return values
 
+@[test.suite]
+test "moving brushes match authored planes after rotation and a geometry reload":
+  let supports = fixed 12
+  let fixed_world = prepared.prepare_into { lineage: 0, revision: 1 } supports (prepared.empty ())
+  let moving = brushes ()
+  let edited = @copy brush_planes
+  edited[3].w := 0.1
+  let step = physics.load_sources_into moving (physics.empty_step ())
+  let raw = physics.empty_step ()
+  for pass in 0..2:
+    if pass == 1:
+      moving[0].planes := &edited[..]
+      step := physics.load_sources_into moving self
+    // Pose and scale may change after loading without changing local planes.
+    moving[1].rotation := math.yaw_pitch 0.37 0.13
+    moving[1].scale := math.vec3 0.8 1.2 (-0.9)
+    step.sources[1].rotation := moving[1].rotation
+    step.sources[1].scale := moving[1].scale
+    let all = array.concat moving supports
+    let scene_now = scene.build_into (scene.empty ()) all
+    raw := physics.load_sources_into all self
+    raw := physics.simulate_into physics.default_config (1.0 / 60.0) raw scene_now
+    step := prepared.step_into (prepared.read fixed_world) physics.default_config (1.0 / 60.0) step
+    use test.eq "poses, velocities and contact impulses" (append_packed raw #[]) (append_packed step #[])
+    use test.eq "step applies the new pose" step.results[1].position step.sources[1].position
+    let touched = false
+    for contact in step.cache:
+      if contact.a == moving[0].id or contact.b == moving[0].id:
+        touched := true
+    use test.eq "shortening the first brush clears its contacts" (pass == 0) touched
+  return ()
+
 func scenario (fast: Bool) => func (mode: U32) =>
   let fixed = fixed 128
   if mode == 4:
@@ -87,6 +148,12 @@ func scenario (fast: Bool) => func (mode: U32) =>
     fixed := array.concat self #[scene.source 3900000000 (math.vec3 0.0 3.0 0.0)]
     if mode % 3 == 0:
       fixed[0] := scene.box 4294967295 (math.vec3 0.0 0.0 0.0) (math.vec3 3.0 5.0 3.0)
+  if mode == 56:
+    // The noncolliding joint anchor and the moving platform both use
+    // slot zero. The joint must read the anchor velocity from the fixed pool.
+    let anchor = physics.default_static_rigid
+    anchor.linear_velocity := math.vec3 0.0 0.35 0.0
+    fixed[128].rigid := $Just anchor
   let bodies = moving ()
   if mode == 1:
     bodies := array.generate 8 (func i =>
@@ -180,7 +247,7 @@ test "prepared worlds match full rebuilds":
   let _v3 = #[0, 0]
   let _v4 = invalid_static ()
   use test.eq "check 2" _v3 _v4
-  for mode in 0..56:
+  for mode in 0..57:
     let _v5 = expected mode
     let _v6 = actual mode
     use test.eq "check 1" _v5 _v6

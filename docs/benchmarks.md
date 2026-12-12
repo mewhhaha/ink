@@ -1440,3 +1440,81 @@ Wchair debris_physics.sq      3f842081342f601e -> 796e8855247b70ab
 3,600-step test Wasm          45fbc2c918b5b78b -> cf483e9a5c9bfb2c
 debris and contact trace      fb95c49d14bf22d9
 ```
+
+## Reusing fixed scenery and moving brush hulls
+
+Run `pen tool ink -- bench prepared-physics-brushes prepared-physics-workload prepared-physics-reference`.
+The brush case loads twelve moving six-plane brushes and twelve fixed
+supports. Each solve changes the yaw and reuses contacts. An edited plane
+requires a reload. The 128-step witness (summed result height and contact
+count) stayed at `[742.4921264648438, 6144]`. The sphere case includes
+one cold build and 16 solves. Its witness stayed at `[54.2900505065918, 128]`
+for both prepared and rebuilt scenery.
+
+Caching local hulls saves the plane intersections on every subsequent
+placement. It keeps both the authored planes and the local hull. For
+fixed sources the collision scene already owns the geometry, so preparation
+retains only poses and optional rigid bodies for solving. This brought the
+8,192-box case from 14,208 to 12,928 KiB. The brush case used 192 KiB
+before and after. Neither grew on replay.
+
+The machine was busy enough that separate wall times were misleading.
+For example, the 128-step brush case took 43 and 113 ms of elapsed time
+but 31.7 and 21.5 ms of process CPU time. A temporary native runner loaded
+both Wasm modules in one process on CPU 4 with one Squid thread. It used
+the same benchmark fixture on both sides, omitting the new tests that
+require the new API. It alternated the order for 20 warmup pairs and
+200 measured pairs per size and checked exact witnesses on every call.
+Times below are median process CPU times. The final column is the median
+of the differences within each pair as a percentage of the original time.
+
+| Workload | `6aeeb00` (µs) | Reusing geometry (µs) | Paired CPU change |
+|---|---:|---:|---:|
+| 1 brush step | 221.1 | 218.1 | −1.8% |
+| 16 brush steps | 4,025.2 | 3,050.9 | −24.7% |
+| 128 brush steps | 29,953.5 | 22,063.5 | −25.9% |
+| 256 fixed boxes | 837.2 | 829.3 | −1.1% |
+| 2,048 fixed boxes | 1,803.6 | 1,659.1 | −7.8% |
+| 8,192 fixed boxes | 5,173.3 | 4,713.6 | −9.7% |
+
+The largest brush case improved in 200 of 200 pairs and the largest box
+case in 167. The 256-box case improved in 105, so its timing is inconclusive.
+A separate experiment deferred copying moving hulls until a sweep hit.
+The isolated Wchair step changed from 323 to 321 µs and the full step
+from 1,288 to 1,307 µs. That experiment was dropped.
+
+Wchair's sustained debris scenario has 397 fixed sources, twelve loose
+brushes and a player capsule. Wchair now prepares the fixed sources at
+collision rebuilds and keeps the capsule with the moving sources. A
+temporary guest recorded all twelve body snapshots and each cached contact
+after every step at 60 Hz with renewed motion every 30 steps. The complete
+1,800-step trace including 126,704 contacts matched byte for byte.
+
+For timing, two temporary exports in the same Wchair guest captured only
+the final snapshot and contacts. Node 24.19.0 ran both guests on CPU 4,
+alternating order with a one-step warmup, a full warmup and five timed
+pairs. Every final packet matched. The median CPU cost per step, including
+initialization spread over the run, fell from 4,565 to 356 µs for 120
+isolated debris updates and from 4,817 to 866 µs for 1,800 full simulation
+steps. Final linear memory for the latter was 3,008 and 2,880 KiB.
+This measures simulation without rendering or host frame scheduling.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler (paired and Wchair)  af5895250f1c1785
+compiler (ordinary bench)     98a98cbfc1acad89
+nativeRunner (paired)         ae7e60acac75574f
+nativeRunner (ordinary)       7eaa34fa2003c955
+lib/physics.sq                8f2e3b892424e293 -> 603c5361b238f8ae
+lib/physics/prepared.sq       2d86c4478225e88d -> 2ce4b366a3c0a00c
+lib/physics/scene.sq          39116ee711c7387c -> e28f093336869625
+tests/physics_support.sq      d6b4d89d2f545d15 -> 5f2929ed0417c929
+tests/prepared-physics.sq     bf8b035465650ea9 -> 589253015e0fe315
+prepared-physics.wasm paired  3f5dca9e5782f1bd -> 885fc75aec05e50e
+prepared-physics.wasm normal  3f5dca9e5782f1bd -> 10cab564e5bbd443
+Wchair game.sq                82f0cec32590560e
+Wchair debris_physics.sq      796e8855247b70ab -> c2baf9cee9ddb22a
+Wchair instrumented guest     aef8a1ebd8891a71 -> 6a5ec1b337bbe3a5
+debris and contact trace      bf8257e1e74b6f2a
+```

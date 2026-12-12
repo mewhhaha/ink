@@ -357,6 +357,12 @@ pub func pack_heightfield (geometry: own shapes.Geometry)
 pub func shape_of (geometry: own shapes.Geometry)
   -> (source: Source)
   -> (collider: Collider): (Maybe (shapes.StoredShape, Vec3, F32), shapes.Geometry) =>
+    return shape_with geometry source collider $Nothing
+
+func shape_with (geometry: own shapes.Geometry)
+  -> (source: Source)
+  -> (collider: Collider)
+  -> (brush: Maybe shapes.Poly): (Maybe (shapes.StoredShape, Vec3, F32), shapes.Geometry) =>
     if not (is_finite source.position.x and is_finite source.position.y and is_finite source.position.z and is_finite source.scale.x and is_finite source.scale.y and is_finite source.scale.z and is_finite source.rotation.x and is_finite source.rotation.y and is_finite source.rotation.z and is_finite source.rotation.w and is_finite collider.offset.x and is_finite collider.offset.y and is_finite collider.offset.z):
       return ($Nothing, geometry)
     let sx = abs source.scale.x
@@ -423,23 +429,31 @@ pub func shape_of (geometry: own shapes.Geometry)
       return ($Just ($shapes.StoredCapsule { a, b, radius }, inertia, radius), geometry)
     if sx <= 1.0e-12 or sy <= 1.0e-12 or sz <= 1.0e-12:
       return ($Nothing, geometry)
+    if let $Just local = brush:
+      return place_brush local source geometry
     let (maybe_local, scratch) = shapes.hull_poly (shapes.empty ()) source.planes
-    if let $Just stored_local = maybe_local:
-      let local = shapes.unpack_poly scratch stored_local
-      let (low, high) = shapes.bounds ($shapes.Hull local)
-      let half = $Vec3 {
-        x: (high.x - low.x) * sx * 0.5,
-        y: (high.y - low.y) * sy * 0.5,
-        z: (high.z - low.z) * sz * 0.5,
-      }
-      let inertia = shapes.box_inertia half
-      let inscribed = min half.x (min half.y half.z)
-      if not (math.finite3 low and math.finite3 high and math.finite3 half and math.finite3 inertia and is_finite inscribed):
-        return ($Nothing, geometry)
-      let (poly, next_geom) = shapes.poly_place geometry local source.position source.rotation source.scale
-      let (stored, next_geom) = shapes.store_hull next_geom poly
-      return ($Just (stored, inertia, inscribed), next_geom)
-    return ($Nothing, geometry)
+    let $Just stored_local = maybe_local else:
+      return ($Nothing, geometry)
+    return place_brush (shapes.unpack_poly scratch stored_local) source geometry
+
+func place_brush (local: shapes.Poly) -> (source: Source)
+  -> (geometry: own shapes.Geometry): (Maybe (shapes.StoredShape, Vec3, F32), shapes.Geometry) =>
+    let sx = abs source.scale.x
+    let sy = abs source.scale.y
+    let sz = abs source.scale.z
+    let (low, high) = shapes.bounds ($shapes.Hull local)
+    let half = $Vec3 {
+      x: (high.x - low.x) * sx * 0.5,
+      y: (high.y - low.y) * sy * 0.5,
+      z: (high.z - low.z) * sz * 0.5,
+    }
+    let inertia = shapes.box_inertia half
+    let inscribed = min half.x (min half.y half.z)
+    if not (math.finite3 low and math.finite3 high and math.finite3 half and math.finite3 inertia and is_finite inscribed):
+      return ($Nothing, geometry)
+    let (poly, next_geom) = shapes.poly_place geometry local source.position source.rotation source.scale
+    let (stored, next_geom) = shapes.store_hull next_geom poly
+    return ($Just (stored, inertia, inscribed), next_geom)
 
 pub func kind_of (source: Source) => body_kind source.rigid source.walker
 
@@ -583,6 +597,12 @@ func sphere_row (index: U32)
 pub func proxy_of (geometry: own shapes.Geometry)
   -> (index: U32)
   -> (source: Source): (Maybe ProxyRow, shapes.Geometry) =>
+    return proxy_with geometry index source $Nothing
+
+func proxy_with (geometry: own shapes.Geometry)
+  -> (index: U32)
+  -> (source: Source)
+  -> (brush: Maybe shapes.Poly): (Maybe ProxyRow, shapes.Geometry) =>
     let collider = Maybe.unwrap_or default_collider source.collider
     if source.planes.length == 0:
       let $Just _ = source.collider else:
@@ -604,7 +624,7 @@ pub func proxy_of (geometry: own shapes.Geometry)
     if is_walker:
       source.scale := math.one3
       source.rotation := math.identity_quat
-    let (maybe_shape, geometry) = shape_of geometry source collider
+    let (maybe_shape, geometry) = shape_with geometry source collider brush
     let $Just (stored_shape, inertia, inscribed) = maybe_shape else:
       return ($Nothing, geometry)
     // Bounds without unpacking hulls or allocating temporary Vec3s.
@@ -1730,6 +1750,7 @@ pub type StoredKind is data =
   | $StoredSphere
   | $StoredCapsule
   | $StoredBrush
+  | $StoredConvex U32
   | $StoredHeightfield U32
   | $StoredLevel U32
 
@@ -1834,6 +1855,7 @@ pub func unpack_collider geometry -> (value: ColliderRow) =>
     $StoredSphere => $Sphere
     $StoredCapsule => $Capsule
     $StoredBrush => $Brush
+    $StoredConvex _ => $Brush
     $StoredHeightfield idx => $Heightfield (terrain.unpack geometry.heights geometry.heightfields[idx])
     $StoredLevel idx => $Mesh (shapes.unpack_mesh geometry geometry.meshes[idx])
   return $Collider {
@@ -1871,8 +1893,16 @@ pub func pack_source (geometry: own shapes.Geometry)
     let collider: Maybe ColliderRow = $Nothing
     if let $Just c = value.collider:
       let (packed, next_geom) = pack_collider geometry c
-      collider := $Just packed
       geometry := next_geom
+      // Moving brushes keep the same local planes through pose changes.
+      if let $StoredBrush = packed.shape:
+        if kind_of value != kind_static:
+          let (found, cooked) = shapes.hull_poly geometry value.planes
+          geometry := cooked
+          if let $Just local = found:
+            packed.shape := $StoredConvex geometry.hulls.length
+            geometry.hulls := self.push local
+      collider := $Just packed
     let (planes, geometry) = pack_source_planes geometry value.planes
     let $Bodies { rigids, walkers } = bodies
     let rigid_idx = no_body
@@ -2117,7 +2147,12 @@ func build_rows_from_stored (geometry: own shapes.Geometry)
     slots := self.reserve n
     let extents: #[F32] = Array.with_capacity (n * 6)
     for i in 0..n:
-      let (maybe_row, next_geom) = proxy_of geometry i (unpack_source src_geom bodies sources[i])
+      let row = sources[i]
+      let brush: Maybe shapes.Poly = $Nothing
+      if let $Just collider = row.collider:
+        if let $StoredConvex slot = collider.shape:
+          brush := $Just (shapes.unpack_poly src_geom src_geom.hulls[slot])
+      let (maybe_row, next_geom) = proxy_with geometry i (unpack_source src_geom bodies row) brush
       geometry := next_geom
       let slot = 0xFFFFFFFF
       if let $Just row = maybe_row:

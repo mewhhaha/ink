@@ -150,6 +150,10 @@ concrete owner contract. Bind aliases from an access record before mutation
 loops, so the backedge carries the needed pool rather than an entire record.
 Known callbacks must retain their actual latent effects and live captures. They
 are not runtime callable storage. Host calls retain explicit `Foreign`.
+When a callback consumes an owner, spell out its type at the receiving
+boundary. In a geometry builder, inference treated an unannotated callback
+parameter as `Source -> Geometry -> ...` and rejected the implementation
+that took `Source -> own Geometry -> ...`.
 
 `std/array.flatten ranges payload` reads checked `{start,count}` spans from one
 separately owned payload. `flatten_read read length ranges` binds a concrete
@@ -881,6 +885,27 @@ built scene without applying results. Each solve reads the old contacts,
 keeps sleeping pairs in order and merges the solved contacts into the
 same array. Stale ids are discarded. Triggers are queryable and excluded
 from the solver.
+
+For repeated steps on the same scenery, import `ink/physics/prepared` as
+`prepared`. Keep `let fixed = prepared.empty ()` alongside the moving step.
+On a level load or edit, use `fixed := prepared.prepare_into key scenery fixed`
+and load only the moving sources into the step. Give the two sets distinct
+U32 ids. Each tick, use
+`step := prepared.step_into (prepared.read fixed) config dt step`.
+The read borrows the current fixed geometry for that call. Change the
+revision on an edit and the lineage on a restore if you use `refresh_into`
+to skip unchanged builds. Joint indices address moving sources first,
+then fixed sources in authored order.
+
+The fixed scene owns the collision geometry. Its `prepared.Static.sources`
+view contains only solver poses and indices into `prepared.Static.rigids`.
+It includes joint anchors without colliders. Keep authored sources separately
+if you need to edit them later.
+
+Loading an explicit moving `$scene.Brush` stores its local convex hull in
+the step's geometry pool. Position, rotation and scale can change every
+tick. Treat source planes as immutable until the next `load_sources_into`.
+Reload after editing planes so the hull and contact cache reflect the edit.
 
 `physics.read_cache step.cache` borrows the current contacts including
 their points, normals and impulses. Finish using that view before the
