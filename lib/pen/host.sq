@@ -106,20 +106,33 @@ pub func draw_parameters (draw: render.Draw) => case draw.parameters of
   $Just p => (4.0, p.x, p.y, p.z, p.w)
   $Nothing => (0.0, 0.0, 0.0, 0.0, 0.0)
 
-pub func extra_count (draw: render.Draw) => min draw.extra.count protocol.max_draw_extra
+func vector_count (extra: render.Span) => min extra.count protocol.max_draw_extra
+
+pub func extra_count (draw: render.Draw) => vector_count draw.extra
 
 // Both the generated encoder and the block writer check the clamped
 // span as they encode each row. Packed draws need no validation pass.
 func checked_extra_count context -> (draw: render.Draw): U32 =>
-  let count = extra_count draw
+  return checked_span context draw.extra
+
+func checked_span context -> (extra: render.Span): U32 =>
+  let count = vector_count extra
   let length: U32 = context.vectors.length
-  lanes.require (draw.extra.start <= length and count <= length - draw.extra.start)
+  lanes.require (extra.start <= length and count <= length - extra.start)
   return count
 
 pub func append_extra context -> (draw: render.Draw) -> (encoded: own #[F32]): #[F32] =>
+  return append_vectors context draw.extra.start (extra_count draw) encoded
+
+func project_extra context -> (draw: render.Draw) -> (output: own #[F32]): #[F32] =>
+  if context.defer_vectors:
+    return output
+  return append_extra context draw output
+
+func append_vectors context -> (start: U32) -> (count: U32) -> (encoded: own #[F32]): #[F32] =>
   let vectors: &[Vec4] = context.vectors
-  for i in 0..extra_count draw:
-    let value = vectors[draw.extra.start + i]
+  for i in 0..count:
+    let value = vectors[start + i]
     encoded := self.push value.x
     encoded := self.push value.y
     encoded := self.push value.z
@@ -544,29 +557,32 @@ func insert_bones (bones: &[render.BoneMatrix]) -> (tail: U32) -> (base: U32)
       rows[first + size + i] := rows[first + i]
     rows[base + protocol.header_bone_matrix_count_lane] := U32.to_f32 bones.length
     for i in 0..bones.length:
-      let bone = bones[i]
+      // Project fields directly. Binding the whole row copies 76 bytes
+      // onto the invocation stack on every iteration.
+      let m = bones[i].matrix
       let at = first + i * protocol.bone_matrix_floats
-      rows[at + protocol.bone_matrix_inset_lane] := U32.to_f32 bone.inset
-      rows[at + protocol.bone_matrix_draw_lane] := U32.to_f32 bone.draw
-      rows[at + protocol.bone_matrix_joint_lane] := U32.to_f32 bone.joint
-      rows := write_matrix bone.matrix (at + protocol.bone_matrix_matrix_lane) self
+      rows[at + protocol.bone_matrix_inset_lane] := U32.to_f32 bones[i].inset
+      rows[at + protocol.bone_matrix_draw_lane] := U32.to_f32 bones[i].draw
+      rows[at + protocol.bone_matrix_joint_lane] := U32.to_f32 bones[i].joint
+      rows := write_matrix m (at + protocol.bone_matrix_matrix_lane) self
     return rows
 
 // Both borrowed rows and packed streams keep their source order. The
 // extra vectors follow all fixed sections in that same order.
-func write_mesh (d: render.Draw) -> (at: U32) -> context
+func write_mesh (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
+  -> (parameters: Maybe Vec4) -> (extra: render.Span) -> (at: U32) -> context
   -> (rows: own #[F32]): #[F32] =>
-    let count = checked_extra_count context d
-    rows[at + protocol.draw_mesh_lane] := U32.to_f32 d.mesh
-    rows[at + protocol.draw_material_lane] := U32.to_f32 d.material
-    rows := write_matrix d.matrix (at + protocol.draw_transform_lane) self
-    if let $Just p = d.parameters:
+    let count = checked_span context extra
+    rows[at + protocol.draw_mesh_lane] := U32.to_f32 mesh
+    rows[at + protocol.draw_material_lane] := U32.to_f32 material
+    rows := write_matrix matrix (at + protocol.draw_transform_lane) self
+    if let $Just p = parameters:
       let lane = at + protocol.draw_parameters_lane
       rows[lane] := 4.0
       rows := @simd.store self (lane + 1) (p.x, p.y, p.z, p.w)
     if count != 0:
       rows[at + protocol.draw_extra_lane] := U32.to_f32 count
-      rows := append_extra context d self
+      rows := append_vectors context extra.start count self
     return rows
 
 // Known projections produce one fixed row at a time. Only borrowed views enter
@@ -576,7 +592,7 @@ pub const projections = {
   draw_transform: func context -> draw => draw_transform draw,
   draw_parameters: func context -> draw => draw_parameters draw,
   extra_count: checked_extra_count,
-  append_extra,
+  append_extra: project_extra,
   inset_draws: inset_draws_of,
   sprite_rect: func context -> value => sprite_rect value,
   sprite_color: func context -> value => sprite_color value,
@@ -844,7 +860,10 @@ pub func append_frame_with_streams (schema: U32)
       area_lights: frame.area_lights, pbr_decals: frame.pbr_decals,
       camera_targets: frame.camera_targets, video_streams: frame.video_streams,
     }
+    let count = frame.draws.length + draws.length
+    let bulk = count >= 32 or (count > 0 and frame.bone_matrices.length >= 32)
     let context = {
+      defer_vectors: bulk,
       view: frame.view, volumes: kept.volumes, services: service_state,
       kernel_payload, probe_values,
       vectors: frame.vectors, faces: frame.faces, inset_draws: frame.inset_draws, field_values: frame.field_values,
@@ -854,19 +873,10 @@ pub func append_frame_with_streams (schema: U32)
     lanes.require (frame.extensions.length <= protocol.max_extensions)
     for extension in frame.extensions:
       lanes.require (extension.tag <= protocol.max_extension_tag and extension.values.count <= protocol.max_extension_lanes and extension.values.start <= frame.extension_values.length and extension.values.count <= frame.extension_values.length - extension.values.start)
-    let count = frame.draws.length + draws.length
-    let bulk = count >= 32 or (count > 0 and frame.bone_matrices.length >= 32)
     for solid in frame.solids:
       lanes.require (solid.faces.start <= frame.faces.length and solid.faces.count <= frame.faces.length - solid.faces.start)
     for inset in frame.insets:
       lanes.require (inset.draws.start <= frame.inset_draws.length and inset.draws.count <= frame.inset_draws.length - inset.draws.start)
-      // Inset payloads follow main draw payloads. Leave their ordering
-      // to the generated encoder whenever an inset uses extra vectors.
-      if bulk:
-        for i in 0..inset.draws.count:
-          if frame.inset_draws[inset.draws.start + i].extra.count != 0:
-            bulk := false
-            break
     for field in frame.fields:
       lanes.require (field.values.start <= frame.field_values.length and field.values.count <= frame.field_values.length - field.values.start)
     if bulk:
@@ -890,13 +900,19 @@ pub func append_frame_with_streams (schema: U32)
       if joints > 0:
         destination := insert_bones frame.bone_matrices tail base self
       let at = base + protocol.packet_header_floats
+      // Project the fields here too, before passing them to the writer.
       for i in 0..frame.draws.length:
-        let d = frame.draws[i]
-        destination := write_mesh d at context self
+        destination := write_mesh frame.draws[i].mesh frame.draws[i].material frame.draws[i].matrix
+          frame.draws[i].parameters frame.draws[i].extra at context self
         at := self + protocol.draw_floats
       for d in draws:
-        destination := write_mesh d at context self
+        destination := write_mesh d.mesh d.material d.matrix d.parameters d.extra at context self
         at := self + protocol.draw_floats
+      // The generated writer checked inset spans and emitted the fixed
+      // records. Their vectors follow all main draws, in inset order.
+      for inset in frame.insets:
+        for d in inset_draws_of context inset:
+          destination := append_extra context d self
     else:
       destination := protocol_render.append_render_streams header collections projections context draws sounds voices self
     if frame.extensions.length > 0:

@@ -62,9 +62,10 @@ refer to the frame's vector pool. Supply empty streams for unused sections.
 
 For 32 or more main draws, or a smaller nonempty set with at least 32
 joint matrices, the adapter writes mesh rows in blocks using the generated
-protocol offsets. Parameters, extra vectors and a
-packed suffix can share this path. If an inset uses extra vectors, the
-generated encoder handles the whole packet so inset vectors stay last.
+protocol offsets. Parameters, extra vectors and a packed suffix can
+share this path. The generated writer still validates and writes fixed
+inset rows. The adapter appends their vectors in inset order after
+the main draw vectors, even when insets reuse the same draw span.
 Keep an existing contiguous draw buffer as a borrowed view. If the
 producer already emits a packed stream, pass it through directly.
 
@@ -227,6 +228,15 @@ caller-owned `own` arrays with fresh `@array.fill` buffers (or calling
 record-returning closures inside large `0 .. n` loops) can pin tens of MiB on
 the stack across nested owners and trap in `runtime.stack_slow`; populate large
 caller-owned buffers in place instead.
+
+For wide rows in borrowed arrays, compare a direct field read with
+binding the entire row first. In the Pen encoder, `let bone = bones[i]`
+followed by `bone.matrix` emitted a 76-byte stack copy, even though
+the matrix itself fits in 16 words. Reading `bones[i].matrix` and the
+three indices directly eliminated that copy. Passing draw fields
+separately also avoided copying each 100-byte draw. Check the generated
+Wasm and the replay probe's `runtime.stack.bytes` counter when changing
+these loops.
 
 For repeated hull placement, generating fresh arrays of transformed
 vertices, planes, centers and directions before packing them into the

@@ -1,5 +1,5 @@
-// Replay unstripped ABI 8 game exports using recorded Pen inputs. The two
-// allocator counters can overlap on stack spills. Do not sum them or use
+// Replay unstripped ABI 8 game exports using recorded Pen inputs. The
+// allocator counters can overlap. Do not sum them or use
 // instrumented execution for timing. No files in the game bundle are changed.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -12,7 +12,7 @@ const wasm = readFileSync(join(bundle, 'game.wasm'))
 const original = new WebAssembly.Module(wasm)
 const imports = WebAssembly.Module.imports(original)
 assert(imports.every(i => i.kind === 'function'))
-const counters = ['runtime.open_array', 'runtime.heap_alloc']
+const counters = ['runtime.open_array', 'runtime.heap_alloc', 'runtime.stack']
 
 // Keep all function indices unchanged. Add two mutable i32 globals per
 // allocator to count nonempty requests and their first argument (bytes).

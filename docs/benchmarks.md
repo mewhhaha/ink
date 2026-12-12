@@ -178,8 +178,10 @@ encoded frame, excluding the session envelope. It replays the
 recorded inputs against an instrumented in-memory copy, verifies every
 output byte, and omits the first 120 frames from the statistics. It targets
 Squid ABI 8, session protocol 2 and version 1 scene files. The temporary
-array and heap counters record nonempty requests, including reused blocks.
-A temporary array may spill to the heap, so the two totals can overlap.
+array, heap and stack counters record nonempty requests, including reused
+blocks. The counters can overlap, so read each independently. In particular,
+`runtime.stack.bytes` measures cumulative requests within a frame. Stack
+rewinds allow the next loop iteration to reuse the same space.
 Linear memory is the final Wasm buffer size. Host RSS is separate.
 
 The table reports median guest milliseconds from three Wasmtime packet
@@ -879,9 +881,10 @@ Run `pen tool ink -- bench storage-staged_host storage-packed_host pen-instances
 The reference is Ink `3e6709e` with the same packet fixture. Previously a
 single parameter or extra vector sent the entire frame through scalar
 encoding. Both contiguous rows and packed streams now write the fixed
-mesh lanes directly, validating each vector span as they go. Inset
-payloads still use the generated encoder to keep their position at the
-end of the packet.
+mesh lanes directly, validating each vector span as they go. At this
+revision, inset payloads still used the generated encoder. See
+[inset vectors and row copies](#inset-vectors-and-row-copies) for the
+subsequent change.
 
 Times below are median process CPU milliseconds per call across three
 alternating pairs on CPUs 2–3 with one Squid thread, 20 warmups and
@@ -945,8 +948,8 @@ weight and a trailing draw vector.
 
 The reference is Ink `4ac7a21` with the staged fixture. The new adapter
 uses SIMD stores for the lanes of each matrix when there are at least
-32 joints and the subsequent fixed sections are short. Large trailing
-sections and insets with extra vectors keep the generated encoder.
+32 joints and the subsequent fixed sections are short. At this revision,
+large trailing sections and insets with extra vectors kept the generated encoder.
 The following times are median process CPU milliseconds per call across
 three alternating pairs on CPUs 2–3, with one Squid thread, 20 warmups
 and nine samples per size.
@@ -1143,4 +1146,65 @@ Wchair camera_vision.sq  a1a03c3fbcf15b3d -> 736a8e38b1bd6128
 Wchair wheelchair.sq     c0921ef08bb0b044 -> 5f8355a88ed20ec4
 Wchair ragdoll.sq        ff1dc3c9c0061626 -> fd3522e329ef4388
 Wchair game.wasm         26168c80519c94a6 -> da52f147abcedfad
+```
+
+## Inset vectors and row copies
+
+In 292 of 392 Gdev packets, ten vectors on the last icon sent the whole
+frame through the generated encoder. The block writer now defers inset
+vectors until after all main draw vectors. It also reads fields directly
+from borrowed rows. This avoids copying 76 bytes per joint and 100 bytes
+per contiguous draw to the invocation stack in the measured Wasm.
+
+Run `pen tool ink -- bench icons-packet-encode crowd-packet-encode`.
+The reference was Ink `9fc7937` with the same fixtures and pinned compiler.
+Each call builds one frame and encodes it 16 times into a reused buffer.
+The table gives amortized process CPU microseconds per packet, including
+setup, across five alternating pairs on CPU 4 with one Squid thread.
+Each cell is the median of five medians after 20 warmups and nine
+samples per size.
+
+| Frame | Before (µs) | After (µs) |
+|---|---:|---:|
+| Four insets, 32 main draws | 7.69 | 6.78 |
+| Four insets, 198 main draws | 23.75 | 15.84 |
+| Four insets, 1,024 main draws | 111.31 | 65.89 |
+| 266 draws, 1 joint | 19.45 | 20.38 |
+| 266 draws, 1,100 joints | 41.44 | 34.15 |
+| 266 draws, 4,160 joints | 107.48 | 87.62 |
+
+The one-joint median rose 4.8% with overlapping run ranges. Batching
+the packet header copy gave inconsistent results and was dropped.
+Linear memory stayed at 512 KiB for icons and 1,792 KiB for the crowd.
+The middle sizes returned `[6138, 198, 4, 0, 1, 296]` and
+`[29026, 266, 1100, 16, 59, 1099.5, 6008]`. These check packet length,
+section counts, vector order or final joint data, and a sum across all
+16 encodes.
+
+Both [game replays](#game-frame-replays-12-december-2026) matched every
+input, output packet and final snapshot byte for byte. After 120 warmup
+frames the median cumulative stack bytes requested per frame fell from
+453,024 to 342,928 in Wchair and 764,716 to 723,840 in Gdev. This measures
+traffic through `runtime.stack`. Peak stack usage was not measured.
+Median heap and temporary array requests were unchanged. Linear memory
+remained at 3,072 KiB and 3,392 KiB respectively.
+
+Across six alternating pairs on CPUs 2–5, median whole-replay process
+CPU time including startup and file writes was essentially flat for
+Wchair (0.546 to 0.547 s) and fell slightly for Gdev (0.174 to 0.170 s).
+The first Wchair baseline took 4.831 s and is included. Median warmed
+guest frame times were 0.625 to 0.635 ms and 0.265 to 0.250 ms respectively.
+Shared machine load limits the precision of small timing differences.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                 5a53384750b5e014
+nativeRunner             a65bc66d3f407ffd
+lib/pen/host.sq          759aeae58c454e77 -> 7bbd89fee68e99c4
+tests/pen-instances.sq   f8fa06438cee56c9
+pen-instances.wasm       42aab837fd2df7d0 -> 6d7d6b1a3dc7d61d
+tools/profile-frames.mjs b9407a7d3cd3b7d2
+Wchair game.wasm         7e5ed83c9cf2c0a2 -> 2aefefb6ad58274b
+Gdev game.wasm           21e6356651bd7714 -> 658368c9973a852e
 ```

@@ -467,6 +467,13 @@ test "packed frame rows retain complete packet order and trailing vectors":
   use test.holds "same packet" same
   return ()
 
+func icon (index: U32): render.Inset =>
+  return $render.Inset {
+    x: from index, y: 0.0, width: 16.0, height: 16.0, pixel_size: 2.0, after_sprites: 0,
+    view: math.Mat4.identity, projection: math.Mat4.identity, light: render.studio,
+    draws: $render.Span { start: index, count: 1 },
+  }
+
 // A small packet runs the generated encoder. Repeating its draw section
 // as a packed suffix crosses the block threshold and moves the header.
 func mixed_packet (repeat: Bool) =>
@@ -483,6 +490,13 @@ func mixed_packet (repeat: Bool) =>
       access.frame.draws := self.push d
       if repeat:
         suffix := self.push d
+    // Inset order deliberately differs from the backing draw order.
+    for i in 0..2:
+      let d = draw (100 + i)
+      d.extra := $render.Span { start: i, count: 1 }
+      access.frame.inset_draws := self.push d
+    access.frame.insets := self.push (icon 1)
+    access.frame.insets := self.push (icon 0)
     let empty: #[F32] = #[]
     let services = &access.service_output[..]
     output := self.push 123.0
@@ -496,14 +510,16 @@ test "mixed rows preserve header offsets, optional parameters and clamped payloa
   let start = 1 + protocol.packet_header_floats
   let rows = 17 * protocol.draw_floats
   let tail = 4 * (protocol.max_draw_extra + 2)
+  let inset_start = small.length - 8
   let header = array.slice 0 start small
   header[1 + protocol.header_draw_count_lane] := 34.0
   let expected = header
   for 0..2:
     expected := self.extend_view (&small[start..start + rows])
-  expected := self.extend_view (&small[start + rows..small.length - tail])
+  expected := self.extend_view (&small[start + rows..inset_start - tail])
   for 0..2:
-    expected := self.extend_view (&small[small.length - tail..small.length])
+    expected := self.extend_view (&small[inset_start - tail..inset_start])
+  expected := self.extend_view (&small[inset_start..small.length])
   use test.near_array "complete prefixed packet" 0.0 expected large
   return ()
 
@@ -686,3 +702,51 @@ test "bad joint maps do not append a partial skin or erase existing palettes":
   use test.eq "length mismatch" false ok
   use test.eq "prior draw only" #[7] #[bone.draw | bone <- frame.bone_matrices]
   return ()
+
+// Reuse one populated frame so the timing is dominated by packet writes.
+// The middle workload matches Wchair's median draw, vector and joint counts.
+io encode_crowd (size: U32) =>
+  return owners.with_output (func (own access) -> (own state) -> requests -> (own output) =>
+    for i in 0..368:
+      access.frame.vectors := self.push (math.vec4 (from i) 1.0 2.0 3.0)
+    for i in 0..266:
+      let d = draw i
+      if i % 2 == 0:
+        d.parameters := $Just (math.vec4 (from i) 0.125 (-3.0) 10.0)
+      d.extra := $render.Span { start: i + min i 102, count: if i < 102 then 2 else 1 }
+      access.frame.draws := self.push d
+    for i in 0..size:
+      let m = math.Mat4.identity
+      m.wx := from i + 0.5
+      access.frame.bone_matrices := self.push (render.bone_matrix (i / 65) (i % 65) m)
+    access.frame.morph_weights := self.push (render.morph_weight 0 1 0.75)
+    let sum = 0.0
+    for frame in 0..16:
+      output := owners.encode (frame + 1) kept false access state requests self
+      sum := self + output[1] + output[output.length - 4]
+    let last = output.length - 368 * 4 - protocol.morph_weight_floats - protocol.bone_matrix_floats
+    return #[from output.length, output[protocol.header_draw_count_lane], output[protocol.header_bone_matrix_count_lane],
+      output[last + protocol.bone_matrix_draw_lane], output[last + protocol.bone_matrix_joint_lane],
+      output[last + protocol.bone_matrix_matrix_lane + 12], sum])
+
+// Four inset icons, with ten vectors on the last icon as in Gdev.
+io encode_icons (size: U32) =>
+  return owners.with_output (func (own access) -> (own state) -> requests -> (own output) =>
+    for i in 0..11:
+      access.frame.vectors := self.push (math.vec4 (from i) 1.0 2.0 3.0)
+    for i in 0..size:
+      let d = draw i
+      d.extra := $render.Span { start: 0, count: 1 }
+      access.frame.draws := self.push d
+    for i in 0..4:
+      let d = draw i
+      if i == 3:
+        d.extra := $render.Span { start: 1, count: 10 }
+      access.frame.inset_draws := self.push d
+      access.frame.insets := self.push (icon i)
+    let sum = 0.0
+    for frame in 0..16:
+      output := owners.encode (frame + 1) kept false access state requests self
+      sum := self + output[1] + output[output.length - 4]
+    return #[from output.length, output[protocol.header_draw_count_lane], output[protocol.header_inset_draw_count_lane],
+      output[output.length - 44], output[output.length - 40], sum])
