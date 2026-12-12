@@ -550,7 +550,9 @@ func insert_node_at (node: scene_graph.Node)
   -> (index: U32)
   -> (nodes: own #[scene_graph.Node]): #[scene_graph.Node] =>
     let len = nodes.length
-    let at = min index len
+    if index >= len:
+      return nodes.push node
+    let at = index
     nodes := self.push node
     for step in 0..len - at:
       let i = len - step
@@ -600,36 +602,101 @@ pub func apply_command (cmd: Command)
     nodes[idx] := node
     return nodes
 
-func trim_history_limit (history: own History) -> (incoming: U32): History =>
-  let max_evictions = history.commands.length
-  for _ in 0..max_evictions:
-    let len = history.commands.length
-    if len == 0 or len + incoming <= history.limit:
-      break
-    let drop_group = history.commands[0].group
-    let drop_count: U32 = 0
-    for idx in 0..len:
-      if history.commands[idx].group != drop_group:
+// Deleting a subtree records its original indices in descending order.
+// Compact survivors forward on delete and expand backward on undo. Each
+// survivor moves at most once, even when two branches interleave.
+func apply_group (entries: &[HistoryEntry])
+  -> (forward: Bool)
+  -> (nodes: own #[scene_graph.Node]): #[scene_graph.Node] =>
+    let count = entries.length
+    let size = if forward then nodes.length else nodes.length + count
+    let lowest = size
+    let bulk = count > 1
+    for i in 0..count:
+      let $DeleteNode { index } = entries[i].command else:
+        bulk := false
         break
-      drop_count := self + 1
-    for i in drop_count..len:
-      history.commands[i - drop_count] := history.commands[i]
-    history.commands := self.truncate (len - drop_count)
+      if index >= lowest:
+        bulk := false
+        break
+      lowest := index
+    if not bulk:
+      for i in 0..count:
+        let at = if forward then i else count - 1 - i
+        nodes := apply_command entries[at].command forward self
+      return nodes
+    // The mapping only covers the suffix affected by the first deletion.
+    let remap = Array.create (size - lowest) 0
+    let removed = 0
+    for i in lowest..size:
+      let gone = false
+      if removed < count:
+        if let $DeleteNode { index } = entries[count - 1 - removed].command:
+          gone := index == i
+      if forward:
+        remap[i - lowest] := i - removed
+        if not gone:
+          let n = nodes[i]
+          if n.parent >= lowest and n.parent != scene_graph.no_parent:
+            n.parent := if n.parent < i then remap[n.parent - lowest] else n.parent - removed
+          nodes[i - removed] := n
+      else if not gone:
+        remap[i - removed - lowest] := i
+      if gone:
+        removed := self + 1
+    if forward:
+      return nodes.truncate (size - count)
+    nodes := self.reserve count
+    for i in 0..count:
+      if let $DeleteNode { node } = entries[i].command:
+        nodes := self.push node
+    let pending = count
+    for step in 0..size - lowest:
+      let i = size - step - 1
+      if let $DeleteNode { node, index } = entries[count - pending].command:
+        if index == i:
+          nodes[i] := node
+          pending := self - 1
+          continue
+      let n = nodes[i - pending]
+      if n.parent >= lowest and n.parent != scene_graph.no_parent:
+        n.parent := if n.parent < i - pending then remap[n.parent - lowest] else n.parent + pending
+      nodes[i] := n
+    return nodes
+
+// Discard the redo suffix and evict complete groups with a single shift.
+// The newest group stays atomic even if it exceeds the history limit.
+func begin_group (incoming: U32) -> (history: own History): History =>
+  let len = history.cursor
+  let keep = history.limit - min incoming history.limit
+  let drop = len - min len keep
+  if drop > 0:
+    for i in drop..len:
+      if history.commands[i].group != history.commands[i - 1].group:
+        break
+      drop := self + 1
+    for i in drop..len:
+      history.commands[i - drop] := history.commands[i]
+  history.cursor := len - drop
+  history.commands := self.truncate history.cursor
+  history.commands := self.reserve incoming
   return history
+
+func finish_group (history: own History)
+  -> (nodes: own #[scene_graph.Node]): (History, #[scene_graph.Node]) =>
+    let start = history.cursor
+    history.cursor := history.commands.length
+    history.next_group := self + 1
+    nodes := apply_group (&history.commands[start..history.cursor]) true self
+    return (history, nodes)
 
 // Commits a single command onto the bounded undo/redo stack and applies it to `nodes`.
 pub func commit_command (cmd: Command)
   -> (history: own History)
   -> (nodes: own #[scene_graph.Node]): (History, #[scene_graph.Node]) =>
-    nodes := apply_command cmd true self
-    if history.cursor < history.commands.length:
-      history.commands := self.truncate history.cursor
-    history := trim_history_limit self 1
-    let group = history.next_group
-    history.next_group := group + 1
-    history.commands := self.push ($HistoryEntry { group, command: cmd })
-    history.cursor := history.commands.length
-    return (history, nodes)
+    history := begin_group 1 self
+    history.commands := self.push ($HistoryEntry { group: history.next_group, command: cmd })
+    return finish_group history nodes
 
 // Commits a slice of commands as one atomic undo/redo step.
 pub func commit_batch (cmds: &[Command])
@@ -637,17 +704,10 @@ pub func commit_batch (cmds: &[Command])
   -> (nodes: own #[scene_graph.Node]): (History, #[scene_graph.Node]) =>
     if cmds.length == 0:
       return (history, nodes)
-    if history.cursor < history.commands.length:
-      history.commands := self.truncate history.cursor
-    history := trim_history_limit self cmds.length
-    let group = history.next_group
-    history.next_group := group + 1
+    history := begin_group cmds.length self
     for i in 0..cmds.length:
-      let cmd = cmds[i]
-      nodes := apply_command cmd true self
-      history.commands := self.push ($HistoryEntry { group, command: cmd })
-    history.cursor := history.commands.length
-    return (history, nodes)
+      history.commands := self.push ($HistoryEntry { group: history.next_group, command: cmds[i] })
+    return finish_group history nodes
 
 // Spawns a single node at the end of `nodes` (preserving topological order) with full undo/redo.
 // Rejects duplicate IDs or out-of-range parents without mutating `nodes` or `history`.
@@ -690,20 +750,17 @@ pub func duplicate_node (target_id: U32)
     if not (math.finite3 (nodes[root_idx].local.position + offset)):
       return ($Nothing, history, nodes)
     // Collect subtree indices in O(n) using a descendant membership mask.
-    let in_sub = Array.create count false
-    let sub_pos = Array.create count 0
+    let sub_pos = Array.create count scene_graph.no_parent
     let sub_indices: #[U32] = #[root_idx]
-    in_sub[root_idx] := true
     sub_pos[root_idx] := 0
     for i in root_idx + 1..count:
       let p = nodes[i].parent
-      if p < i and in_sub[p]:
-        in_sub[i] := true
+      if p < i and sub_pos[p] != scene_graph.no_parent:
         sub_pos[i] := sub_indices.length
         sub_indices := self.push i
     let $Just next_id = allocate_id_range (&nodes[0..count]) sub_indices.length else:
       return ($Nothing, history, nodes)
-    let cmds: #[Command] = #[]
+    history := begin_group sub_indices.length self
     for k in 0..sub_indices.length:
       let src_idx = sub_indices[k]
       let src = nodes[src_idx]
@@ -720,8 +777,9 @@ pub func duplicate_node (target_id: U32)
         material: src.material,
         tag: src.tag,
       }
-      cmds := self.push ($SpawnNode { node: clone, index: count + k })
-    let (next_hist, next_nodes) = commit_batch (&cmds[0..cmds.length]) history nodes
+      let command = $SpawnNode { node: clone, index: count + k }
+      history.commands := self.push ($HistoryEntry { group: history.next_group, command })
+    let (next_hist, next_nodes) = finish_group history nodes
     return ($Just next_id, next_hist, next_nodes)
 
 // Deletes `target_id` and all of its descendants as one atomic undo/redo step,
@@ -742,12 +800,13 @@ pub func delete_node (target_id: U32)
         sub_indices := self.push i
     // Emit deletions in strictly descending original index order so every removed node
     // is a leaf at the instant of removal and undo re-inserts in ascending index order.
-    let cmds: #[Command] = #[]
+    history := begin_group sub_indices.length self
     let sub_len = sub_indices.length
     for step in 0..sub_len:
       let idx = sub_indices[sub_len - 1 - step]
-      cmds := self.push ($DeleteNode { node: nodes[idx], index: idx })
-    let (next_hist, next_nodes) = commit_batch (&cmds[0..cmds.length]) history nodes
+      let command = $DeleteNode { node: nodes[idx], index: idx }
+      history.commands := self.push ($HistoryEntry { group: history.next_group, command })
+    let (next_hist, next_nodes) = finish_group history nodes
     return (true, next_hist, next_nodes)
 
 // Instantiates a hierarchical prefab template with sparse overrides into `nodes` as one
@@ -766,7 +825,7 @@ pub func spawn_prefab (template: &[scene_graph.Node])
     let raw = scene_graph.instantiate_prefab base_id template root_pose overrides
     if raw.length == 0 or raw.length > needed:
       return ($Nothing, history, nodes)
-    let cmds: #[Command] = #[]
+    history := begin_group raw.length self
     for i in 0..raw.length:
       let n = raw[i]
       let parent = if n.parent == scene_graph.no_parent
@@ -781,8 +840,9 @@ pub func spawn_prefab (template: &[scene_graph.Node])
         material: n.material,
         tag: n.tag,
       }
-      cmds := self.push ($SpawnNode { node: placed, index: count + i })
-    let (next_hist, next_nodes) = commit_batch (&cmds[0..cmds.length]) history nodes
+      let command = $SpawnNode { node: placed, index: count + i }
+      history.commands := self.push ($HistoryEntry { group: history.next_group, command })
+    let (next_hist, next_nodes) = finish_group history nodes
     return ($Just base_id, next_hist, next_nodes)
 
 pub func undo (history: own History)
@@ -794,10 +854,8 @@ pub func undo (history: own History)
     for _ in 0..steps:
       if history.cursor == 0 or history.commands[history.cursor - 1].group != group:
         break
-      let idx = history.cursor - 1
-      let cmd = history.commands[idx].command
-      nodes := apply_command cmd false self
-      history.cursor := idx
+      history.cursor := self - 1
+    nodes := apply_group (&history.commands[history.cursor..steps]) false self
     return (true, history, nodes)
 
 pub func redo (history: own History)
@@ -805,13 +863,13 @@ pub func redo (history: own History)
     if history.cursor >= history.commands.length:
       return (false, history, nodes)
     let group = history.commands[history.cursor].group
-    let steps = history.commands.length - history.cursor
+    let start = history.cursor
+    let steps = history.commands.length - start
     for _ in 0..steps:
       if history.cursor >= history.commands.length or history.commands[history.cursor].group != group:
         break
-      let cmd = history.commands[history.cursor].command
-      nodes := apply_command cmd true self
       history.cursor := self + 1
+    nodes := apply_group (&history.commands[start..history.cursor]) true self
     return (true, history, nodes)
 
 func push_u32_halves (value: U32) -> (out: own #[F32]): #[F32] =>

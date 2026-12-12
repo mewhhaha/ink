@@ -1438,6 +1438,23 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             };
             assert_eq!(v, [s, 496.0 + 32.0 * 7.0, visited]);
         }
+        "scene_prefab" => {
+            assert_eq!(v.len(), size + 1);
+            for (i, &value) in v[1..].iter().enumerate() {
+                let fields = if i % 4 == 0 { 48 + (i + 1) * 64 } else { 16 };
+                assert_eq!(value, (fields + 2 + i % 8) as f64);
+            }
+        }
+        "scene_subtree" => {
+            let mut expected = Vec::with_capacity(size * 2);
+            for step in [2, 1, 2] {
+                for (i, id) in ((step - 1)..size).step_by(step).enumerate() {
+                    let parent = if step == 2 { i } else { i.saturating_sub(1) };
+                    expected.push((id * size + parent) as f64);
+                }
+            }
+            assert_eq!(&v[1..], expected);
+        }
         "scene_graph_batch" => {
             assert_eq!(v.len(), 4);
             assert_eq!(v[0], s);

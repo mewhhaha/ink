@@ -8,7 +8,9 @@
 
 import { Vec3 } from "std/vector"
 import * as changes from "./changes"
+import * as hash from "./hash"
 import * as math from "./math"
+import * as sort from "./sort"
 import * as transform from "./transform"
 
 pub const no_parent: U32 = 4294967295
@@ -73,8 +75,18 @@ pub func instantiate_prefab (root_id: U32)
   -> (template: &[Node])
   -> (root_pose: transform.Pose3)
   -> (overrides: &[PrefabOverride]): #[Node] =>
-    let out: #[Node] = #[]
     let count = template.length
+    let out: #[Node] = Array.with_capacity (count + 1)
+    // Chain matching overrides in source order. A later override wins
+    // only for the fields named in its flags.
+    let buckets = if count > 4 and overrides.length > 4 then overrides.length else 0
+    let first = Array.create buckets no_parent
+    let next = Array.create buckets no_parent
+    for step in 0..buckets:
+      let j = buckets - step - 1
+      let bucket = hash.u32 overrides[j].target_id % buckets
+      next[j] := first[bucket]
+      first[bucket] := j
     out := self.push ($Node { id: root_id, parent: no_parent, local: root_pose, visible: true, mesh: no_mesh, material: 0, tag: 0 })
     for i in 0..count:
       let n = template[i]
@@ -84,9 +96,15 @@ pub func instantiate_prefab (root_id: U32)
       let vis = n.visible
       let mat = n.material
       let tg = n.tag
-      for j in 0..overrides.length:
-        let ov = overrides[j]
-        if ov.target_id == n.id:
+      let j = if buckets == 0 then 0 else first[hash.u32 n.id % buckets]
+      for _ in 0..overrides.length:
+        if j >= overrides.length:
+          break
+        let target = overrides[j].target_id
+        let index = j
+        j := if buckets == 0 then j + 1 else next[j]
+        if target == n.id:
+          let ov = overrides[index]
           if (ov.flags & ov_position) != 0:
             pos := ov.position
           if (ov.flags & ov_rotation) != 0:
@@ -112,13 +130,21 @@ pub func instantiate_prefab (root_id: U32)
 // for every child) and contain no duplicate node IDs.
 pub func valid_topology (nodes: &[Node]): Bool =>
   let count = nodes.length
+  let ordered = true
   for i in 0..count:
-    let n = nodes[i]
-    if n.parent != no_parent and n.parent >= i:
+    if nodes[i].parent != no_parent and nodes[i].parent >= i:
       return false
-    for j in 0..i:
-      if nodes[j].id == n.id:
+    if i > 0 and nodes[i - 1].id >= nodes[i].id:
+      if nodes[i - 1].id == nodes[i].id:
         return false
+      ordered := false
+  if ordered:
+    return true
+  let ids = @array.generate count (func i => nodes[i].id)
+  let order = sort.order_u32 ids
+  for i in 1..count:
+    if ids[order[i - 1]] == ids[order[i]]:
+      return false
   return true
 
 @[inline]

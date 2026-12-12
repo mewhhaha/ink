@@ -713,3 +713,48 @@ Before      2274278b61b4f72fe8520bf2ac94c741ed73b2baf504de213aa67d3c5952fa4e
 After       8326b61f4953626298cde74713a7dcfeb89f2017ad51ef295ef9795eeb576040
 Diagnostic  f9c21896ce8a80c5db25e806bd2825b2b3c5c31df38ee4e6b833dd6581e5d5d4
 ```
+
+## Prefabs and editor history
+
+Run `pen tool ink -- bench scene_prefab scene_subtree`. The reference
+uses Ink `7bec638` with the same new fixtures, workload definitions and
+numerical checks. Both runs used the same Squid compiler and Pen/Wasmtime
+development engine on CPUs 2 and 3, with one Squid thread. The native
+runner was built separately in each checkout. Each cell gives median
+process CPU time in milliseconds over nine samples after 20 warmups.
+
+| Operation | Nodes | Before | After |
+| --- | ---: | ---: | ---: |
+| Instantiate and resolve | 16 | 0.00763 | 0.00518 |
+| | 256 | 0.23543 | 0.04642 |
+| | 2,048 | 9.50225 | 0.42126 |
+| Delete, undo and redo | 16 | 0.00601 | 0.00399 |
+| | 256 | 0.23114 | 0.04298 |
+| | 2,048 | 11.91230 | 0.36686 |
+
+The prefab uses descending IDs starting at U32 max. Two overrides target
+each fourth node. Indexing the overrides preserves source order for each
+field. Validation checks increasing IDs in one pass and uses radix sorting
+for unordered IDs. The fixture checks world position, material and tag at
+every node. Final Wasm memory fell from 1,088 to 896 KiB.
+
+The editor removes one of two interleaved chains. It compacts the affected
+suffix once and expands it backward on undo, using one temporary U32 per
+suffix position. History still holds individual commands. The fixture
+checks every surviving ID and parent after each operation. Final Wasm
+memory fell from 640 to 448 KiB. Neither workload grew memory on replay.
+Both produced identical numerical results at all three sizes. These
+measurements include fixture construction and result collection.
+
+SHA-256 witnesses for the paired runs follow.
+
+```text
+Compiler   2866a8cad2a58535c27b097eaec892180d3058b118425e3e0ba6ecf73c8e4909
+Fixture    81faa0dc704ace0e7f7f9b4da578d4d3eac3a6361cab6130753f520ee032871c
+Wasm old   6817146a409e2bfcd7d72d495ab402cc8f3a14f100d84833005db9e39af79ca3
+Wasm new   18587756b3b08dbb154265c5f32f2a73316280b4f711b175fca68a622258eeca
+Graph old  f57ade9cccb5e8f74ad8a507187c2f968642de511fd8293c929531a998e7a57c
+Graph new  05b42d12484eea5a3ddb6210d7fed6818c93dd0d0bf12feac457c5bece639572
+Editor old 8794d1a942844bc2ab409043be338eb6a05a272cf529ac0ba5cd016244e0096e
+Editor new 8a318810cc6ed60e8a5e60ce0e7ddbadc74ae9a69770ed1f0d1a2cc4a7f20596
+```
