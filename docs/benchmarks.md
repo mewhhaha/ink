@@ -253,6 +253,66 @@ SHA-256 witnesses for the two pairs follow in baseline and final order.
 Snapshot 4a7947f2be22e8350d6009f7f6a0cc8b26b1cd0afbddb318a8da3be5ad886cac
 ```
 
+### Retained scenery and GPU pass timings
+
+A later Wchair build used `instances.static_block` for the arches, pipes,
+chains and visible grates. The block rebuilt on frames 0, 616, 665 and
+712 (zero-based). The immediate prefix changed length 54 times. Pen
+`b390f7e` keeps GPU slots relative to the block, so moving it does not
+invalidate the layout. Smaller batches can also take immediate draws.
+
+On the movement script above, Pen's decoder and retained scene resolver
+reconstructed identical states and complete render frames for all 762
+inputs. The final native snapshots matched. After warmup, median packet
+size fell from 158,592 to 135,264 bytes and p95 from 163,048 to 139,908.
+Rebuilds send the whole group with IDs and order, raising the maximum
+from 163,844 to 164,976. Total bytes fell from 118,172,048 to 100,497,392.
+
+Use `PEN_GPU_TIMES=1` with the headless command above for GPU pass times.
+Draw counts are current. GPU samples arrive asynchronously and can repeat.
+The GPU total spans the first to last timestamp. For wall-clock timing
+leave GPU timestamps off because they can reduce overlap between passes.
+
+The scene pass was the largest cost. The shaders now compute the wrapped
+low and high probe coordinates once per axis and select between them for
+each of the eight corners. This preserves edge clamping and negative
+scroll offsets. A check of 2,212,722 axis lookups matched the old formula.
+
+Using Pen `b390f7e` on an RTX 4080 SUPER, three pairs of headless
+1280×720 replays reversed order on the second pair. Numbers below are
+medians of run medians after 120 warmup frames. The movement script plus
+a final screenshot and quit produced 764 rendered frames per run.
+
+| Measure | Immediate draws and original shader | Retained block and shared probe indices |
+| --- | ---: | ---: |
+| Scene pass, ms | 2.958 | 2.383 |
+| GPU total, ms | 5.342 | 4.626 |
+| Instance upload calls | 10 | 7 |
+| Instance upload bytes | 10,320 | 10,800 |
+| Draw calls | 136 | 138 |
+
+The retained block changes where batches split. Fixed GPU slots cut the
+number of writes at the cost of slightly larger transfers and two extra
+draws. The main GPU gain came from probe indexing. In a separate test of
+the shader alone on an earlier scene, scene time fell from 2.76 ms to
+2.03–2.08 ms. Skipping lighting at zero visibility did not consistently
+help and was dropped.
+
+With GPU timestamps off, per-run median frame times were 8.19, 9.68 and
+7.49 ms before and 5.78, 5.65 and 8.54 ms after. Background work varied
+and one pair regressed. The GPU timings and byte counts were more stable
+than wall-clock times.
+Final captures differed by about 0.4 levels per RGB channel out of 255
+on both repeated captures and paired comparisons.
+
+SHA-256 witnesses for the paired game exports and common snapshot follow.
+
+```text
+Before   8e7dfe85a18094728a26746542673abf77558e4a321a61876196ddb4ce0ab8af
+After    63b064eaf44437dbfde6c9f05972264da0999202a99a71a17b0d758417b58674
+Snapshot 106d85c27e08b7b284aeb6ba148da898195cec24501f05e6a099b705b00d9c05
+```
+
 ### Query and worker measurements
 
 Run `pen tool ink -- bench incremental-query_ incremental-group_hashes incremental-record_hashes`.
