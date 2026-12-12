@@ -750,6 +750,29 @@ codec policy to hide an emission failure. See [state](state.md).
 
 ## Geometry, terrain and physics
 
+For many 2D sight rays from one origin, import `ink/spatial/rays`.
+Prepare each axis-aligned box with `rays.bounds origin low high` and
+each direction with `rays.ray direction`. For a nonnegative reach,
+`rays.clip ray box reach` returns a hit flag and the entry parameter.
+A hit at zero means the origin is in or on the box. Keep testing any
+more precise geometry inside it.
+
+For a convex polygon, save `first = edges.length` before calling
+`edges := rays.append_convex origin count vertex self` on a named
+`#[rays.Edge]` buffer. The callback supplies counterclockwise vertices
+once in index order. Omit the repeated closing vertex. Save the new
+length as `end`. After building the buffer, use
+`rays.entry direction (&edges[first..end]) reach` for each candidate.
+This returns the first positive entry or the supplied reach for a miss
+or a polygon containing the origin. Use the same coordinates for the
+origin, polygon and direction. Rebuild when the origin or geometry moves.
+
+Inputs should be finite. Use unit directions for distances in world
+units. The parallel threshold is 0.00001 on box direction components
+and on direction dot unnormalized edge normal for polygons. This is
+intended for game-scale visibility. Very short edges can fall below
+the threshold even for a perpendicular ray.
+
 Terrain borrows a named sample owner. Make takes origin, square size, cells,
 grid and procedural parameters. Samples are (cells+1)^2 in row-major -Z/-X
 order; scale authored heights first. Missing samples contribute zero. Height

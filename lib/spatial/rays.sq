@@ -1,0 +1,86 @@
+//! Two-dimensional entry distances for many rays from a shared origin.
+//! Prepare bounds and convex edges once per origin. Directions and reach
+//! stay in the caller's coordinate system.
+//!
+//! Key items: [`bounds`], [`ray`], [`clip`], [`append_convex`], [`entry`].
+
+import { Vec2 } from "std/vector"
+
+pub type Bounds = { x0: F32, x1: F32, y0: F32, y1: F32 }
+pub type Ray = { inverse_x: F32, inverse_y: F32 }
+pub type Edge = { nx: F32, ny: F32, gap: F32 }
+
+pub func bounds (origin: Vec2) -> (low: Vec2) -> (high: Vec2): Bounds =>
+  return { x0: low.x - origin.x, x1: high.x - origin.x, y0: low.y - origin.y, y1: high.y - origin.y }
+
+// Zero marks a parallel axis. Avoid multiplying a boundary zero by infinity.
+pub func ray (direction: Vec2): Ray =>
+  return {
+    inverse_x: if abs direction.x < 0.00001 then 0.0 else 1.0 / direction.x,
+    inverse_y: if abs direction.y < 0.00001 then 0.0 else 1.0 / direction.y,
+  }
+
+// A hit at zero is useful for broad phase. The origin may still be outside
+// a more precise convex shape enclosed by the box.
+pub func clip (r: Ray) -> (box: Bounds) -> (reach: F32): (Bool, F32) =>
+  let near = 0.0
+  let far = reach
+  if r.inverse_x == 0.0:
+    if box.x0 > 0.0 or box.x1 < 0.0:
+      return (false, reach)
+  else:
+    let a = box.x0 * r.inverse_x
+    let b = box.x1 * r.inverse_x
+    near := max near (min a b)
+    far := min far (max a b)
+    if far < near:
+      return (false, reach)
+  if r.inverse_y == 0.0:
+    if box.y0 > 0.0 or box.y1 < 0.0:
+      return (false, reach)
+  else:
+    let a = box.y0 * r.inverse_y
+    let b = box.y1 * r.inverse_y
+    near := max near (min a b)
+    far := min far (max a b)
+    if far < near:
+      return (false, reach)
+  return (true, near)
+
+// Read each counterclockwise vertex once, in order, and append the closing
+// edge last. Save the original length to borrow just this polygon later.
+pub func append_convex (origin: Vec2) -> (count: U32) -> (vertex: U32 -> Vec2)
+  -> (edges: own #[Edge]): #[Edge] =>
+    if count == 0:
+      return edges
+    edges := self.reserve count
+    let first = vertex 0
+    let a = first
+    for i in 0..count:
+      let b = if i + 1 == count then first else vertex (i + 1)
+      let nx = b.y - a.y
+      let ny = F32.neg (b.x - a.x)
+      let gap = nx * (a.x - origin.x) + ny * (a.y - origin.y)
+      edges := self.push { nx, ny, gap }
+      a := b
+    return edges
+
+// Return the first strictly positive entry. A miss or an origin on or
+// inside the polygon leaves the current distance unchanged.
+pub func entry (direction: Vec2) -> (edges: &[Edge]) -> (reach: F32): F32 =>
+  let near = 0.0
+  let far = reach
+  for e in edges:
+    let speed = e.nx * direction.x + e.ny * direction.y
+    // Outside this half-plane, only an inward crossing can enter it.
+    // Inside it, only an outward crossing can shorten the interval.
+    if e.gap < 0.0:
+      if speed > -0.00001:
+        return reach
+      near := max near (e.gap / speed)
+    else:
+      if speed >= 0.00001:
+        far := min far (e.gap / speed)
+    if near > far:
+      return reach
+  return if near > 0.0 then near else reach

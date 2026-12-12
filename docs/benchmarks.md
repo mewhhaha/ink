@@ -1089,3 +1089,58 @@ geometry.wasm            3638c1885f13a0b4 -> 7526a3b74208799a
 Wchair game.wasm         d8900c7e7b5dcacf -> 7e521d9b3771f24b
 Gdev game.wasm           97eb885bc024c34a
 ```
+
+## Sight rays from a shared origin
+
+Run `pen tool ink -- bench ray-fan-`. Both workloads cast a fan at
+a hexagonal column. Each ray gets the same box test. The direct loop
+reads constant vertices and computes each edge as needed. The prepared
+loop includes building a six-edge buffer once per fan. Rust checks every
+returned parameter against the analytic entry at `x = 1 + abs(y)` up
+to the corners at (2, ±1). Rays outside that span return 8.
+
+Median process CPU microseconds per fan across five runs on CPUs 2–3,
+one Squid thread, 20 warmups and nine samples per size follow. Both
+workloads committed 64 KiB.
+
+| Rays | Direct | Prepared |
+| ---: | ---: | ---: |
+| 16 | 3.19 | 3.29 |
+| 256 | 12.00 | 11.18 |
+| 1,024 | 38.76 | 33.22 |
+
+Preparation alone was slower for constant vertices. Using the signed
+gap to skip divisions for edges that cannot change the entry or exit
+made the larger fans faster. The 16-ray runs overlapped.
+
+The [Wchair replay](#game-frame-replays-12-december-2026) now prepares
+each nearby blocker once for 1,024 directions and shares intersections
+between two height layers. It also sizes the contact bounds array once
+per simulation step and overwrites it on each pass. Six runs per variant
+on CPUs 2–5 covered every order of baseline, prepared and prepared with
+a precomputed direction table. The game sources were held fixed for the
+comparison. Median CPU seconds for the whole replay were 0.683, 0.608
+and 0.620 respectively. The table added 7,130 Wasm bytes and was
+discarded. Median guest frame time after 120 warmups fell from 0.830 to
+0.740 ms. Shared machine load made elapsed times variable.
+
+Median heap requests fell from 159 to 148 per frame and requested bytes
+from 30,608 to 26,120. Temporary array requests rose by 528 bytes, from
+18,108 to 18,636. Linear memory stayed at 3,072 KiB. All 762 inputs,
+packets and the final snapshot matched. A second comparison on the live
+checkout after independent audio edits also matched byte for byte.
+
+Measured SHA-256 prefixes follow. The library source gained comments
+between the Wchair and fixture runs.
+
+```text
+compiler                 ccf4904ea734271e
+nativeRunner             268b9a8f1ec20569
+lib/spatial/rays.sq      2c9643f0a0f91f18 -> 83c634a259fd063f
+tests/perf/ray_fan.sq    c11fb5d5354b4a7a
+ray_fan.wasm             fa6b595142989029
+Wchair camera_vision.sq  a1a03c3fbcf15b3d -> 736a8e38b1bd6128
+Wchair wheelchair.sq     c0921ef08bb0b044 -> 5f8355a88ed20ec4
+Wchair ragdoll.sq        ff1dc3c9c0061626 -> fd3522e329ef4388
+Wchair game.wasm         26168c80519c94a6 -> da52f147abcedfad
+```

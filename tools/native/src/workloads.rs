@@ -363,6 +363,16 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/ray_fan.sq" => {
+            assert_eq!(v.len(), size);
+            // The two near faces are x = 1 + |y|, ending at (2, ±1).
+            for (i, &t) in v.iter().enumerate() {
+                let slope = (i as f64 * 4. / s - 2.).abs();
+                let expected = if slope <= 0.5 { 1. / (1. - slope) } else { 8. };
+                near(t, expected, 0.000001);
+            }
+            return;
+        }
         "../tests/perf/geometry.sq" => {
             assert_eq!(entry, "place_hulls");
             // Cycling the scaled half-extents (2,6,12) gives (12,2,6).
