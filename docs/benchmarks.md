@@ -933,3 +933,62 @@ pen-instances.wasm       df64a3164d15ca75 -> 7c5a9fbe8175cc3d
 Gdev game.wasm           558e73778822fe7f -> e14ffd9c5ec2ad1d
 Wchair game.wasm         e94340920b759b74 -> eea22ac6ec703d57
 ```
+
+## Joint palettes and packet encoding
+
+Run `pen tool ink -- bench skin-packet-`. Each rig has 65 joints in
+reverse node order. The staged workload computes an intermediate palette
+and appends it to the frame. The direct workload uses
+`render.push_skin_pose` to append the same matrices in one pass after
+mapping validation. Both encode the whole packet, including a morph
+weight and a trailing draw vector.
+
+The reference is Ink `4ac7a21` with the staged fixture. The new adapter
+uses SIMD stores for the lanes of each matrix when there are at least
+32 joints and the subsequent fixed sections are short. Large trailing
+sections and insets with extra vectors keep the generated encoder.
+The following times are median process CPU milliseconds per call across
+three alternating pairs on CPUs 2–3, with one Squid thread, 20 warmups
+and nine samples per size.
+
+| Rigs | Joints | Before | Staged | Direct |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 65 | 0.027 | 0.025 | 0.016 |
+| 16 | 1,040 | 0.198 | 0.087 | 0.133 |
+| 64 | 4,160 | 0.640 | 0.338 | 0.451 |
+
+The machine was shared. At 16 rigs the staged medians spanned 0.087–0.146
+ms and direct spanned 0.087–0.149 ms. The direct path saves temporary
+arrays. Its timing advantage over staging was inconclusive. All variants
+committed 1,728 KiB with no growth in rotating replays. The 16-rig
+witness was 20,802 lanes, 1,040 joints, draw 15, joint 64, translation
+0.5, morph weight 0.75 and final vector component 4. Packet tests compare
+every lane and exercise overlapping header moves with one main draw.
+
+In the [Wchair replay](#game-frame-replays-12-december-2026), a median
+frame contained 1,100 matrices, or 20,900 of 34,181 lanes. Wchair now
+computes the initial world pose once per group, copies it into reusable
+working storage for each character and appends the fitted pose directly.
+The median temporary array request volume per frame fell from 129,692
+to 18,108 bytes. Median heap requests stayed at 30,080 bytes and final
+linear memory at 3,072 KiB.
+
+Three alternating Wasmtime replay pairs on CPUs 2–5 gave median guest
+times of 1.23 and 1.08 ms after 120 warmup frames. The median of p95
+times went from 2.59 to 1.95 ms. These timings include the Wchair
+changes and exclude the GPU. All 762 Wchair and 392 Gdev packets,
+inputs and final snapshots matched their respective baselines.
+
+SHA-256 prefixes for the measured inputs and modules follow.
+
+```text
+compiler                 2a25a52ebb0722d4
+nativeRunner             69792075245dac94
+lib/animation.sq         6290f4f558d806fe -> ffcf407261ee8311
+lib/render.sq            e543b1668b2a621d -> 40c1c78113794ff0
+lib/pen/host.sq          57ad7fcf0101bbca -> 759aeae58c454e77
+tests/pen-instances.sq   ff3873313fef1057 -> 20848e6665259351
+protocol_render.sq       68a48ff9e9e38b04
+pen-instances.wasm       98a7797a995eaf45 -> 0d6c214e4b07e02b
+Wchair game.wasm         eea22ac6ec703d57 -> 152959763e30b00a
+```

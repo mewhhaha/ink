@@ -60,8 +60,9 @@ At the Pen boundary, `host.append_frame_with_streams` appends packed draws,
 sounds and voices after each corresponding frame section. Draw spans still
 refer to the frame's vector pool. Supply empty streams for unused sections.
 
-For 32 or more main draws, the adapter writes the mesh rows in blocks
-using the generated protocol offsets. Parameters, extra vectors and a
+For 32 or more main draws, or a smaller nonempty set with at least 32
+joint matrices, the adapter writes mesh rows in blocks using the generated
+protocol offsets. Parameters, extra vectors and a
 packed suffix can share this path. If an inset uses extra vectors, the
 generated encoder handles the whole packet so inset vectors stay last.
 Keep an existing contiguous draw buffer as a borrowed view. If the
@@ -1335,10 +1336,25 @@ for each active state/phase, so a state may be a clip or a blend space.
 identity when the layer equals its reference). The module keeps no clock; dt,
 durations and flags are explicit, and dt zero advances nothing.
 
-`animation.bind_inverses rest parents joints` computes inverse bind affines from
-a rest pose, `animation.skin_matrices world_pose joints inverse_bind` produces a
-column-major `math.Mat4` palette, and `animation.socket world_pose bone local`
-computes an attachment point's world transform. `animation/ik` also provides
+`animation.bind_inverses rest parents joints` computes inverse bind affines
+from a rest pose. `animation.socket world_pose bone local` computes an
+attachment point's world transform.
+
+For a rig used once per frame, call
+`render.push_skin_pose inset draw world joints inverse_bind frame` with
+borrowed views of the world transforms, joint indices and inverse binds.
+Use inset zero for a main draw. The result is `(ok, frame)`. On success
+the frame owns the computed joint matrices and you can reuse your pose
+buffer immediately. If the mapping has a bad index or mismatched lengths,
+the call returns false and leaves earlier palettes intact.
+
+For a custom row format, `animation.skin_into world joints inverse_bind row out`
+checks the whole mapping before calling `row joint matrix` in order.
+For a palette shared by several draws, compute it once with
+`animation.skin_matrices world_pose joints inverse_bind` and use
+`render.push_skin_palette` for each draw.
+
+`animation/ik` also provides
 multi-bone `fabrik` (with optional per-joint cone limits and `chain_rotations`)
 and `ccd` (cyclic coordinate descent with optional per-joint rotation limits).
 `animation/inertialize` implements critically damped spring dead-blending over

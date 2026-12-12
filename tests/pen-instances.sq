@@ -1,3 +1,4 @@
+import * as animation from "ink/animation"
 import * as sound from "ink/sound"
 import * as test from "std/test"
 import * as cache from "ink/render/cache"
@@ -601,4 +602,87 @@ test "adaptive retry preserves the last displayed interpolation when motion stop
   let (_, _, frame) = instances.adaptive current previous looks 1.0 #[3] log meta state (render.begin_frame frame)
   use test.eq "replay" true frame.settings[0].retained_reset
   use test.near_array "keep clean edge and refresh dirty edge" 0.0 #[4.0, 0.0, 0.0, 8.0] #[r.draw.matrix.wx | r <- frame.updates]
+  return ()
+
+// A crowd with a shared rig, a trailing morph and an extra draw vector.
+func skin_packet (direct: Bool) -> (count: U32) =>
+  let access = fresh ()
+  let joints = #[64 - i | i <- 0..65]
+  let inverse = Array.create 65 transform.identity3
+  let pose = Array.create 65 transform.identity3
+  for i in 0..65:
+    pose[i].position := math.vec3 (from i + 0.5) 1.0 2.0
+  access.frame := render.push_extra (draw 0) #[math.vec4 1.0 2.0 3.0 4.0] access.frame
+  for i in 1..max 32 count:
+    access.frame := render.push (draw i) access.frame
+  for i in 0..count:
+    if direct:
+      let (ok, frame) = render.push_skin_pose 0 i (&pose[..]) (&joints[..]) (&inverse[..]) access.frame
+      if not ok:
+        return @panic "invalid rig"
+      access.frame := frame
+    else:
+      let $Just skin = animation.skin_matrices pose joints inverse else:
+        return @panic "invalid rig"
+      access.frame := render.push_skin_palette 0 i skin access.frame
+  access.frame.morph_weights := self.push (render.morph_weight 0 1 0.75)
+  return packed false access
+
+func skin_stats (packet: #[F32]) =>
+  let last = packet.length - 8 - protocol.bone_matrix_floats
+  return #[U32.to_f32 packet.length, packet[protocol.header_bone_matrix_count_lane],
+    packet[last + protocol.bone_matrix_draw_lane], packet[last + protocol.bone_matrix_joint_lane],
+    packet[last + protocol.bone_matrix_matrix_lane + 12], packet[packet.length - 5], packet[packet.length - 1]]
+
+io skin_staged (count: U32) => skin_stats (skin_packet false count)
+io skin_direct (count: U32) => skin_stats (skin_packet true count)
+
+// A single draw makes the header overlap its temporary location. Place
+// fixed records and an extra vector after the bones to check both offsets.
+func rig_sections (count: U32) =>
+  let access = fresh ()
+  let d = draw 42
+  d.parameters := $Just (math.vec4 4.0 3.0 2.0 1.0)
+  access.frame := render.push_extra d #[math.vec4 5.0 6.0 7.0 8.0] access.frame
+  let pose = Array.create 20 transform.identity3
+  let inverse = Array.create 20 transform.identity3
+  let joints = #[19 - i | i <- 0..20]
+  for i in 0..20:
+    pose[i].position := math.vec3 (from i) 0.125 (-3.0)
+    pose[i].x := math.vec3 2.0 0.5 0.0
+    inverse[i].position := math.vec3 0.25 (from i) 1.0
+  for 0..count:
+    let (ok, frame) = render.push_skin_pose 0 0 (&pose[..]) (&joints[..]) (&inverse[..]) access.frame
+    if not ok:
+      return @panic "valid skin rejected"
+    access.frame := frame
+  access.frame.morph_weights := self.push (render.morph_weight 0 1 0.75)
+  access.frame.motions := self.push (render.motion 0 math.Mat4.identity)
+  access.frame.haptics := self.push ($render.Haptic { pad: 0, low: 0.75, high: 0.25, duration: 0.5 })
+  access.audio := sound.add_reverb_zone self (sound.reverb_zone 3 math.zero3 math.one3)
+  return packed false access
+
+@[test.suite]
+test "bulk joint rows preserve the generated header, fixed suffix and final vectors":
+  let small = rig_sections 1
+  let large = rig_sections 2
+  let start = protocol.packet_header_floats + protocol.draw_floats
+  let end = start + 20 * protocol.bone_matrix_floats
+  let expected = array.slice 0 end small
+  expected[protocol.header_bone_matrix_count_lane] := 40.0
+  expected := self.extend_view (&small[start..small.length])
+  use test.near_array "complete rig packet" 0.0 expected large
+  use test.near_array "staged and direct" 0.0 (skin_packet false 2) (skin_packet true 2)
+  return ()
+
+@[test.suite]
+test "bad joint maps do not append a partial skin or erase existing palettes":
+  let pose = #[transform.identity3, transform.identity3]
+  let joints = #[1, 2]
+  let frame = render.push_skin_palette 0 7 #[math.Mat4.identity] (render.empty_frame ())
+  let (ok, frame) = render.push_skin_pose 0 2 (&pose[..]) (&joints[..]) (&pose[..]) frame
+  use test.eq "bad node" false ok
+  let (ok, frame) = render.push_skin_pose 0 2 (&pose[..]) (&joints[0..1]) (&pose[..]) frame
+  use test.eq "length mismatch" false ok
+  use test.eq "prior draw only" #[7] #[bone.draw | bone <- frame.bone_matrices]
   return ()

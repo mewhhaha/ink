@@ -514,6 +514,44 @@ func pad_lanes (length: U32) -> (rows: own #[F32]): #[F32] =>
     rows := self.extend_view (&draw_padding[0..tail])
   return rows
 
+func write_matrix (m: math.Mat4) -> (first: U32) -> (rows: own #[F32]): #[F32] =>
+  rows := @simd.store self first (m.xx, m.xy, m.xz, m.xw)
+  rows := @simd.store self (first + 4) (m.yx, m.yy, m.yz, m.yw)
+  rows := @simd.store self (first + 8) (m.zx, m.zy, m.zz, m.zw)
+  return @simd.store rows (first + 12) (m.wx, m.wy, m.wz, m.ww)
+
+// These fixed sections follow bone matrices, before any extra vectors.
+// Count only their lanes so the generated encoder still owns each format.
+func after_bones collections: U32 =>
+  return collections.morph_weights.length * protocol.morph_weight_floats
+    + collections.motions.length * protocol.motion_floats
+    + collections.ribbons.length * protocol.ribbon_floats
+    + collections.haptics.length * protocol.haptic_floats
+    + collections.reverb_zones.length * protocol.reverb_zone_floats
+    + collections.synths.length * protocol.synth_voice_floats
+    + collections.area_lights.length * protocol.area_light_floats
+    + collections.pbr_decals.length * protocol.pbr_decal_floats
+    + collections.camera_targets.length * protocol.camera_target_floats
+    + collections.video_streams.length * protocol.video_stream_floats
+
+// Only move a short suffix. The main draw vectors are appended afterwards.
+func insert_bones (bones: &[render.BoneMatrix]) -> (tail: U32) -> (base: U32)
+  -> (rows: own #[F32]): #[F32] =>
+    let size = bones.length * protocol.bone_matrix_floats
+    let first = rows.length - tail
+    rows := pad_lanes size self
+    for i in 0..tail:
+      rows[first + size + i] := rows[first + i]
+    rows[base + protocol.header_bone_matrix_count_lane] := U32.to_f32 bones.length
+    for i in 0..bones.length:
+      let bone = bones[i]
+      let at = first + i * protocol.bone_matrix_floats
+      rows[at + protocol.bone_matrix_inset_lane] := U32.to_f32 bone.inset
+      rows[at + protocol.bone_matrix_draw_lane] := U32.to_f32 bone.draw
+      rows[at + protocol.bone_matrix_joint_lane] := U32.to_f32 bone.joint
+      rows := write_matrix bone.matrix (at + protocol.bone_matrix_matrix_lane) self
+    return rows
+
 // Both borrowed rows and packed streams keep their source order. The
 // extra vectors follow all fixed sections in that same order.
 func write_mesh (d: render.Draw) -> (at: U32) -> context
@@ -521,12 +559,7 @@ func write_mesh (d: render.Draw) -> (at: U32) -> context
     let count = checked_extra_count context d
     rows[at + protocol.draw_mesh_lane] := U32.to_f32 d.mesh
     rows[at + protocol.draw_material_lane] := U32.to_f32 d.material
-    let first = at + protocol.draw_transform_lane
-    let m = d.matrix
-    rows := @simd.store self first (m.xx, m.xy, m.xz, m.xw)
-    rows := @simd.store self (first + 4) (m.yx, m.yy, m.yz, m.yw)
-    rows := @simd.store self (first + 8) (m.zx, m.zy, m.zz, m.zw)
-    rows := @simd.store self (first + 12) (m.wx, m.wy, m.wz, m.ww)
+    rows := write_matrix d.matrix (at + protocol.draw_transform_lane) self
     if let $Just p = d.parameters:
       let lane = at + protocol.draw_parameters_lane
       rows[lane] := 4.0
@@ -822,7 +855,7 @@ pub func append_frame_with_streams (schema: U32)
     for extension in frame.extensions:
       lanes.require (extension.tag <= protocol.max_extension_tag and extension.values.count <= protocol.max_extension_lanes and extension.values.start <= frame.extension_values.length and extension.values.count <= frame.extension_values.length - extension.values.start)
     let count = frame.draws.length + draws.length
-    let bulk = count >= 32
+    let bulk = count >= 32 or (count > 0 and frame.bone_matrices.length >= 32)
     for solid in frame.solids:
       lanes.require (solid.faces.start <= frame.faces.length and solid.faces.count <= frame.faces.length - solid.faces.start)
     for inset in frame.insets:
@@ -839,17 +872,23 @@ pub func append_frame_with_streams (schema: U32)
     if bulk:
       collections.draws := &frame.draws[0..0]
       let base = destination.length
-      destination := self.reserve (protocol.packet_header_floats + count * protocol.draw_floats)
+      let tail = if frame.bone_matrices.length >= 32 then after_bones collections else 0
+      let joints = if frame.bone_matrices.length >= 32 and tail <= frame.bone_matrices.length then frame.bone_matrices.length else 0
+      if joints > 0:
+        collections.bone_matrices := &frame.bone_matrices[0..0]
+      destination := self.reserve (protocol.packet_header_floats + count * protocol.draw_floats + joints * protocol.bone_matrix_floats)
       destination := pad_lanes (count * protocol.draw_floats) self
       let header_at = destination.length
       let empty: %[render.Draw] = %[]
       destination := protocol_render.append_render_streams header collections projections context empty sounds voices self
-      // At 32 rows the gap exceeds the fixed header. Move the header
-      // back and clear its old lanes before writing optional fields.
+      // Copy forward so a small draw block can overlap the header.
+      // Clear vacated lanes before writing optional draw fields.
       for lane in 0..protocol.packet_header_floats:
         destination[base + lane] := destination[header_at + lane]
         destination[header_at + lane] := 0.0
       destination[base + protocol.header_draw_count_lane] := U32.to_f32 count
+      if joints > 0:
+        destination := insert_bones frame.bone_matrices tail base self
       let at = base + protocol.packet_header_floats
       for i in 0..frame.draws.length:
         let d = frame.draws[i]
