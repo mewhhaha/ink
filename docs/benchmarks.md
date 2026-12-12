@@ -173,7 +173,8 @@ node tools/profile-frames.mjs "$dir/game" "$dir/packets"
 ```
 
 Compare the two packet directories with `diff -qr`, including inputs and
-the final native snapshot. For allocation counts, the Node probe replays the
+the final native snapshot. The Node probe reports `packet.bytes` for the
+encoded frame, excluding the session envelope. It replays the
 recorded inputs against an instrumented in-memory copy, verifies every
 output byte, and omits the first 120 frames from the statistics. It targets
 Squid ABI 8, session protocol 2 and version 1 scene files. The temporary
@@ -194,10 +195,63 @@ Concurrent builds made tail times particularly noisy.
 In Wchair, 65 materials read one span of 3,072 floats. The guest avoids
 768 KiB of repeated field stores on that frame. Median temporary array
 requests fell from 146 to 128 and linear memory from 6,272 to 5,312 KiB.
-The outgoing packet still contains each material's values. In Gdev, changed
+That build still encoded the values for every material. In Gdev, changed
 rows retain their clearing bounds so untouched wear can be copied in bulk.
 Median temporary requests stayed at 126. Linear memory grew from 3,392 to
 3,456 KiB. Neither game imported the parallel dispatcher in these builds.
+
+### One sight field per frame
+
+Pen `9981712` lets materials share a field at binding 3. Wchair sends
+one 3,072-float patch with `render.push_field`. Its world and screen
+materials name that owner with [`fieldSource`](squid.md#rendering-ui-sound-and-services).
+This eliminates duplicate encoding, validation and texture updates.
+Independent textures can still use separate patches.
+
+These are paired replays of a later Wchair scene with 66 or 68 patches
+per frame before sharing. The script above produced 762 frames. The
+profiler and timings omit the first 120 frames.
+
+| Measure | Shared guest span | Shared Pen field |
+| --- | ---: | ---: |
+| Median packet bytes | 945,956 | 145,416 |
+| p95 packet bytes | 975,240 | 150,068 |
+| Final Wasm linear memory, KiB | 5,312 | 3,264 |
+| Median field upload calls | 66 | 1 |
+| Median input texels | 202,752 | 3,072 |
+| Median guest time, ms | 1.16 | 1.05 |
+
+Guest times are the median of five alternating Wasmtime runs on CPUs
+2–5. Individual medians overlapped. All inputs and final snapshots
+matched. For each frame, resolving each original material through its
+new binding gave identical patch bounds and values. All bytes outside
+the field section and its two counts matched. Total packet bytes across
+all frames fell from 722,391,400 to 108,537,328.
+
+To separate host costs, run each export from a fresh data directory.
+
+```sh
+mkdir -p "$dir/data" "$dir/shots"
+PEN_FRAME_TIMES=1 pen --game "$dir/game" --data "$dir/data" \
+  --headless --mute --size 1280x720 --script "$script shot=last quit" --shots "$dir/shots"
+```
+
+In three alternating pairs on an RTX 4080 SUPER with the earlier 65–67
+patch scene, median decode plus validation fell from 0.154 to 0.040 ms.
+Median total frame time was essentially flat at 3.92 versus 3.98 ms.
+At 640×360 it fell from 2.93 to 2.21 ms. Repeated 720p captures differed
+by about 0.29 levels per RGB channel out of 255 both within and between
+builds. The packet comparison is the deterministic check.
+
+SHA-256 witnesses for the two pairs follow in baseline and final order.
+
+```text
+66–68   c35ed2304100d487802e0915513dc71eff60a6adc46332dae1b5aca76e86f583
+        16c9c6828d610b79749d28f33b02c63fa1112673890088080d2c26e7c2b3e21e
+65–67   b4cc6f7997f0821cc3bb15be7f2997e5ffa2ea34a3bcb2673b9dcee2e7a4c851
+        7ac8d25e8c27f56516b33598285a40bc0d7e39510d114fc27f2d2b026ffc4543
+Snapshot 4a7947f2be22e8350d6009f7f6a0cc8b26b1cd0afbddb318a8da3be5ad886cac
+```
 
 ### Query and worker measurements
 

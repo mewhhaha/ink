@@ -1380,8 +1380,17 @@ encoding. Emit copies draw rows into the pool; finish borrows current
 RenderFrame. It neither copies a snapshot nor flushes a hidden chunk builder.
 Copy stage-local text/extra vectors/nested draws into older frame payload owners
 before publishing rows. Solids borrow faces, fields borrow numeric patches and
-insets borrow draws. For a texture patch shared by several materials, call
-`render.store_field_values` once and use its returned span in each
+insets borrow draws.
+
+When several Pen materials sample one texture, call `render.push_field`
+once for its owner. Set `"fieldSource": "ground.material.json"` on each
+reader, using the owner's material key from the catalog. Binding 3 follows
+the owner's patches and resizes. Before the first patch it uses the
+reader's normal texture or a flat normal. This needs a Pen host with
+`fieldSource` support.
+
+For independently updated textures that sometimes receive identical data,
+call `render.store_field_values` once and use its returned span in each
 `render.Field`. The span survives growth of the current frame pool. All
 descriptors referencing it see the same data. The encoder still writes one
 complete patch per descriptor in order.

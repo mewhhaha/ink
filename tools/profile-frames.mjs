@@ -129,11 +129,14 @@ function exchange(_, address) {
   if (step >= 3) {
     const output = readFileSync(join(packets, 'output', files[step - 3]))
     assert(output.equals(Buffer.from(mem.buffer, address + 8, (length - 1) * 4)), 'frame ' + (step - 3))
-    if (step - 3 >= warmup) samples.push(Object.fromEntries(counters.flatMap(name =>
-      ['calls', 'bytes'].map(suffix => {
-        const key = name + '.' + suffix
-        return [key, guest[key].value >>> 0]
-      }))))
+    if (step - 3 >= warmup) {
+      const sample = { 'packet.bytes': output.length }
+      for (const name of counters) {
+        sample[name + '.calls'] = guest[name + '.calls'].value >>> 0
+        sample[name + '.bytes'] = guest[name + '.bytes'].value >>> 0
+      }
+      samples.push(sample)
+    }
   }
   const op = step === 0 ? 1 : step === 1 ? 6 : step - 2 < files.length ? 2 : 0
   const data = op === 6 ? scene.subarray(20) :
