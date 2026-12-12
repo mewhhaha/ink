@@ -1,0 +1,211 @@
+import * as input from "ink/input"
+import * as window from "ink/events"
+import * as math from "ink/math"
+import * as sound from "ink/sound"
+import * as render from "ink/render"
+import * as history from "ink/history"
+import * as editor from "ink/editor/history"
+
+func event (i: U32): window.Event =>
+  if i % 4 == 0:
+    return $window.KeyDown 7
+  if i % 4 == 1:
+    return $window.KeyUp 7
+  if i % 4 == 2:
+    return $window.PointerMove { x: U32.to_f32 i, y: 0.0 }
+  return $window.KeyDown 9
+
+func add (own total) -> (value: U32) => total + value
+
+io input_rows (size: U32): #[U32] =>
+  let events: #[window.Event] = Array.with_capacity size
+  for i in 0..size:
+    events := self.push (event i)
+  let state = #[input.initial]
+  let held: #[U32] = #[]
+  let fresh: #[U32] = #[]
+  let buttons: #[U32] = #[]
+  for e in events:
+    let (s, h, f, b) = input.receive state held fresh buttons e
+    state := s
+    held := h
+    fresh := f
+    buttons := b
+  return #[F32.to_u32 state[0].x, held.length, held[0], fresh.length]
+
+io audio_rows (size: U32): #[U32] =>
+  let clips: #[sound.Sound] = Array.with_capacity size
+  let voices: #[sound.Voice] = Array.with_capacity size
+  for i in 0..size:
+    clips := self.push ($sound.Sound { clip: i, bus: 0, volume: 1.0, pitch: 1.0, reverb: 0.0, position: $Nothing })
+    voices := self.push (sound.voice (i + 1) i 0)
+  let out = sound.empty_access ()
+  out := sound.play_many self (&clips[0..size])
+  out := sound.keep_many self (&voices[0..size])
+  let sum = 0u32
+  for i in 0..out.sounds.length:
+    sum := self + out.sounds[i].clip + out.voices[i].id
+  return #[out.sounds.length, out.voices.length, sum]
+
+io draw_rows (size: U32): #[U32] =>
+  let draws: #[render.Draw] = Array.with_capacity size
+  for i in 0..size:
+    draws := self.push ($render.Draw { mesh: i, material: 1, matrix: math.Mat4.identity, parameters: $Nothing, extra: render.no_span })
+  let frame = render.emit draws (render.empty_frame ())
+  let sum = 0u32
+  for draw in frame.draws:
+    sum := self + draw.mesh
+  return #[frame.draws.length, sum]
+
+io input_packed (size: U32): #[U32] =>
+  let events: %[window.Event] = Packed.with_capacity size
+  for i in 0..size:
+    events := self.push (event i)
+  let state = #[input.initial]
+  let held: #[U32] = #[]
+  let fresh: #[U32] = #[]
+  let buttons: #[U32] = #[]
+  let (state, held, fresh, _) = input.receive_packed state held fresh buttons events
+  return #[F32.to_u32 state[0].x, held.length, held[0], fresh.length]
+
+io audio_packed (size: U32): #[U32] =>
+  let clips: %[sound.Sound] = Packed.with_capacity size
+  let voices: %[sound.Voice] = Packed.with_capacity size
+  for i in 0..size:
+    clips := self.push ($sound.Sound { clip: i, bus: 0, volume: 1.0, pitch: 1.0, reverb: 0.0, position: $Nothing })
+    voices := self.push (sound.voice (i + 1) i 0)
+  let out = sound.empty_access ()
+  out := sound.play_packed self clips
+  out := sound.keep_packed self voices
+  let sum = 0u32
+  for i in 0..out.sounds.length:
+    sum := self + out.sounds[i].clip + out.voices[i].id
+  return #[out.sounds.length, out.voices.length, sum]
+
+io draw_packed (size: U32): #[U32] =>
+  let draws: %[render.Draw] = Packed.with_capacity size
+  for i in 0..size:
+    draws := self.push ($render.Draw { mesh: i, material: 1, matrix: math.Mat4.identity, parameters: $Nothing, extra: render.no_span })
+  let frame = render.emit_packed draws (render.empty_frame ())
+  let sum = 0u32
+  for draw in frame.draws:
+    sum := self + draw.mesh
+  return #[frame.draws.length, sum]
+
+io replay_copy (size: U32): #[U32] =>
+  let base: #[U32] = #[]
+  for i in 0..size:
+    base := self.push i
+  let sum = 0u32
+  for i in 0..32:
+    let edits = %[i, 1, 2, 3, 4, 5, 6, 7]
+    let fork = @copy base
+    fork := self.extend_packed edits
+    for j in size..fork.length:
+      sum := add sum fork[j]
+  return #[base.length, base[size - 1], sum]
+
+io undo_copy (size: U32): #[U32] =>
+  let entries: #[editor.Entry] = #[]
+  let payload: #[F32] = #[]
+  let meta = editor.metadata 16 (size * 16)
+  let scene = Array.create size 0.0
+  for i in 0..16:
+    scene[0] := U32.to_f32 i
+    let (ok, e, p, m) = editor.checkpoint_lanes (&scene[0..size]) entries payload meta
+    if not ok:
+      return @panic "checkpoint failed"
+    entries := e
+    payload := p
+    meta := m
+  meta := editor.moved self 14
+  let forks: #[*#[F32]] = #[]
+  let sum = 0u32
+  for i in 0..16:
+    scene[0] := U32.to_f32 (i + 16)
+    let (ok, e, p, m) = editor.checkpoint_lanes (&scene[0..size]) (@copy entries) (@copy payload) (@copy meta)
+    let $Just (_, lanes) = editor.step_to e p m false else:
+      return @panic "undo failed"
+    sum := self + F32.to_u32 lanes[0]
+    forks := self.push (@freeze p)
+  for saved in forks:
+    sum := self + F32.to_u32 saved[15 * size]
+  return #[entries.length, payload.length, sum, F32.to_u32 payload[15 * size]]
+
+io replay_branch (size: U32): #[U32] =>
+  let base: ~[U32] = ~[]
+  for i in 0..size:
+    base := self.push i
+  let sum = 0u32
+  for i in 0..32:
+    let edits = %[i, 1, 2, 3, 4, 5, 6, 7]
+    let fork = history.branch size base edits
+    sum := history.replay fork size fork.length sum add
+  return #[base.length, base[size - 1], sum]
+
+io undo_branch (size: U32): #[U32] =>
+  let base = editor.branch 16 (size * 16)
+  let scene = Array.create size 0.0
+  for i in 0..16:
+    scene[0] := U32.to_f32 i
+    let (ok, next) = editor.checkpoint_branch (&scene[0..size]) base
+    if not ok:
+      return @panic "checkpoint failed"
+    base := next
+  base.cursor := 14
+  let forks: #[*editor.Branch] = #[]
+  let sum = 0u32
+  for i in 0..16:
+    scene[0] := U32.to_f32 (i + 16)
+    let (ok, fork) = editor.checkpoint_branch (&scene[0..size]) (editor.fork base)
+    let ($Just lanes, fork) = editor.step_branch false fork else:
+      return @panic "undo failed"
+    sum := self + F32.to_u32 lanes[0]
+    forks := self.push (@freeze fork)
+  for saved in forks:
+    sum := self + F32.to_u32 saved.scenes[15][0]
+  return #[base.scenes.length, base.lanes, sum, F32.to_u32 base.scenes[15][0]]
+
+io input_staged (size: U32): #[U32] =>
+  let events: %[window.Event] = Packed.with_capacity size
+  for i in 0..size:
+    events := self.push (event i)
+  let events = events.to_array
+  let state = #[input.initial]
+  let held: #[U32] = #[]
+  let fresh: #[U32] = #[]
+  let buttons: #[U32] = #[]
+  for e in events:
+    let (s, h, f, b) = input.receive state held fresh buttons e
+    state := s
+    held := h
+    fresh := f
+    buttons := b
+  return #[F32.to_u32 state[0].x, held.length, held[0], fresh.length]
+
+io audio_staged (size: U32): #[U32] =>
+  let clips: %[sound.Sound] = Packed.with_capacity size
+  let voices: %[sound.Voice] = Packed.with_capacity size
+  for i in 0..size:
+    clips := self.push ($sound.Sound { clip: i, bus: 0, volume: 1.0, pitch: 1.0, reverb: 0.0, position: $Nothing })
+    voices := self.push (sound.voice (i + 1) i 0)
+  let clips = clips.to_array
+  let voices = voices.to_array
+  let out = sound.empty_access ()
+  out := sound.play_many self (&clips[0..size])
+  out := sound.keep_many self (&voices[0..size])
+  let sum = 0u32
+  for i in 0..out.sounds.length:
+    sum := self + out.sounds[i].clip + out.voices[i].id
+  return #[out.sounds.length, out.voices.length, sum]
+
+io draw_staged (size: U32): #[U32] =>
+  let draws: %[render.Draw] = Packed.with_capacity size
+  for i in 0..size:
+    draws := self.push ($render.Draw { mesh: i, material: 1, matrix: math.Mat4.identity, parameters: $Nothing, extra: render.no_span })
+  let draws = draws.to_array
+  let frame = render.emit draws (render.empty_frame ())
+  let sum = 0u32
+  for draw in frame.draws:
+    sum := self + draw.mesh
+  return #[frame.draws.length, sum]

@@ -50,12 +50,38 @@ that loop over them. With an unconstrained parameter, Squid can lower
 `for edit in edits` to an unavailable `.iter` member. Check an empty borrowed
 range with `view.length == 0`. Views lack `.is_empty`.
 
+Already have a packed stream? Pass it to `input.receive_packed`,
+`sound.play_packed`, `sound.keep_packed` or `render.emit_packed` in order.
+Input retains the final event's transient state. Route events one at a time
+when every intermediate press matters. Physics trigger diffs and 2D steps
+produce `%[triggers.Event]`. Iterate them directly and only use `.to_array`
+for indexed access. For contiguous audio and draw buffers keep using views.
+
+Use `history.branch prefix commands edits` for a replay timeline. Replay a
+half-open interval with `history.replay commands first end state apply`.
+Copy simulation state explicitly for each speculative future. Keep external
+effects out of a speculative interpreter unless they are meant to run.
+For linear scene undo, use `editor/history.checkpoint_lanes` and `step_to`.
+For simultaneous futures, start with `branch entries lanes`, checkpoint
+with `checkpoint_branch`, and call `step_branch forward history` to move
+and return an independent scene for decoding. Use `fork base` to share
+frozen scenes. On the local compiler, copying the entire branch record
+with `@copy` copied nested scene data in the retained-forks benchmark.
+Slicing its sequence explicitly avoided this cost.
+
 Adjacent `use a <~ ...` and `use b <~ ...` defer independent work until the
 results are needed. Ink batches reservations for separate owners this way.
 Keep dependent edits in source order. For pure, allocation-free work,
 Squid can emit `squid:par::dispatch`. Pass shareable captures such as
 scalars or individual `&[T]` ranges. Wrapping the same views in a record
 can leave a batch sequential. See the [two group folds](../tests/perf/relationship_batches.sq).
+
+Check both a direct caller and a consumer that imports the module but
+never calls the deferred helper. With the local compiler, deferring two
+calls to `physics/triggers.canonical` inside `diff` left the dispatch
+import without the required `squid:par_run` export in a 2D world fixture
+using only `step`. Pen rejected that module at load time. Keep that pair
+sequential until the compiler emits matching imports and exports.
 
 Native Pen uses Wasmtime for these modules. Automatic dispatch compares
 local and worker wall time per call site and transfer size class. It includes

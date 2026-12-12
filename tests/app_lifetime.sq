@@ -1,3 +1,4 @@
+import * as replay from "ink/history"
 import * as app from "ink/app"
 import * as clock from "ink/clock"
 import * as history from "ink/editor/history"
@@ -112,3 +113,43 @@ io history_workload (count: U32): #[U32] =>
     steps := self + 1
     total := self + F32.to_u32 lanes[0]
   return #[count, entries.length, payload.length, steps, total]
+
+@[test.suite]
+test "branch edits preserve redo and evict complete snapshots":
+  let base = history.branch 4 6
+  let scene = #[1.0, 0.0]
+  for i in 1..4:
+    scene[0] := U32.to_f32 i
+    let (saved, next) = history.checkpoint_branch (&scene[..]) base
+    use test.holds "checkpoint" saved
+    base := next
+  let ($Just old, base) = history.step_branch false base else:
+    return @panic "undo unavailable"
+  old[0] := 99.0
+  let edit = #[4.0, 5.0, 6.0]
+  let (saved, fork) = history.checkpoint_branch (&edit[..]) (history.fork base)
+  let (redo, fork) = history.step_branch true fork
+  use test.holds "new branch has no redo" (saved and not (Maybe.is_some redo))
+  use test.eq "budget" #[2, 5] #[fork.scenes.length, fork.lanes]
+  let ($Just previous, fork) = history.step_branch false fork else:
+    return @panic "undo on branch unavailable"
+  let ($Just current, _) = history.step_branch true fork else:
+    return @panic "redo on branch unavailable"
+  let ($Just original, _) = history.step_branch true base else:
+    return @panic "redo lost from original branch"
+  use test.near_array "independent scenes" 0.0 #[2.0, 4.0, 3.0] #[previous[0], current[0], original[0]]
+  return ()
+
+func simulate (state: own #[U32]) -> (digit: U32) =>
+  state[0] := self * 10 + digit
+  return state
+
+@[test.suite]
+test "speculative replay preserves the recorded future and applies edits in order":
+  let recorded = ~[1u32, 2, 3, 4]
+  let predicted = replay.branch 2 recorded %[6, 5]
+  let state = replay.replay recorded 0 2 #[0u32] simulate
+  let guess = replay.replay predicted 2 predicted.length (@copy state) simulate
+  let actual = replay.replay recorded 2 recorded.length state simulate
+  use test.eq "divergent futures" #[1265, 1234] #[guess[0], actual[0]]
+  return ()

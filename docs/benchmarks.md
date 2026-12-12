@@ -15,6 +15,19 @@ memory data. Run GPU witnesses headlessly and sequentially.
 Developer benchmark tools stay outside the distributed source package; source
 contracts are in [architecture](architecture.md) and [the library API](squid.md).
 
+## Stream and branch storage
+
+Run `pen tool ink -- bench storage-input storage-audio storage-draw storage-replay storage-undo`.
+The stream workloads include construction. Compare `_packed` with `_staged`
+to measure consuming a packed stream directly versus converting it to rows.
+Use `_rows` to check the cost when a producer can start with contiguous
+storage. Compare both elapsed time and committed guest memory.
+
+Replay forks the same command timeline 32 times and simulates each new
+eight-command suffix. Undo keeps 16 edited futures live after replacing
+the redo entry and decoding the preceding scene. Both check that the
+original timeline is intact. Sizes count commands or lanes per scene.
+
 ## Ordering and selection
 
 Run `pen tool ink -- bench 'stable sorting' ranking- net_interest profile_grouped`

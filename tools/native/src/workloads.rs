@@ -42,6 +42,17 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
     let fixture = w.fixture.as_str();
     let eq = |expected: Vec<f64>| assert_eq!(v, expected, "{}({size})", w.name);
     match fixture {
+        "../tests/perf/storage_paths.sq" => {
+            eq(match entry {
+                "input_rows" | "input_staged" | "input_packed" => vec![s - 2., 1., 9., 0.],
+                "audio_rows" | "audio_staged" | "audio_packed" => vec![s, s, s * s],
+                "draw_rows" | "draw_staged" | "draw_packed" => vec![s, sum],
+                "replay_copy" | "replay_branch" => vec![s, s - 1., 32. * (15.5 + 28.)],
+                "undo_copy" | "undo_branch" => vec![16., 16. * s, 16. * (14. + 23.5), 15.],
+                _ => panic!("unknown storage benchmark {entry}"),
+            });
+            return;
+        }
         "../tests/perf/ranking.sq" => {
             let mut ids: Vec<_> = (0..size as u32).collect();
             match entry {
