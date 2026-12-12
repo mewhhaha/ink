@@ -43,7 +43,7 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
     let eq = |expected: Vec<f64>| assert_eq!(v, expected, "{}({size})", w.name);
     match fixture {
         "../tests/perf/storage_paths.sq" => {
-            if entry == "crowd_queries" {
+            if matches!(entry, "crowd_queries" | "crowd_batch") {
                 assert_eq!(v.len(), 2 * size);
                 for (i, row) in v.chunks_exact(2).enumerate() {
                     let force: f64 = (i.saturating_sub(15)..size.min(i + 17))
@@ -58,7 +58,11 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 "input_rows" | "input_staged" | "input_packed" => vec![s - 2., 1., 9., 0.],
                 "audio_rows" | "audio_staged" | "audio_packed" => vec![s, s, s * s],
                 "draw_rows" | "draw_staged" | "draw_packed" => vec![s, sum],
-                "replay_copy" | "replay_branch" => vec![s, s - 1., 32. * (15.5 + 28.)],
+                "streaming_room" => vec![1., 0., 0., 4. * s, 0.],
+                "streaming_full" => vec![1., 0., 1., 4. * s - 4., 1.],
+                "replay_copy" | "replay_branch" | "replay_auto" | "replay_packed_copy" => {
+                    vec![s, s - 1., 32. * (15.5 + 28.)]
+                }
                 "undo_copy" | "undo_branch" => vec![16., 16. * s, 16. * (14. + 23.5), 15.],
                 _ => panic!("unknown storage benchmark {entry}"),
             });
@@ -882,7 +886,11 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             return;
         }
         "../tests/pen-instances.sq" => {
-            if entry == "stream" {
+            if matches!(entry, "staged_host" | "packed_host") {
+                let audio = s.min(128.);
+                let lanes = HEADER_LANES as f64 + 24. + 7. + 50. + s * 28. + audio * 19.;
+                eq(vec![lanes, s + 1., audio + 1., audio, 6.]);
+            } else if entry == "stream" {
                 eq(vec![s + 120., 0., s, sum + 420., 16.]);
             } else {
                 let (mode, percent) = entry.split_once('_').unwrap_or((entry, "1"));

@@ -100,3 +100,37 @@ pub func replay (commands: ~[a]) -> (first: U32) -> (end: U32) -> (own state) ->
   for i in first..end:
     state := apply (own self) commands[i]
   return state
+
+// Keep command IDs packed for full playback. A range needs indexing,
+// and a speculative fork needs a stable shared prefix. Thread the returned
+// log through subsequent operations to pay each conversion at most once.
+pub type Log is data = $Log { stream: %[U32], rows: *#[U32], shared: ~[U32] }
+
+pub func record (stream: own %[U32]): Log =>
+  return $Log { stream, rows: @freeze #[], shared: ~[] }
+
+pub func play (log: own Log) -> (first: U32) -> (end: U32) -> (own state) -> apply =>
+  if log.shared.length > 0:
+    state := replay log.shared first end (own self) apply
+  else first == 0 and end == log.stream.length:
+    for edit in log.stream:
+      state := apply (own self) edit
+  else:
+    if log.stream.length > 0:
+      log.rows := @freeze (Packed.to_array log.stream)
+      log.stream := %[]
+    if first > end or end > log.rows.length:
+      return @panic "replay interval outside history"
+    for i in first..end:
+      state := apply (own self) log.rows[i]
+  return (log, state)
+
+pub func fork (log: own Log) -> (prefix: U32) -> (edits: %[U32]): (Log, Log) =>
+  if log.stream.length > 0:
+    log.shared := Seq.from_frozen_array (@freeze (Packed.to_array log.stream))
+    log.stream := %[]
+  else log.rows.length > 0:
+    log.shared := Seq.from_frozen_array log.rows
+    log.rows := @freeze #[]
+  let shared = branch prefix log.shared edits
+  return (log, $Log { stream: %[], rows: @freeze #[], shared })

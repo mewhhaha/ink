@@ -5,6 +5,7 @@
 //! Key items: [`Index`], [`Storage`], [`Stored`], [`build_into`], [`read`].
 
 import { Vec3 } from "std/vector"
+import * as simd from "std/simd"
 import * as spatial from "../spatial"
 
 pub type Index is data = $Index { base: U32, bounds: &[F32], order: &[U32] }
@@ -168,3 +169,44 @@ pub func fold_within (index: Index) -> (at: Vec3) -> (radius: F32) -> (own out) 
         stack[top + 1] := a
         top := self + 2
   return out
+
+// Four neighbouring queries share one DFS. Visit each matching leaf once
+// and preserve scalar traversal order within each lane. The caller checks
+// finite coordinates and finite squared radii before choosing this path.
+pub func fold_four (index: Index) -> (xs: simd.F32x4) -> (zs: simd.F32x4)
+  -> (r2: simd.F32x4) -> (stack: own #[64; U32]) -> (own out) -> visit =>
+    let bounds = index.bounds
+    let zero = simd.f32_splat 0.0
+    stack[0] := 1
+    let top = 1u32
+    for 0..index.base * 2:
+      if top == 0:
+        break
+      top := self - 1
+      let node = stack[top]
+      let offset = node * 6
+      if node >= index.base:
+        let leaf = node - index.base
+        if leaf < index.order.length:
+          // Point leaves have identical low and high coordinates. Reuse
+          // their signed deltas for the force calculation.
+          let dx = simd.f32_sub xs (simd.f32_splat bounds[offset])
+          let dz = simd.f32_sub zs (simd.f32_splat bounds[offset + 2])
+          let flat = simd.f32_add (simd.f32_mul dx dx) (simd.f32_mul dz dz)
+          let mask = simd.f32_le flat r2
+          if simd.any_true mask:
+            out := visit (own self) index.order[leaf] dx dz flat mask
+      else:
+        let x = simd.f32_max zero (simd.f32_max
+          (simd.f32_sub (simd.f32_splat bounds[offset]) xs)
+          (simd.f32_sub xs (simd.f32_splat bounds[offset + 3])))
+        let z = simd.f32_max zero (simd.f32_max
+          (simd.f32_sub (simd.f32_splat bounds[offset + 2]) zs)
+          (simd.f32_sub zs (simd.f32_splat bounds[offset + 5])))
+        let apart = simd.f32_add (simd.f32_mul x x) (simd.f32_mul z z)
+        let mask = simd.f32_le apart r2
+        if simd.any_true mask:
+          stack[top] := node * 2 + 1
+          stack[top + 1] := node * 2
+          top := self + 2
+    return (out, stack)

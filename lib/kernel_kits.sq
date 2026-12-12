@@ -21,6 +21,8 @@ import { Vec2, Vec3 } from "std/vector"
 import * as kernel from "std/kernel"
 import * as kernel_transport from "./kernel_transport"
 import * as math from "./math"
+import * as simd from "std/simd"
+import * as spatial from "./spatial"
 import * as pcg_noise from "./pcg/noise"
 import * as points from "./spatial/points"
 
@@ -35,11 +37,21 @@ pub func dispatch_batch (transport: own kernel_transport.Access)
   -> (wire_ctx: &[F32])
   -> (item_count: U32)
   -> (encoded_items: &[F32]): (Bool, kernel_transport.Access) =>
+    let none: #[U32] = #[]
+    return dispatch_changes transport k geom_hash wire_ctx (&none[..]) item_count encoded_items
+
+pub func dispatch_changes (transport: own kernel_transport.Access)
+  -> (k: Kernel [#[F32], i, o])
+  -> (geom_hash: kernel.Hash64)
+  -> (wire_ctx: &[F32])
+  -> (changes: &[U32])
+  -> (item_count: U32)
+  -> (encoded_items: &[F32]): (Bool, kernel_transport.Access) =>
     if not (kernel_transport.cap_active transport) or item_count == 0:
       return (false, transport)
     let kid = kernel.id k
     let bhash = kernel.binding_hash k
-    let (ready, next_t) = kernel_transport.ensure_context transport kid bhash geom_hash wire_ctx
+    let (ready, next_t) = kernel_transport.ensure_changes transport kid bhash geom_hash wire_ctx changes
     if not ready:
       return (false, next_t)
     return kernel_transport.enqueue_batch next_t kid bhash geom_hash item_count encoded_items
@@ -149,7 +161,9 @@ pub type CrowdContext is data = $CrowdContext {
 
 // Packs `[max_force, count, x0, y0, z0, ...]` for once-per-frame spatial index preparation.
 pub func crowd_ctx_pack (positions: &[Vec3]) -> (max_force: F32): #[F32] =>
-  let out: #[F32] = #[max 0.0 max_force, U32.to_f32 positions.length]
+  let out: #[F32] = Array.with_capacity (2 + 3 * positions.length)
+  out := self.push (max 0.0 max_force)
+  out := self.push (U32.to_f32 positions.length)
   for i in 0..positions.length:
     let p = positions[i]
     out := self.push p.x
@@ -158,34 +172,70 @@ pub func crowd_ctx_pack (positions: &[Vec3]) -> (max_force: F32): #[F32] =>
   return out
 
 pub func crowd_prepare (wire: #[F32]): CrowdContext =>
-  let bounds: #[F32] = #[]
-  let order: #[U32] = #[]
-  let leaves: #[U32] = #[]
-  let storage = $points.Storage { bounds, order, leaves }
   let max_force = if wire.length >= 1 and is_finite wire[0] then max 0.0 wire[0] else 10.0
   let max_items = if wire.length >= 2 then (wire.length - 2) / 3 else 0
   let count = if wire.length >= 2 and is_finite wire[1] and wire[1] >= 0.0 and wire[1] < 4294967040.0
     then min max_items (F32.to_u32 wire[1])
     else 0
-  let positions: #[Vec3] = #[]
+  let positions: #[Vec3] = Array.with_capacity count
   for i in 0..count:
     let x = wire[2 + i * 3]
     let y = wire[2 + i * 3 + 1]
     let z = wire[2 + i * 3 + 2]
     if is_finite x and is_finite y and is_finite z:
       positions := self.push (math.vec3 x y z)
+  return crowd_local positions max_force
+
+// Local simulation already owns finite coordinates. Transfer that pool
+// directly instead of serializing it through the worker wire format.
+pub func crowd_local (positions: own #[Vec3]) -> (limit: F32): CrowdContext =>
+  let max_force = if is_finite limit then max 0.0 limit else 10.0
+  let bounds: #[F32] = #[]
+  let order: #[U32] = #[]
+  let leaves: #[U32] = #[]
+  let storage = $points.Storage { bounds, order, leaves }
   let (stored, next_storage) = points.build_into storage positions
   return $CrowdContext { storage: next_storage, stored, positions, max_force }
 
-func separation (index: points.Index) -> (positions: &[Vec3]) -> (pos: Vec3) -> (radius: F32): Vec3 =>
+// Position-only changes keep IDs and the tree topology stable. Rebuild
+// when membership changes or movement makes the spatial ordering poor.
+pub func crowd_update (ctx: own CrowdContext) -> (ids: #[U32]) -> (values: &[Vec3]): CrowdContext =>
+  if ids.length != values.length:
+    return @panic "crowd update length mismatch"
+  let items = @array.generate ids.length (func (i: U32) =>
+    let p = values[i]
+    if not (math.finite3 p):
+      return @panic "crowd update requires finite points"
+    let flat = math.vec3 p.x 0.0 p.z
+    return $spatial.Bounds { low: flat, high: flat })
+  let $CrowdContext { storage, stored, positions, max_force } = ctx
+  let $points.Storage { bounds, order, leaves } = storage
+  for i in 0..ids.length:
+    positions[ids[i]] := values[i]
+  let index = spatial.refit (spatial.access stored.base bounds order leaves) ids items
+  return $CrowdContext {
+    stored, positions, max_force,
+    storage: $points.Storage { bounds: index.bounds, order: index.order, leaves: index.leaves },
+  }
+
+// Every in-radius neighbour is also a nearest candidate in x/z. A
+// missing or overflowing minimum still needs the global robust search.
+type Nearby is data = $Nearby { force: Vec3, nearest: U32, closest: F32 }
+
+func nearby (index: points.Index) -> (positions: &[Vec3]) -> (pos: Vec3) -> (radius: F32): Nearby =>
+  let initial = $Nearby { force: math.zero3, nearest: 0xFFFFFFFF, closest: 1.0 / 0.0 }
   if radius <= 0.0:
-    return math.zero3
+    return initial
   let r2 = radius * radius
-  return points.fold_within index pos radius math.zero3 (func (sum: own Vec3) -> id =>
+  return points.fold_within index pos radius initial (func (sum: own Nearby) -> id =>
     let delta = pos - positions[id]
+    let flat = delta.x * delta.x + delta.z * delta.z
+    if flat < sum.closest or (flat == sum.closest and id < sum.nearest):
+      sum.nearest := id
+      sum.closest := flat
     let d2 = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z
     if d2 > 0.000001 and d2 < r2:
-      sum := self + delta * (1.0 / d2)
+      sum.force := self + delta * (1.0 / d2)
     return sum)
 
 // Queries `[px, py, pz, radius]` against the prepared point BVH, returning
@@ -195,8 +245,9 @@ pub func crowd_steer_agent (ctx: CrowdContext) -> (agent: #[4; F32]): #[4; F32] 
   let radius = max 0.0 agent[3]
   let index = points.read ctx.storage ctx.stored
   let positions = &ctx.positions[..]
-  use nearest <~ points.nearest index pos
-  use force <~ separation index positions pos radius
+  let hits = nearby index positions pos radius
+  let nearest = if is_finite hits.closest then $Just hits.nearest else points.nearest index pos
+  let force = hits.force
   let nearest_idx = case nearest of
     $Just idx => U32.to_f32 idx
     $Nothing => -1.0
@@ -210,6 +261,82 @@ pub func crowd_steer_agent (ctx: CrowdContext) -> (agent: #[4; F32]): #[4; F32] 
     sy := self * scale
     sz := self * scale
   return #[nearest_idx, sx, sy, sz]
+
+// Interleaved x,y,z,radius input and nearest,x,y,z output. Keep nearby
+// agents adjacent to share tree nodes. The batch owns one traversal stack.
+pub func crowd_batch_into (ctx: CrowdContext) -> (queries: &[F32]) -> (out: own #[F32]): #[F32] =>
+  if queries.length % 4 != 0:
+    return @panic "crowd batch requires complete queries"
+  out := self.truncate 0
+  out := self.reserve queries.length
+  let index = points.read ctx.storage ctx.stored
+  let positions = &ctx.positions[..]
+  let stack: #[64; U32] = Array.create 64 0
+  let zero = simd.f32_splat 0.0
+  let one = simd.f32_splat 1.0
+  let epsilon = simd.f32_splat 0.000001
+  for group in 0..((queries.length / 4 + 3) / 4):
+    let start = group * 16
+    let n = min 4 ((queries.length - start) / 4)
+    let together = n == 4 and index.base > 0
+    for j in 0..n:
+      let i = start + j * 4
+      let r = queries[i + 3]
+      if not (is_finite queries[i] and is_finite queries[i + 1] and is_finite queries[i + 2] and is_finite (r * r)) or r <= 0.0:
+        together := false
+    if together:
+      let x = (queries[start], queries[start + 4], queries[start + 8], queries[start + 12])
+      let y = (queries[start + 1], queries[start + 5], queries[start + 9], queries[start + 13])
+      let z = (queries[start + 2], queries[start + 6], queries[start + 10], queries[start + 14])
+      let r = (queries[start + 3], queries[start + 7], queries[start + 11], queries[start + 15])
+      let r2 = simd.f32_mul r r
+      let initial = (zero, zero, zero, simd.u32_splat 0xFFFFFFFF, simd.f32_splat (1.0 / 0.0))
+      let (hits, scratch) = points.fold_four index x z r2 stack initial (func (own acc) -> id -> dx -> dz -> flat -> mask =>
+        let (sx, sy, sz, nearest, best) = acc
+        let ids = simd.u32_splat id
+        let wins = simd.u32_and mask (simd.u32_or (simd.f32_lt flat best)
+          (simd.u32_and (simd.f32_eq flat best) (simd.u32_lt ids nearest)))
+        let dy = simd.f32_sub y (simd.f32_splat positions[id].y)
+        let d2 = simd.f32_add (simd.f32_add (simd.f32_mul dx dx) (simd.f32_mul dy dy)) (simd.f32_mul dz dz)
+        let selected = simd.u32_and mask (simd.u32_and (simd.f32_gt d2 epsilon) (simd.f32_lt d2 r2))
+        let inv = simd.f32_div one d2
+        return (
+          simd.f32_select selected (simd.f32_add sx (simd.f32_mul dx inv)) sx,
+          simd.f32_select selected (simd.f32_add sy (simd.f32_mul dy inv)) sy,
+          simd.f32_select selected (simd.f32_add sz (simd.f32_mul dz inv)) sz,
+          simd.u32_select wins ids nearest, simd.f32_select wins flat best,
+        ))
+      stack := scratch
+      let (sx, sy, sz, nearest, _) = hits
+      let mag = simd.f32_sqrt (simd.f32_add (simd.f32_add (simd.f32_mul sx sx) (simd.f32_mul sy sy)) (simd.f32_mul sz sz))
+      let limit = simd.f32_splat ctx.max_force
+      let capped = simd.u32_and (simd.f32_gt mag limit) (simd.f32_gt mag epsilon)
+      let scale = simd.f32_select capped (simd.f32_div limit mag) one
+      let (a, b, c, d) = nearest
+      let (ax, bx, cx, dx) = simd.f32_mul sx scale
+      let (ay, by, cy, dy) = simd.f32_mul sy scale
+      let (az, bz, cz, dz) = simd.f32_mul sz scale
+      out := append_agent index queries start a ax ay az self
+      out := append_agent index queries (start + 4) b bx by bz self
+      out := append_agent index queries (start + 8) c cx cy cz self
+      out := append_agent index queries (start + 12) d dx dy dz self
+    else:
+      for j in 0..n:
+        let i = start + j * 4
+        let result = crowd_steer_agent ctx #[queries[i], queries[i + 1], queries[i + 2], queries[i + 3]]
+        out := self.extend_view (&result[..])
+  return out
+
+func append_agent (index: points.Index) -> (queries: &[F32]) -> (at: U32) -> (id: U32)
+  -> (x: F32) -> (y: F32) -> (z: F32) -> (out: own #[F32]) =>
+    let nearest = id
+    if id == 0xFFFFFFFF:
+      let pos = math.vec3 queries[at] queries[at + 1] queries[at + 2]
+      nearest := Maybe.unwrap_or 0xFFFFFFFF (points.nearest index pos)
+    out := self.push (if nearest == 0xFFFFFFFF then -1.0 else U32.to_f32 nearest)
+    out := self.push x
+    out := self.push y
+    return out.push z
 
 // ---------------------------------------------------------------- Kit 3: Heightfield sampling & normals
 

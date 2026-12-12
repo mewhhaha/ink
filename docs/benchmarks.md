@@ -15,6 +15,13 @@ memory data. Run GPU witnesses headlessly and sequentially.
 Developer benchmark tools stay outside the distributed source package; source
 contracts are in [architecture](architecture.md) and [the library API](squid.md).
 
+On Linux each size also reports `processCpuMilliseconds` and the raw
+`processCpuSamplesMs`. This clock sums CPU time across the benchmark
+process, including workers. It excludes time spent waiting for a core.
+Use elapsed time for latency. Check both clocks when the machine is busy
+or comparing worker counts. A parallel run can finish sooner and use
+more CPU time.
+
 ## Stream and branch storage
 
 Run `pen tool ink -- bench storage-input storage-audio storage-draw storage-replay storage-undo`.
@@ -23,8 +30,16 @@ to measure consuming a packed stream directly versus converting it to rows.
 Use `_rows` to check the cost when a producer can start with contiguous
 storage. Compare both elapsed time and committed guest memory.
 
+Run `pen tool ink -- bench storage-staged_host storage-packed_host` to
+compare complete packets with parameterized meshes, trailing vectors,
+spatial sounds and voices. Both workloads start with packed streams.
+The packet fixture compares every lane independently of the timing run.
+
 Replay forks the same command timeline 32 times and simulates each new
-eight-command suffix. Undo keeps 16 edited futures live after replacing
+eight-command suffix. Compare `replay_auto` with `replay_packed_copy`
+for a packed source. `replay_branch` starts with a sequence, which avoids
+the initial conversion when the producer already knows it will branch.
+Undo keeps 16 edited futures live after replacing
 the redo entry and decoding the preceding scene. Both check that the
 original timeline is intact. Sizes count commands or lanes per scene.
 
@@ -32,16 +47,48 @@ original timeline is intact. Sizes count commands or lanes per scene.
 
 Run `pen tool ink -- bench storage-crowd blend_sync_batch compound_batch render_streaming_batch nearest-points`.
 The crowd fixture checks every nearest index and horizontal force against
-a direct sum. The compound fixture checks mass, center, radius and inertia
+a direct sum. `storage-crowd_queries` includes the wire round trip and
+individual queries. `storage-crowd_batch` transfers local positions and
+groups four consecutive queries per traversal. The spatial order matters
+when measuring the benefit of shared traversal.
+
+Run `pen tool ink -- bench storage-streaming` with shuffled resident ages.
+The room case has enough space for the pending load. The full case must
+evict the oldest cell. Neither needs a full sort. The planner sorts on
+the second eviction and preserves input order among equal ages.
+
+The compound fixture checks mass, center, radius and inertia
 for a row of spheres. The 16,384-part case exposes cancellation in F32
 first moments. Compound summaries now accumulate mass, first moments
 and tensor entries in F64 and return F32 values.
 
 Use `SQUID_THREADS=1` and `SQUID_THREADS=2` for the same sizes and compiler.
-The local compiler emitted sequential code for these `<~` groups. Splitting
-individual part calculations into worker calls was substantially slower,
+Splitting individual part calculations into worker calls was substantially slower,
 so work stays grouped by compound. Parallel speedups depend on what the
 compiler dispatches and on the cost of copying captures.
+
+### Storage measurements on 12 December 2026
+
+Two paired Linux runs used `SQUID_THREADS=1`, CPU affinity 2–3, 20
+warmups and nine samples per size. Each interval below spans the two
+median process CPU times in milliseconds. Concurrent work made elapsed
+times noisy. For example, the original crowd workload took 14.3–18.4 ms
+of wall time and the batch took 5.3–8.9 ms. These are fixture results.
+
+| Workload | Reference CPU ms | Updated CPU ms | Committed guest KiB |
+| --- | ---: | ---: | ---: |
+| 2,048 nearby agents, individual queries | 8.91–9.68 | 7.27–7.60 | 512 → 512 |
+| Same queries, local four-agent batches | 8.91–9.68 | 3.31–3.66 | 512 → 448 |
+| 8,192 cells, one eviction | 1.07–1.15 | 0.116–0.131 | 448 → 384 |
+| 8,192 cells, room for the load | 1.03–1.13 | 0.110–0.124 | 448 → 384 |
+| 32 forks from 32,768 packed IDs | 0.146–0.147 | 0.020–0.021 | 768 → 448 |
+| 4,096 parameterized draws plus audio | 1.13–1.18 | 0.94–1.17 | 3,520 → 2,496 |
+
+Crowd and streaming compare Ink `476ea65` and compiler `c97833b837cc`
+with the updated library and compiler `89df57ff479f` (SHA-256 prefixes).
+Replay and host compare the two paths in the updated build. The host
+timings overlap. Its reliable gain was lower guest memory. Every replay
+kept the same committed memory after warmup.
 
 ## Ordering and selection
 
@@ -78,7 +125,7 @@ construction and result transfer.
 
 ## Incremental rendering and change streams
 
-Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incremental-group_hashes`.
+Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incremental-group_hashes incremental-record_hashes`.
 
 - Compare `pipeline-adaptive_`, `pipeline-tracked` and `pipeline-immediate`
   at 1%, 25%, 50% and 100% movement. The two `_cache` baselines use 1%.
@@ -96,6 +143,7 @@ Run `pen tool ink -- bench pipeline- incremental-event_ incremental-branch_ incr
   eight changes per branch and reads only those IDs. Compare the small and
   large sizes before choosing shared histories.
 - `incremental-group_hashes` runs two independent folds over borrowed groups.
+  `incremental-record_hashes` wraps each view and seed in a record.
   Compare automatic scheduling with `SQUID_THREADS=1` and `SQUID_THREADS=2`
   using the same Wasm hash and CPU affinity. Keep contention measurements
   separate from runs with idle workers.

@@ -150,6 +150,14 @@ fn bounded_call(f: &mut Fixture, w: &Workload, size: usize, deadline: Instant) -
         _ => anyhow::bail!("unsupported benchmark result"),
     })
 }
+// Process time includes worker threads and excludes time waiting to run.
+// Read it outside the wall-clock interval, especially for sub-ms fixtures.
+#[cfg(target_os = "linux")]
+fn process_time() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    clock_gettime(ClockId::ProcessCPUTime).try_into().unwrap()
+}
+
 pub fn run(filters: &[String]) -> Result<()> {
     let workloads: Vec<_> = workloads::workloads()
         .into_iter()
@@ -180,11 +188,17 @@ pub fn run(filters: &[String]) -> Result<()> {
                     w.name
                 );
             }
-            let mut milliseconds = Vec::new();
+            let mut milliseconds = Vec::with_capacity(samples);
+            #[cfg(target_os = "linux")]
+            let mut cpu_ms = Vec::with_capacity(samples);
             for _ in 0..samples {
+                #[cfg(target_os = "linux")]
+                let cpu = process_time();
                 let started = Instant::now();
                 let actual = bounded_call(&mut f, &w, size, deadline)?;
                 milliseconds.push(started.elapsed().as_secs_f64() * 1000.);
+                #[cfg(target_os = "linux")]
+                cpu_ms.push((process_time() - cpu).as_secs_f64() * 1000.);
                 ensure!(actual == expected, "{} replay changed", w.name);
             }
             let stats = summary(&milliseconds)?;
@@ -218,7 +232,20 @@ pub fn run(filters: &[String]) -> Result<()> {
                         .map(|before| (name.clone(), after.wrapping_sub(*before)))
                 })
                 .collect();
-            sizes.push(serde_json::json!({"size":size,"milliseconds":stats,"samplesMs":milliseconds,"nsPerUnit":stats.median*1e6/(size as f64).powi(w.dimension as i32),"witness":expected,"ownershipTraffic":traffic}));
+            let mut report = serde_json::json!({
+                "size": size,
+                "milliseconds": stats,
+                "samplesMs": milliseconds,
+                "nsPerUnit": stats.median * 1e6 / (size as f64).powi(w.dimension as i32),
+                "witness": expected,
+                "ownershipTraffic": traffic,
+            });
+            #[cfg(target_os = "linux")]
+            {
+                report["processCpuMilliseconds"] = serde_json::json!(summary(&cpu_ms)?);
+                report["processCpuSamplesMs"] = serde_json::json!(cpu_ms);
+            }
+            sizes.push(report);
             witnesses.push(expected);
         }
         let memory_before = f.guest.memory_bytes();

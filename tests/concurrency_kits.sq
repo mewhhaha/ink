@@ -1,3 +1,4 @@
+import * as math from "ink/math"
 import { Vec2 } from "std/vector"
 import * as test from "std/test"
 import * as kernel from "std/kernel"
@@ -182,4 +183,67 @@ test "spark simd and kernel kits":
   use test.holds "check 7" soft_ok
   use test.holds "check 8" upload_started
   use test.holds "check 9" (kernel.id bake_terrain != kernel.id steer_crowd)
+  return ()
+
+@[test.suite]
+test "crowd batch preserves scalar order, global nearest fallback and refit":
+  let ctx = kernel_kits.crowd_local #[math.vec3 1.0 0.0 0.0, math.vec3 (-1.0) 2.0 0.0, math.vec3 2.0 1.0 1.0] 0.2
+  let queries = #[
+    0.0, 0.0, 0.0, 3.0, 1.0, 7.0, 0.0, 0.2,
+    90.0, 0.0, 2.0, 1.0, 1.0, 0.0, 0.0, 4.0,
+    0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, -3.0,
+    1.0, 0.0, 1.0, 1.0 / 0.0, 0.0, 2.0, 1.0, 1.0,
+    1.2, 0.0, 0.0, 2.0,
+  ]
+  let out = kernel_kits.crowd_batch_into ctx (&queries[..]) #[99.0]
+  use test.holds "lowest ID wins ties" (out[0] == 0.0 and out[8] == 2.0)
+  let parity = true
+  for round in 0..2:
+    if round == 1:
+      let changes = #[math.vec3 20.0 1.0 0.0, math.vec3 10.0 1.0 0.0]
+      ctx := kernel_kits.crowd_update ctx #[0, 0] (&changes[..])
+      out := kernel_kits.crowd_batch_into ctx (&queries[..]) self
+      parity := self and (out[0] == 1.0 and out[8] == 0.0 and ctx.positions[0].x == 10.0)
+    for i in 0..(queries.length / 4):
+      let j = i * 4
+      let row = kernel_kits.crowd_steer_agent ctx #[queries[j], queries[j + 1], queries[j + 2], queries[j + 3]]
+      for lane in 0..4:
+        parity := self and (row[lane] == out[j + lane])
+  use test.holds "same IDs and forces before and after refit" parity
+  let empty = kernel_kits.crowd_local #[] 1.0
+  out := kernel_kits.crowd_batch_into empty (&queries[..]) self
+  use test.holds "empty neighbourhood" (out[0] == -1.0 and out[1] == 0.0)
+  return ()
+
+func acknowledge (kt: own kernel_transport.Access) -> (status: U32) =>
+  let value = U32.to_f32 kt.requests[0].id
+  let answers: #[events.Event] = #[
+    $events.ServiceAnswer { request: 0, status, value, length: 3 },
+    $events.ServiceData { request: 0, a: 1.0, b: 0.0, c: 0.0 },
+  ]
+  return kernel_transport.receive_events kt (&answers[..])
+
+@[test.suite]
+test "worker patch uses a committed base and falls back on eviction":
+  let kt = kernel_transport.owners ()
+  let cap: #[events.Event] = #[
+    $events.ServiceAnswer { request: 0, status: 0, value: 0.0, length: 6 },
+    $events.ServiceData { request: 0, a: 16384.0, b: 4.0, c: 1.0 },
+    $events.ServiceData { request: 0, a: 0.0, b: 0.0, c: 0.0 },
+  ]
+  kt := kernel_transport.receive_events kt (&cap[..])
+  let wire: #[F32] = Array.create 64 1.0
+  let base = kernel.fnv1a64_f32s (&wire[..])
+  for step in 0..3:
+    let (_, next) = kernel_transport.ensure_context kt 1 kernel.zero_hash base (&wire[..])
+    kt := acknowledge next 0
+  wire[23] := 12.0
+  let hash = kernel.fnv1a64_f32s (&wire[..])
+  let dirty = #[23]
+  let (_, patch) = kernel_transport.ensure_changes kt 1 kernel.zero_hash hash (&wire[..]) (&dirty[..])
+  use test.holds "one changed lane" (patch.requests[0].c == 0.0 and patch.requests[0].values.count == 20
+    and patch.payload[18] == 23.0 and patch.payload[19] == 12.0)
+  kt := acknowledge patch 1
+  let (_, retry) = kernel_transport.ensure_changes kt 1 kernel.zero_hash hash (&wire[..]) (&dirty[..])
+  use test.holds "full retry" (retry.requests[0].c == 1.0 and retry.requests[0].values.count == 14 and retry.upload_wire[23] == 12.0)
   return ()

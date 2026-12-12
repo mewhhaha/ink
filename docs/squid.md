@@ -56,6 +56,18 @@ Input retains the final event's transient state. Route events one at a time
 when every intermediate press matters. Physics trigger diffs and 2D steps
 produce `%[triggers.Event]`. Iterate them directly and only use `.to_array`
 for indexed access. For contiguous audio and draw buffers keep using views.
+At the Pen boundary, `host.append_frame_with_streams` appends packed draws,
+sounds and voices after each corresponding frame section. Draw spans still
+refer to the frame's vector pool. Supply empty streams for unused sections.
+
+For packed U32 command IDs, `history.record` starts a log. Pass the log
+returned by `history.play log first end state apply` to the next call.
+Whole playback reads the packed stream directly. Partial playback indexes
+frozen rows once. `history.fork log prefix edits` returns the parent and
+the speculative future, sharing those rows through a sequence. The compiler
+rejects freezing an open generic array with `OWN_FUNCTION_VALUE`. Use a
+concrete row type at that boundary. For generic commands or a known
+branching workflow, start with a sequence.
 
 Use `history.branch prefix commands edits` for a replay timeline. Replay a
 half-open interval with `history.replay commands first end state apply`.
@@ -71,21 +83,19 @@ Slicing its sequence explicitly avoided this cost.
 
 Adjacent `use a <~ ...` and `use b <~ ...` defer independent work until the
 results are needed. Ink uses this for independent reservations, track
-samples, crowd queries, compound inertia and radius, and streaming sorts.
+samples, trigger sorting, compound inertia and radius, and streaming sorts.
 These batches can execute locally in source order. The main savings in
 the local builds come from blending in one pass, folding neighbours
 without a hit list, and keeping distance keys only for load candidates.
 Keep dependent edits in source order. For pure, allocation-free work,
-Squid can emit `squid:par::dispatch`. Pass shareable captures such as
-scalars or individual `&[T]` ranges. Wrapping the same views in a record
-can leave a batch sequential. See the [two group folds](../tests/perf/relationship_batches.sq).
+Squid can emit `squid:par::dispatch`. Plain inline records and tuples can capture multiple
+guest views of flat elements. The compiler describes their exact ranges
+in the worker packet, up to 32 spans. Boxed records and indirect elements
+in records stay local. See the [two group folds](../tests/perf/relationship_batches.sq).
 
-Check both a direct caller and a consumer that imports the module but
-never calls the deferred helper. With the local compiler, deferring two
-calls to `physics/triggers.canonical` inside `diff` left the dispatch
-import without the required `squid:par_run` export in a 2D world fixture
-using only `step`. Pen rejected that module at load time. Keep that pair
-sequential until the compiler emits matching imports and exports.
+Check both a direct caller and a consumer that imports a deferred helper
+without calling it. Squid now exports `squid:par_run` whenever it imports
+dispatch, even when specialization leaves no worker table.
 
 Native Pen uses Wasmtime for these modules. Automatic dispatch compares
 local and worker wall time per call site and transfer size class. It includes
@@ -671,6 +681,21 @@ prepared immutable contexts (`KernelPool`) and isolated stateful `#process`
 workers (`Processes`); legacy `pen/workers` and `pen/worker_session` callback
 adapters are retired. Workers never share a live ECS world; callers revalidate
 application revisions before accepting stale results.
+
+For local crowds, transfer finite positions to `kernel_kits.crowd_local`.
+Use `crowd_update` with changed IDs and new positions while membership
+stays fixed. Rebuild if movement spoils spatial locality. `crowd_batch_into`
+takes interleaved x, y, z, radius lanes and replaces the output with nearest
+ID (or -1) and three separation lanes per query. Group nearby queries in
+fours to reuse the tree traversal. Nearest distance uses x/z, with the
+lowest ID winning ties. Separation uses all three coordinates.
+
+For copied workers, `kernel_kits.dispatch_changes` takes changed F32 lane
+indices relative to the last acknowledged context. Pass the complete new
+wire view and its hash. The transport sends offset/value pairs when they
+fit in one request and save bandwidth. A missing base, changed layout or
+rejected patch triggers a full upload on retry. Pen verifies the whole
+image before committing it. The host still copies and hashes that image.
 
 ## Persistence and generated codecs
 

@@ -1,3 +1,4 @@
+import * as streaming from "ink/render/streaming"
 import * as kits from "ink/kernel_kits"
 import * as input from "ink/input"
 import * as window from "ink/events"
@@ -222,3 +223,56 @@ io crowd_queries (size: U32): #[F32] =>
     results := self.push sample[0]
     results := self.push sample[1]
   return results
+
+io crowd_batch (size: U32): #[F32] =>
+  let positions = @array.generate size (func (i: U32) => math.vec3 (U32.to_f32 i) 0.0 0.0)
+  let context = kits.crowd_local positions 10.0
+  let queries = Array.create (size * 4) 0.0
+  for i in 0..size:
+    queries[i * 4] := U32.to_f32 i + 0.25
+    queries[i * 4 + 3] := 16.0
+  let output: #[F32] = #[]
+  output := kits.crowd_batch_into context (&queries[..]) self
+  let results: #[F32] = Array.with_capacity (size * 2)
+  for i in 0..size:
+    results := self.push output[i * 4]
+    results := self.push output[i * 4 + 1]
+  return results
+
+func streaming_plan (size: U32) -> (budget: U32) =>
+  let cells = @array.generate size (func (i: U32) =>
+    let center = if i == 0 then math.zero3 else math.vec3 2.0 0.0 0.0
+    return $streaming.Cell { id: i, center, radius: 0.0, bytes: 4, resident: i != 0, last_used_frame: if i == 1 then 0 else i * 2654435761 })
+  let $Just plan = streaming.plan_cells math.zero3 1.0 3.0 budget cells else:
+    return @panic "invalid streaming plan"
+  return #[plan.load.length, plan.load[0], plan.evict.length, plan.resident_bytes, if plan.evict.length == 0 then 0 else plan.evict[0]]
+
+io streaming_room (size: U32) => streaming_plan size (size * 4)
+io streaming_full (size: U32) => streaming_plan size (size * 4 - 4)
+
+io replay_auto (size: U32): #[U32] =>
+  let commands: %[U32] = Packed.with_capacity size
+  for i in 0..size:
+    commands := self.push i
+  let base = history.record commands
+  let sum = 0u32
+  for i in 0..32:
+    let (parent, fork) = history.fork base size %[i, 1, 2, 3, 4, 5, 6, 7]
+    base := parent
+    let (_, next) = history.play fork size (size + 8) sum add
+    sum := next
+  let (_, last) = history.play base (size - 1) size 0u32 add
+  return #[size, last, sum]
+
+io replay_packed_copy (size: U32): #[U32] =>
+  let commands: %[U32] = Packed.with_capacity size
+  for i in 0..size:
+    commands := self.push i
+  let base = Packed.to_array commands
+  let sum = 0u32
+  for i in 0..32:
+    let fork = @copy base
+    fork := self.extend_packed %[i, 1, 2, 3, 4, 5, 6, 7]
+    for j in size..fork.length:
+      sum := add sum fork[j]
+  return #[base.length, base[size - 1], sum]

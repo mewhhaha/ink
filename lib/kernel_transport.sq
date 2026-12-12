@@ -496,6 +496,17 @@ pub func ensure_context (transport: own Access)
   -> (binding_hash: kernel.Hash64)
   -> (geom_hash: kernel.Hash64)
   -> (wire_ctx: &[F32]): (Bool, Access) =>
+    let none: #[U32] = #[]
+    return ensure_changes transport kernel_id binding_hash geom_hash wire_ctx (&none[..])
+
+// Changes are absolute F32 lane indices against the last committed version.
+// The complete wire image remains available for initial upload or recovery.
+pub func ensure_changes (transport: own Access)
+  -> (kernel_id: U32)
+  -> (binding_hash: kernel.Hash64)
+  -> (geom_hash: kernel.Hash64)
+  -> (wire_ctx: &[F32])
+  -> (changes: &[U32]): (Bool, Access) =>
     if not (cap_active transport):
       return (false, transport)
     let s = transport.state[0]
@@ -550,8 +561,8 @@ pub func ensure_context (transport: own Access)
         let take = min chunk_cap (up.total_words - chunk_off)
         let start = transport.payload.length
         transport.payload := push_hash_lanes self s.host_epoch
-        for i in 0..take:
-          transport.payload := self.push transport.upload_wire[up.wire_start + chunk_off + i]
+        let first = up.wire_start + chunk_off
+        transport.payload := self.extend_view (&transport.upload_wire[first..first + take])
         let (id, transport) = push_request transport op_ctx_chunk kernel_id (U32.to_f32 kernel_id) seq_lo (U32.to_f32 up.next_chunk) seq_hi start (4 + take) 2
         up.waiting_id := id
         transport.uploads[slot_idx] := up
@@ -581,39 +592,22 @@ pub func ensure_context (transport: own Access)
       s.upload_seq := seq + 1
     transport.state[0] := s
 
-    // Stage wire_ctx into upload_wire, compacting out inactive slices so alternating
-    // uploads cannot grow upload_wire without bound.
-    let other_active = false
-    for i in 0..transport.uploads.length:
-      if i != slot_idx and (transport.uploads[i].stage == stage_begin_sent or transport.uploads[i].stage == stage_chunking):
-        other_active := true
-        break
-    if not other_active:
-      transport.upload_wire := self.truncate 0
-    else:
-      let compacted: #[F32] = #[]
-      for i in 0..transport.uploads.length:
-        if i != slot_idx and (transport.uploads[i].stage == stage_begin_sent or transport.uploads[i].stage == stage_chunking):
-          let other = transport.uploads[i]
-          let new_start = compacted.length
-          let avail = if other.wire_start <= transport.upload_wire.length
-            then min other.total_words (transport.upload_wire.length - other.wire_start)
-            else 0
-          for k in 0..avail:
-            compacted := self.push transport.upload_wire[other.wire_start + k]
-          other.wire_start := new_start
-          transport.uploads[i] := other
-      transport.upload_wire := self.truncate 0
-      for i in 0..compacted.length:
-        transport.upload_wire := self.push compacted[i]
-    let wire_start = transport.upload_wire.length
-    for i in 0..wire_ctx.length:
-      transport.upload_wire := self.push wire_ctx[i]
     let total_words = wire_ctx.length
     let chunk_cap = if s.max_service_data > 4
       then min max_chunk_payload_floats (s.max_service_data - 4)
       else 1
     let total_chunks = if total_words == 0 then 0 else (total_words + chunk_cap - 1) / chunk_cap
+    let service_limit = min max_service_data_default s.max_service_data
+    let patch = up.stage == stage_ready and kernel.same_hash up.binding_hash binding_hash
+      and up.total_words == total_words and changes.length > 0
+      and changes.length <= (service_limit - 18) / 2
+      and 4 + changes.length * 2 < total_words
+    let wire_start = 0u32
+    if patch:
+      total_chunks := 0
+    else:
+      transport := stage_wire self slot_idx wire_ctx
+      wire_start := transport.upload_wire.length - total_words
     let (seq_lo, seq_hi) = kernel.pack_u32 seq
     let (w_lo, w_hi) = kernel.pack_u32 total_words
     let start = transport.payload.length
@@ -622,7 +616,13 @@ pub func ensure_context (transport: own Access)
     transport.payload := push_hash_lanes self binding_hash
     transport.payload := self.push w_lo
     transport.payload := self.push w_hi
-    let (id, transport) = push_request transport op_ctx_begin kernel_id (U32.to_f32 kernel_id) seq_lo (U32.to_f32 total_chunks) seq_hi start 14 2
+    if patch:
+      transport.payload := push_hash_lanes self up.geom_hash
+      for i in changes:
+        transport.payload := self.push (U32.to_f32 i)
+        transport.payload := self.push wire_ctx[i]
+    let length = transport.payload.length - start
+    let (id, transport) = push_request transport op_ctx_begin kernel_id (U32.to_f32 kernel_id) seq_lo (U32.to_f32 total_chunks) seq_hi start length 2
     transport.uploads[slot_idx] := $Upload {
       kernel_id,
       binding_hash,
@@ -637,6 +637,31 @@ pub func ensure_context (transport: own Access)
       commit_retried: false,
     }
     return (false, transport)
+
+func staged (up: Upload) =>
+  return up.total_chunks > 0 and (up.stage == stage_begin_sent or up.stage == stage_chunking)
+
+// Keep only chunks that are still in flight. A sparse revision has no
+// staged words, even while waiting for its begin/commit acknowledgements.
+func stage_wire (transport: own Access) -> (slot: U32) -> (wire: &[F32]): Access =>
+  let keep = false
+  for i in 0..transport.uploads.length:
+    if i != slot and staged transport.uploads[i]:
+      keep := true
+      break
+  if keep:
+    let compacted: #[F32] = #[]
+    for i in 0..transport.uploads.length:
+      if i != slot and staged transport.uploads[i]:
+        let other = transport.uploads[i]
+        let start = other.wire_start
+        transport.uploads[i].wire_start := compacted.length
+        compacted := self.extend_view (&transport.upload_wire[start..start + other.total_words])
+    transport.upload_wire := compacted
+  else:
+    transport.upload_wire := self.truncate 0
+  transport.upload_wire := self.extend_view wire
+  return transport
 
 // Queues a `RUN_BATCH` request for `(kernel_id, binding_hash, geom_hash)`.
 pub func enqueue_batch (transport: own Access)
