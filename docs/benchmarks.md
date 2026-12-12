@@ -565,3 +565,81 @@ Gdev    beb8f705da24647a57bec310331218da2ebc2ae5fafc4cb438e31a317a123ff4
 WGSL    6884003217d0a5c6179e8e7eb1be331a10594aeb9d37b6052e6aecf3314a2d55
 Plan    18e4455be4b980395ee00b8d98d6faf06439b6aa0c01b3901041c23138eaf446
 ```
+
+### Host submission and forward lighting
+
+Pen `d97620f` adds a `submission` line to `PEN_FRAME_TIMES=1`. Its
+seven wall-clock intervals separate setup, batches, item preparation,
+resources, command recording, finishing the encoder and submitting the
+buffer. The last two can include waits. Use `PEN_GPU_TIMES=1` separately
+when investigating GPU passes.
+
+We tested three ways to reduce submission work on the frozen Wchair
+movement and Gdev editor replays above.
+
+- Sorting opaque draws by depth within material batches changed Wchair
+  scene time from 1.915 to 1.799 ms in one pair and from 1.760 to
+  1.982 ms in the reverse pair. We dropped it.
+- Splitting after shadows and finishing the two command buffers on
+  separate threads cut median Wchair finish time from 1.868 to 1.294 ms.
+  Submission rose from 0.717 to 1.449 ms. The frame took 4.402 and
+  4.446 ms respectively. Repeated Gdev runs also failed to show a
+  consistent frame gain. We removed the worker.
+- Checking GPU batches against each local shadow face on the CPU
+  eliminated some empty draws. With six faces the shadow pass took
+  0.425 and 0.427 ms before, 0.426 and 0.423 ms after. We kept GPU
+  culling alone.
+
+Pen `d7cf858` shares the environment lookup between base and layered
+materials, skips shadow sampling when a light's strength is zero and
+simplifies direction and weight calculations for the eight live probe
+corners. The diffuse product precedes the reflection lookup to preserve
+the base lobe's floating-point rounding. Both the 1,200-case comparison
+and rendered material reference passed.
+
+The comparison uses the same Wchair and Gdev exports as the incremental
+probe benchmark, Pen `636d687` as the reference, CPUs 2–5 and a 1280×720
+headless Vulkan target on the RTX 4080 SUPER. Each of three pairs dropped
+120 warmup frames, leaving 644 Wchair and 274 Gdev frames per run. We
+reversed the order for the middle pair. The table gives medians of the
+three per-run statistics in milliseconds. Both sets logged host times.
+Only the GPU rows used GPU timestamps. Their asynchronous readbacks
+can repeat across frames.
+
+| Time in ms | Wchair before | Wchair after | Gdev before | Gdev after |
+|---|---:|---:|---:|---:|
+| GPU scene median | 1.813 | 1.630 | 0.440 | 0.438 |
+| GPU total median | 4.556 | 4.225 | 1.452 | 1.535 |
+| Frame median | 4.490 | 4.152 | 1.139 | 1.104 |
+| Frame p95 | 6.141 | 6.902 | 2.224 | 2.245 |
+
+Wchair scene times fell in all three pairs (1.813 → 1.630, 1.796 →
+1.585, 1.846 → 1.662 ms). Gdev's named pass times changed little.
+The GPU total includes gaps between passes. In three more Gdev pairs
+with only GPU timestamps enabled and reversed starting order, the
+median GPU total went from 1.720 to 1.501 ms. The two sets disagree
+on the direction of the change in total time.
+
+There was no reliable reduction in slow frames. Wchair p95s were
+5.65, 6.14 and 21.05 ms before and 9.18, 5.59 and 6.90 ms after.
+On the slowest 5% of frames in the first updated run, median queue
+submission time was 5.85 ms. In the next two runs it was 0.49 and
+0.56 ms, and finishing commands took 2.88 and 3.86 ms. Median batch
+preparation stayed below 0.10 ms on those frames. More work on CPU
+batch caching alone would have little impact here.
+
+Draw counts matched throughout the six original GPU-timed pairs. Mean
+absolute differences between final captures were 0.406–0.411 RGB
+levels out of 255 for Wchair (0.403–0.407 between baseline repeats)
+and 0.00031–0.00034 for Gdev.
+
+SHA-256 witnesses for the local builds and shader sources follow. The
+builds include concurrent checkout changes.
+
+```text
+Before  79a594a6b51a81eae9943b16cfebba1652d73bed34a549af61feec53a58ebc11
+After   2274278b61b4f72fe8520bf2ac94c741ed73b2baf504de213aa67d3c5952fa4e
+Surface 04f0629c2ee4d7724299ade1fc4dceca2b135582a5ddd12bc20eb43370e5f77c
+Env     e8ffd3eadf8dd4e1f29e788ac238a3dd037d5579191b091178368fc8c48476c3
+Lights  cf78bea75d63acc68c945d27e1ac310ce49f9056f30cfcaa52736bacdbcdc059
+```
