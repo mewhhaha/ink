@@ -114,10 +114,14 @@ pub func initial view =>
 
 pub func text_view words => words.view 0 words.length
 
-pub func solid_at (source: BrushSource) -> entity =>
+func stored_at (source: BrushSource) -> (entity: U32): Maybe brush.Stored =>
   if entity < source.length:
-    if let $Just row = source.rows.at entity:
-      return $Just (brush.unpack row source.faces)
+    return source.rows.at entity
+  return $Nothing
+
+pub func solid_at (source: BrushSource) -> entity =>
+  if let $Just row = stored_at source entity:
+    return $Just (brush.unpack row source.faces)
   return $Nothing
 
 pub func read_state access -> _unit =>
@@ -316,9 +320,8 @@ pub func playing access => func () =>
 // The selected brush, while it exists.
 pub func selection_of (selected: Maybe U32) -> (solids: BrushSource) =>
   if let $Just entity = selected:
-    if entity < solids.length:
-      if let $Just row = solids.rows.at entity:
-        return $Just (entity, brush.unpack row solids.faces)
+    if let $Just row = stored_at solids entity:
+      return $Just (entity, brush.unpack row solids.faces)
   return $Nothing
 
 pub func selection (state: Editor) =>
@@ -327,16 +330,27 @@ pub func selection (state: Editor) =>
 // The nearest brush in front of `ray`: entity, distance and the face it hits.
 // Brushes around the ray's origin are skipped, so the camera sees out of them.
 pub func nearest (solids: BrushSource) => func ray =>
+  return nearest_hit solids ray false
+
+// For occlusion, a brush enclosing the camera blocks even at distance zero.
+pub func unobstructed_distance (solids: BrushSource) -> (ray: math.Ray) -> (limit: F32): F32 =>
+  if let $Just (_, distance, _) = nearest_hit solids ray true:
+    return min limit distance
+  return limit
+
+func nearest_hit (solids: BrushSource) -> (ray: math.Ray) -> (include_inside: Bool): Maybe (U32, F32, U32) =>
   let best = $Nothing
   for index in 0..solids.length:
-    let candidate = case solid_at solids index of
-      $Just solid => brush.hit_faces ray (brush.world_faces solid)
-      $Nothing => $Nothing
-    best := case candidate, self of
-      $Just (distance, _), _ if distance <= 0.0 => self
-      $Just (distance, _), $Just (_, closest, _) if distance >= closest => self
-      $Just (distance, face), _ => $Just (index, distance, face)
-      $Nothing, _ => self
+    if let $Just stored = solids.rows.at index:
+      if let $Just (distance, face) = brush.hit_stored ray stored solids.faces:
+        if distance == 0.0:
+          if include_inside:
+            return $Just (index, distance, face)
+          continue
+        if let $Just (_, closest, _) = best:
+          if distance >= closest:
+            continue
+        best := $Just (index, distance, face)
   return best
 
 pub func point_at (ray: math.Ray) => func distance => ray.origin + ray.direction * distance
@@ -482,9 +496,9 @@ pub func vertical_held (controls: input.Input) => return
 pub func draw_start access -> under -> ray =>
   let solids = brushes access ()
   return case under of
-    $Just (entity, distance, face) => case solid_at solids entity of
-      $Just solid => do:
-        let normal = (brush.world_faces solid)[face].normal
+    $Just (entity, distance, face) => case stored_at solids entity of
+      $Just stored => do:
+        let normal = (brush.world_face stored solids.faces face).normal
         let axis = math.Axis.dominant normal
         break $Just (point_at ray distance, axis, sign (axis.coordinate normal))
       $Nothing => $Nothing

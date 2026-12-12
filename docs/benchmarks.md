@@ -758,3 +758,58 @@ Graph new  05b42d12484eea5a3ddb6210d7fed6818c93dd0d0bf12feac457c5bece639572
 Editor old 8794d1a942844bc2ab409043be338eb6a05a272cf529ac0ba5cd016244e0096e
 Editor new 8a318810cc6ed60e8a5e60ce0e7ddbadc74ae9a69770ed1f0d1a2cc4a7f20596
 ```
+
+## Picking from packed brushes
+
+Run `pen tool ink -- bench brush_scan brush_ceiling "editor picking and view projection"`.
+The two scans build a shared face pool and cast 16 rays per call. Every
+fourth column has a rotated box and every fourth ray misses. The ceiling
+case follows Wchair's rule for hiding raised boxes. The Rust reference
+checks the selected row, distance and local face index for each ray,
+plus the Z component of the placement normal for ceiling picks.
+
+The reference used Ink `f0a8b36` with the new workloads. Its ceiling
+loop unpacked each row, tested the lower world bound, generated the
+world planes, then intersected the ray. Both builds used the same
+native runner and Squid compiler. We alternated build order across
+three pairs on CPUs 2–3 with one Squid thread. Times are medians of
+the three process CPU medians in milliseconds, each from nine samples
+after 20 warmups. The machine was shared.
+
+| Workload | Count | Before | After |
+| --- | ---: | ---: | ---: |
+| Editor scan | 16 brushes | 0.086 | 0.021 |
+| | 128 brushes | 0.668 | 0.149 |
+| | 512 brushes | 2.673 | 0.602 |
+| Ceiling scan | 16 brushes | 0.156 | 0.031 |
+| | 128 brushes | 1.160 | 0.194 |
+| | 512 brushes | 4.695 | 0.759 |
+| Existing pick and projection | 1,024 iterations | 0.712 | 0.594 |
+
+The direct scan reads the stored span and clips against one transformed
+plane at a time. A miss can stop early. Wchair computes exact bounds
+only when the hit is closer than its current selection. All returned
+values matched across builds and sizes. Wasm memory stayed at 192 KiB
+for each scan and 64 KiB for the projection workload, with no replay
+growth. These timings include setup and cover whole batches of rays.
+
+A separate shortcut for brushes without rotation gave inconsistent
+results and was dropped. At 16 brushes the full ceiling scan now costs
+about 31 microseconds for 16 rays including setup. A persistent spatial
+index could skip distant rows in larger scenes, but would need updates
+for moves, rotations, clipping and undo. The small-scene measurements
+leave little time to recover that maintenance cost.
+
+SHA-256 witnesses follow.
+
+```text
+Compiler    2866a8cad2a58535c27b097eaec892180d3058b118425e3e0ba6ecf73c8e4909
+Fixture old 126498247ef4058a96348c86aaabc8c0fd53415a58885a2e572f45e3b22dbc68
+Fixture new b10767af4d4bfac408f03d98b7eb7a83081c7ffb4036a761d0c51a2c5a3f5292
+Brush old   3534dd963f84d0f46b61fe37bf69551f621fc8df50bbd6ca64c6e2520f1b7af8
+Brush new   9d5be0ed9daf98fbb1236fde73e5a5a9fb51a3abfbf04af9a9fe8ac7e18a3f86
+Editor old  789d17c1d0a305d9f4bcc3fe775b6500a45880796667f284b2b8768cb4000906
+Editor new  c4c0013157cb46738d31078286a2e1d2e6983b14e73540aaa0b2949e1a75fd73
+Wasm old    bde6d1e025adbc502f26f8b61b15a5a9c0506a8e7a3437c171a8a6d011cce11b
+Wasm new    e94e019bd55b082072fa513c28d87a95424af70c36a2d79c58f6338620b686b2
+```

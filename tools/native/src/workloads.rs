@@ -1069,6 +1069,19 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         }
         "../tests/migrated_geometry.sq" => {
             match entry {
+                "brush_scan" | "brush_ceiling" => {
+                    let clipped = entry == "brush_ceiling";
+                    let mut expected = Vec::new();
+                    for col in 0..16 {
+                        if col % 4 == 3 || (clipped && col % 8 == 4) {
+                            expected.extend([s, 10000., 0., 0.]);
+                        } else {
+                            let face = if col % 4 == 0 { 5. } else { 4. };
+                            expected.extend([s - 16. + col as f64, 4., face, f64::from(clipped)]);
+                        }
+                    }
+                    eq(expected);
+                }
                 "brushes" => eq(vec![8. * s, s * (s + 1.) / 2.]),
                 "lighting" => {
                     let smooth = |lo: f64, hi: f64, x: f64| {

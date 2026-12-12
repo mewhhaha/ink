@@ -223,6 +223,54 @@ func nearest_brush (rows: ecs.PoolRead brush.Stored)
   -> (ray: math.Ray) => return
     editor.nearest ($editor.BrushSource { rows, faces, length: rows.length }) ray
 
+// Sweep 16 pointer rays across a packed scene. Every fourth ray misses,
+// half-turns reverse the entry face, and the ceiling hides raised boxes.
+func scan_boxes (count: U32) -> (clipped: Bool): #[F32] =>
+  let rows: ecs.Pool brush.Stored = ecs.pool ()
+  let pool: #[render.Face] = Array.with_capacity (count * 6)
+  let shape = brush.box (math.vec3 (-1.0) (-1.0) (-1.0)) math.one3 2
+  for i in 0..count:
+    let (row, next_pool) = brush.pack shape pool
+    pool := next_pool
+    row.offset := math.vec3 (U32.to_f32 (i % 16 * 4)) (if i % 8 == 4 then 1.0 else 0.0) (U32.to_f32 (i / 16 * 4))
+    if i % 4 == 0:
+      row.rotation := $math.Quat { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    rows := ecs.put_raw_row self i row
+  let out: #[F32] = #[]
+  for col in 0..16:
+    let x = U32.to_f32 (col * 4) + (if col % 4 == 3 then 2.0 else 0.0)
+    let ray = $math.Ray { origin: math.vec3 x 0.5 (U32.to_f32 (count / 16 * 4) + 1.0), direction: math.vec3 0.0 0.0 (-1.0) }
+    let source = ecs.rows rows
+    let faces = &pool[0..pool.length]
+    let best = 10000.0
+    let index = count
+    let face = 0
+    let normal = 0.0
+    if clipped:
+      for i in 0..count:
+        if let $Just stored = source.at i:
+          if let $Just (distance, f) = brush.hit_stored ray stored faces:
+            if distance > 0.05 and distance < best:
+              let (low, _) = brush.world_bounds (brush.unpack stored faces)
+              if low.y >= 0.0:
+                continue
+              best := distance
+              index := i
+              face := f
+              normal := (brush.world_face stored faces f).normal.z
+    else if let $Just (i, distance, f) = nearest_brush source faces ray:
+      best := distance
+      index := i
+      face := f
+    out := self.push (U32.to_f32 index)
+    out := self.push best
+    out := self.push (U32.to_f32 face)
+    out := self.push normal
+  return out
+
+io brush_scan (count: U32): #[F32] => scan_boxes count false
+io brush_ceiling (count: U32): #[F32] => scan_boxes count true
+
 func picking_view_step (face_pool: own #[render.Face]): (U32, U32, F32, #[render.Face]) =>
   let rows: ecs.Pool brush.Stored = ecs.pool ()
   let ray = view.viewport_ray lens camera 320.0 240.0 640.0 480.0

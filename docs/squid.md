@@ -776,8 +776,15 @@ Prepared and rebuilt worlds are bit-identical on meshes.
 
 `shapes.Geometry` aliases six named point/plane/ring/index/height/source-plane
 owners. StoredShape/StoredPoly contain spans; logical geometry borrows them.
-Brush edits take destination face pool first; Stored brushes hold fixed
+Brush edits take the destination face pool first. Stored brushes hold fixed
 placement and spans. Editor drag origins require independently copied faces.
+For picking, `brush.hit_stored ray row faces` reads the span directly. It
+returns the world-space ray parameter and local face index. Use
+`brush.world_face row faces index` for the corresponding world plane.
+A ray starting inside a brush returns zero and the exit face.
+`editor.nearest source ray` skips those hits so the editor can see out.
+`editor.unobstructed_distance source ray limit` counts them as blockers
+and caps the result at the supplied limit.
 
 Scene Sources carry world pose, collider, optional rigid/walker and borrowed
 planes. Persistent authored source storage splits optional `Rigid`/`Walker`

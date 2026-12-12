@@ -41,10 +41,14 @@ pub func pack (brush: Brush) -> (faces: own #[render.Face]): (Stored, #[render.F
     offset: brush.offset, rotation: brush.rotation
   }, faces)
 
-pub func unpack (stored: Stored) -> (faces: &[render.Face]): Brush =>
+func stored_faces (stored: Stored) -> (faces: &[render.Face]): &[render.Face] =>
   if stored.faces_start > faces.length or stored.faces_count > faces.length - stored.faces_start:
     return @panic "brush face span is outside its pool"
-  let unpacked: #[render.Face] = @storage.extend (Array.with_capacity stored.faces_count) (&faces[stored.faces_start..stored.faces_start + stored.faces_count])
+  return &faces[stored.faces_start..stored.faces_start + stored.faces_count]
+
+pub func unpack (stored: Stored) -> (faces: &[render.Face]): Brush =>
+  let source = stored_faces stored faces
+  let unpacked: #[render.Face] = @storage.extend (Array.with_capacity source.length) source
   return $Brush {
     faces: unpacked,
     min: stored.min, max: stored.max, offset: stored.offset, rotation: stored.rotation
@@ -349,16 +353,23 @@ pub func plane_to_shape (brush: Brush) => func (plane: render.Face) => $render.F
   material: plane.material,
 }
 
+@[inline]
+func place_face (rotation: math.Quat) -> (offset: Vec3) -> (plane: render.Face): render.Face =>
+  let n = plane.normal
+  let (x, y, z) = math.rotate_parts rotation.x rotation.y rotation.z rotation.w n.x n.y n.z
+  return $render.Face { normal: math.vec3 x y z, distance: plane.distance + (x * offset.x + y * offset.y + z * offset.z), material: plane.material }
+
+// Read a single world plane, e.g. the entry face returned by hit_stored.
+pub func world_face (stored: Stored) -> (faces: &[render.Face]) -> (index: U32): render.Face =>
+  let source = stored_faces stored faces
+  return place_face stored.rotation stored.offset source[index]
+
 // The faces where the brush stands.
 pub func world_faces (brush: Brush) =>
   let rotation = brush.rotation
   let offset = brush.offset
   let faces = brush.faces
-  return @array.generate faces.length (func (i: U32) =>
-    let plane = faces.at i
-    let n = plane.normal
-    let (x, y, z) = math.rotate_parts rotation.x rotation.y rotation.z rotation.w n.x n.y n.z
-    return $render.Face { normal: math.vec3 x y z, distance: plane.distance + (x * offset.x + y * offset.y + z * offset.z), material: plane.material })
+  return @array.generate faces.length (func (i: U32) => place_face rotation offset (faces.at i))
 
 pub func turned (brush: Brush) => abs brush.rotation.w < 0.9999999
 
@@ -505,47 +516,57 @@ pub func hit (ray: math.Ray) => func (brush: Brush) => hit_faces ray brush.faces
 
 // `hit` for the solid bounded by `faces`, such as world_faces.
 pub func hit_faces (ray: math.Ray) => func faces =>
-  let source: &[render.Face] = faces.view 0 faces.length
-  if not (valid_faces source and math.finite3 ray.origin and math.finite3 ray.direction):
-    return $Nothing
-  let near = -1e30
-  let far = 1e30
-  let entry = 0
-  let exit = 0
-  let missed = false
-  let ox = ray.origin.x
-  let oy = ray.origin.y
-  let oz = ray.origin.z
-  let dx = ray.direction.x
-  let dy = ray.direction.y
-  let dz = ray.direction.z
-  for index in 0..source.length:
-    let plane: render.Face = source.at index
-    let n = plane.normal
-    let facing = n.x * dx + n.y * dy + n.z * dz
-    let outside = n.x * ox + n.y * oy + n.z * oz - plane.distance
-    if not (is_finite facing and is_finite outside):
-      missed := true
-    else abs facing < 0.0000001:
-      if outside > 0.0:
-        missed := true
-    else:
-      let crossing = -outside / facing
-      if not (is_finite crossing):
-        missed := true
-      else facing < 0.0:
-        if crossing > near:
-          entry := index
-        near := max self crossing
+  return clip_ray ray (faces.view 0 faces.length) false math.Quat.identity math.zero3
+
+// Same world-space rounding and local face index as hit_faces on world_faces.
+// Read the packed span in place and transform only planes reached by the ray test.
+pub func hit_stored (ray: math.Ray) -> (stored: Stored) -> (faces: &[render.Face]): Maybe (F32, U32) =>
+  return clip_ray ray (stored_faces stored faces) true stored.rotation stored.offset
+
+func clip_ray (ray: math.Ray) -> (source: &[render.Face]) -> (placed: Bool)
+  -> (rotation: math.Quat) -> (offset: Vec3): Maybe (F32, U32) =>
+    if source.length < 4 or source.length > max_input_faces or not (math.finite3 ray.origin and math.finite3 ray.direction):
+      return $Nothing
+    let near = -1e30
+    let far = 1e30
+    let entry = 0
+    let exit = 0
+    let ox = ray.origin.x
+    let oy = ray.origin.y
+    let oz = ray.origin.z
+    let dx = ray.direction.x
+    let dy = ray.direction.y
+    let dz = ray.direction.z
+    for index in 0..source.length:
+      let plane = if placed then place_face rotation offset source[index] else source[index]
+      let n = plane.normal
+      let squared = n.x * n.x + n.y * n.y + n.z * n.z
+      if not (squared > 0.0 and is_finite squared):
+        return $Nothing
+      let facing = n.x * dx + n.y * dy + n.z * dz
+      let outside = n.x * ox + n.y * oy + n.z * oz - plane.distance
+      if not (is_finite facing and is_finite outside):
+        return $Nothing
+      else abs facing < 0.0000001:
+        if outside > 0.0:
+          return $Nothing
       else:
-        if crossing < far:
-          exit := index
-        far := min self crossing
-  if missed or not (is_finite near and is_finite far) or far < near or far < 0.0:
-    return $Nothing
-  if near < 0.0:
-    return $Just (0.0, exit)
-  return $Just (near, entry)
+        let crossing = -outside / facing
+        if not (is_finite crossing):
+          return $Nothing
+        else facing < 0.0:
+          if crossing > near:
+            entry := index
+          near := max self crossing
+        else:
+          if crossing < far:
+            exit := index
+          far := min self crossing
+        if far < near or far < 0.0:
+          return $Nothing
+    if near < 0.0:
+      return $Just (0.0, exit)
+    return $Just (near, entry)
 
 // Corners of `brush` on both faces a and b: its edges.
 pub func edges (brush: Brush) =>
