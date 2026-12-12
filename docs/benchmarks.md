@@ -643,3 +643,73 @@ Surface 04f0629c2ee4d7724299ade1fc4dceca2b135582a5ddd12bc20eb43370e5f77c
 Env     e8ffd3eadf8dd4e1f29e788ac238a3dd037d5579191b091178368fc8c48476c3
 Lights  cf78bea75d63acc68c945d27e1ac310ce49f9056f30cfcaa52736bacdbcdc059
 ```
+
+### Reusing shadow draws
+
+Pen compares the individual mesh draws in a depth-only light view and
+records a wgpu render bundle when the same list repeats. The cutoff of
+16 visible meshes is a heuristic. Each joint palette slot has its own
+commands so motion vectors still have the previous pose. Buffer contents
+can change. Geometry replacement, bindings, dynamic offsets, LOD and
+visibility changes invalidate reuse.
+
+A single list per view missed every Wchair frame because the joint
+buffers alternate. Keeping both slots still lost about a third of draws
+to changing instance ranges. Sorting individual meshes together lets
+instance batches and solids stay live. Contact depth and main camera
+draws also stay live. The first prototype rebuilt every changed list.
+The final version waits for a repeat to avoid recording transient lists.
+
+The following comparison uses the preceding replay setup, the same
+frozen exports and Pen `d7cf858` versus `6d886d1`. Wchair replayed a
+mean of 508.6 draws and recorded 18.7 per measured frame. These counts
+exclude direct draws and already valid local-light faces. No Gdev
+view reached the recording threshold.
+
+| Time in ms | Wchair before | Wchair after | Gdev before | Gdev after |
+|---|---:|---:|---:|---:|
+| Encode median | 0.406 | 0.309 | 0.081 | 0.080 |
+| Finish median | 3.409 | 2.710 | 0.544 | 0.567 |
+| Encode plus finish median | 3.818 | 3.041 | 0.625 | 0.652 |
+| Frame median | 6.539 | 5.298 | 1.236 | 1.313 |
+| Frame p95 | 12.558 | 8.838 | 2.427 | 3.012 |
+| GPU shadow median | 0.433 | 0.437 | 0.089 | 0.087 |
+
+Encode plus finish uses the sum for each frame before taking medians.
+Load varied substantially during these runs. Wchair's baseline
+frame median alone ranged from 5.28 to 9.95 ms. The full frame
+differences in the table cannot be attributed to the change.
+
+For a closer estimate, a separate diagnostic build switched reuse on
+and off every 16 renderer frames, reversing the starting mode for runs
+two and four. It used Linux thread CPU time around encoding and
+finalization, keeping the mesh sort in both modes. We dropped the first
+two frames of each block after warmup and paired adjacent blocks with
+at least 12 samples each. Results are medians of the within-pair changes.
+
+- Wchair used 0.193 ms less CPU time for encode plus finish (5.7%).
+  It improved in 52 of 77 pairs. Encoding alone improved in 64 pairs.
+  Whole-frame wall time fell by only 0.047 ms, with 40 of 77 pairs
+  improving. This does not establish a frame-rate gain.
+- Gdev used 0.006 ms more CPU time for encode plus finish (0.7%).
+  Its small passes used direct drawing throughout.
+  Four further release pairs with balanced ordering reversed the
+  direction of the earlier slowdown. Median encode plus finish went
+  from 0.723 to 0.712 ms and frame time from 1.712 to 1.672 ms.
+  There was no consistent change for Gdev.
+
+All 2,754 measured GPU-frame pairs matched on reported draw counts.
+Mean absolute RGB differences between final captures were 0.402–0.412
+levels out of 255 for Wchair and below 0.0006 for Gdev. A separate GPU
+test moved a column and compared the resulting image to a fresh direct
+draw pixel for pixel. Removing the column invalidated the bundle.
+
+The release builds include concurrent checkout changes. The diagnostic
+switch and thread timer were confined to the measurement build.
+SHA-256 witnesses follow.
+
+```text
+Before      2274278b61b4f72fe8520bf2ac94c741ed73b2baf504de213aa67d3c5952fa4e
+After       8326b61f4953626298cde74713a7dcfeb89f2017ad51ef295ef9795eeb576040
+Diagnostic  f9c21896ce8a80c5db25e806bd2825b2b3c5c31df38ee4e6b833dd6581e5d5d4
+```
