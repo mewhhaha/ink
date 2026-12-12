@@ -621,7 +621,9 @@ test "adaptive retry preserves the last displayed interpolation when motion stop
   return ()
 
 // A crowd with a shared rig, a trailing morph and an extra draw vector.
-func skin_packet (direct: Bool) -> (count: U32) =>
+type SkinSource is data = $Staged | $Direct | $Shared
+
+func skin_packet (source: SkinSource) -> (count: U32) =>
   let access = fresh ()
   let joints = #[64 - i | i <- 0..65]
   let inverse = Array.create 65 transform.identity3
@@ -632,7 +634,10 @@ func skin_packet (direct: Bool) -> (count: U32) =>
   for i in 1..max 32 count:
     access.frame := render.push (draw i) access.frame
   for i in 0..count:
-    if direct:
+    if source == $Shared and i > 0:
+      let span = access.frame.skins[0].matrices
+      access.frame.skins := self.push (render.skin 0 i span)
+    else if source != $Staged:
       let (ok, frame) = render.push_skin_pose 0 i (&pose[..]) (&joints[..]) (&inverse[..]) access.frame
       if not ok:
         return @panic "invalid rig"
@@ -650,8 +655,9 @@ func skin_stats (packet: #[F32]) =>
     packet[last + protocol.bone_matrix_draw_lane], packet[last + protocol.bone_matrix_joint_lane],
     packet[last + protocol.bone_matrix_matrix_lane + 12], packet[packet.length - 5], packet[packet.length - 1]]
 
-io skin_staged (count: U32) => skin_stats (skin_packet false count)
-io skin_direct (count: U32) => skin_stats (skin_packet true count)
+io skin_staged (count: U32) => skin_stats (skin_packet $Staged count)
+io skin_direct (count: U32) => skin_stats (skin_packet $Direct count)
+io skin_shared (count: U32) => skin_stats (skin_packet $Shared count)
 
 // A single draw makes the header overlap its temporary location. Place
 // fixed records and an extra vector after the bones to check both offsets.
@@ -688,7 +694,40 @@ test "bulk joint rows preserve the generated header, fixed suffix and final vect
   expected[protocol.header_bone_matrix_count_lane] := 40.0
   expected := self.extend_view (&small[start..small.length])
   use test.near_array "complete rig packet" 0.0 expected large
-  use test.near_array "staged and direct" 0.0 (skin_packet false 2) (skin_packet true 2)
+  use test.near_array "shared and direct" 0.0 (skin_packet $Shared 2) (skin_packet $Direct 2)
+  use test.near_array "staged and direct" 0.0 (skin_packet $Staged 2) (skin_packet $Direct 2)
+  return ()
+
+// A single joint is shorter than the following haptics section. With
+// only an inset the packet header is already in its final position.
+func inset_skin (enabled: Bool) =>
+  return owners.with_output (func (own access) -> (own state) -> requests -> (own output) =>
+    access.frame.inset_draws := self.push (draw 0)
+    access.frame.insets := self.push (icon 0)
+    for i in 0..6:
+      access.frame.haptics := self.push ($render.Haptic { pad: 0, low: 0.75, high: 0.25, duration: from i })
+    access.frame.bone_matrices := self.push math.Mat4.identity
+    let m = math.Mat4.identity
+    m.wx := 2.5
+    access.frame.bone_matrices := self.push m
+    if enabled:
+      access.frame.skins := self.push ($render.Skin { inset: 1, draw: 0, first_joint: 7, matrices: $render.Span { start: 1, count: 1 } })
+    let measured = host.measure_frame_floats (sound.read access.audio) kept (&access.ui_nodes[..])
+      (render.finish access.frame) (&access.service_output[..]) state
+    output := owners.encode 1 kept true access state requests self
+    if measured != 1 + output.length:
+      return @panic "palette measurement disagrees with packet length"
+    return output)
+
+@[test.suite]
+test "an inset can override a single joint without disturbing a longer packet suffix":
+  let plain = inset_skin false
+  let at = plain.length - 6 * protocol.haptic_floats
+  let expected = array.slice 0 at plain
+  expected[protocol.header_bone_matrix_count_lane] := 1.0
+  expected := @storage.extend self #[1.0, 0.0, 7.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0]
+  expected := self.extend_view (&plain[at..plain.length])
+  use test.near_array "inset-only packet" 0.0 expected (inset_skin true)
   return ()
 
 @[test.suite]
@@ -700,7 +739,8 @@ test "bad joint maps do not append a partial skin or erase existing palettes":
   use test.eq "bad node" false ok
   let (ok, frame) = render.push_skin_pose 0 2 (&pose[..]) (&joints[0..1]) (&pose[..]) frame
   use test.eq "length mismatch" false ok
-  use test.eq "prior draw only" #[7] #[bone.draw | bone <- frame.bone_matrices]
+  use test.eq "prior draw only" #[7] #[skin.draw | skin <- frame.skins]
+  use test.eq "no partial palette" 1 frame.bone_matrices.length
   return ()
 
 // Reuse one populated frame so the timing is dominated by packet writes.
@@ -718,7 +758,9 @@ io encode_crowd (size: U32) =>
     for i in 0..size:
       let m = math.Mat4.identity
       m.wx := from i + 0.5
-      access.frame.bone_matrices := self.push (render.bone_matrix (i / 65) (i % 65) m)
+      if i % 65 == 0:
+        access.frame.skins := self.push (render.skin 0 (i / 65) ($render.Span { start: i, count: min 65 (size - i) }))
+      access.frame.bone_matrices := self.push m
     access.frame.morph_weights := self.push (render.morph_weight 0 1 0.75)
     let sum = 0.0
     for frame in 0..16:

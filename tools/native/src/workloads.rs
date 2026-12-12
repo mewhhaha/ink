@@ -960,7 +960,7 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                     s - 0.5,
                     136. + 16. * 367.,
                 ]);
-            } else if matches!(entry, "skin_staged" | "skin_direct") {
+            } else if matches!(entry, "skin_staged" | "skin_direct" | "skin_shared") {
                 let draws = s.max(32.);
                 let lanes = HEADER_LANES as f64 + draws * 24. + s * 65. * 19. + 8.;
                 eq(vec![lanes, s * 65., s - 1., 64., 0.5, 0.75, 4.]);

@@ -41,6 +41,8 @@ rows contain spans, links or views.
 `&[T]` captures a borrowed range and length, `&T` names a place, and `^T` is a
 checked pool link. None copies data or extends an owner's lifetime.
 `values.view start end` uses an exclusive end, like `&values[start..end]`.
+Use `&values[..]` for the whole array. For a suffix the local compiler
+requires `&values[start..values.length]` and rejects `&values[start..]`.
 `array.slice start count values` instead copies a range specified by count.
 
 Use `%[T]` for a packed stream consumed in order and `~[T]` for a sequence
@@ -60,8 +62,8 @@ At the Pen boundary, `host.append_frame_with_streams` appends packed draws,
 sounds and voices after each corresponding frame section. Draw spans still
 refer to the frame's vector pool. Supply empty streams for unused sections.
 
-For 32 or more main draws, or a smaller nonempty set with at least 32
-joint matrices, the adapter writes mesh rows in blocks using the generated
+For 32 or more main draws or any explicit joint matrices, the adapter
+writes mesh rows in blocks using the generated
 protocol offsets. Parameters, extra vectors and a packed suffix can
 share this path. The generated writer still validates and writes fixed
 inset rows. The adapter appends their vectors in inset order after
@@ -230,11 +232,11 @@ the stack across nested owners and trap in `runtime.stack_slow`; populate large
 caller-owned buffers in place instead.
 
 For wide rows in borrowed arrays, compare a direct field read with
-binding the entire row first. In the Pen encoder, `let bone = bones[i]`
-followed by `bone.matrix` emitted a 76-byte stack copy, even though
-the matrix itself fits in 16 words. Reading `bones[i].matrix` and the
-three indices directly eliminated that copy. Passing draw fields
-separately also avoided copying each 100-byte draw. Check the generated
+binding the entire row first. In the Pen encoder, passing draw fields
+separately avoided copying each 100-byte draw. Constructing a 19-word
+joint row in a projection and pushing it also made two 76-byte stack
+copies. Keeping the 16-word matrices in their own array and the draw
+metadata in a separate span per palette eliminated both. Check the generated
 Wasm and the replay probe's `runtime.stack.bytes` counter when changing
 these loops.
 
@@ -1396,9 +1398,38 @@ the call returns false and leaves earlier palettes intact.
 
 For a custom row format, `animation.skin_into world joints inverse_bind row out`
 checks the whole mapping before calling `row joint matrix` in order.
-For a palette shared by several draws, compute it once with
-`animation.skin_matrices world_pose joints inverse_bind` and use
-`render.push_skin_palette` for each draw.
+If you already have matrices, `render.push_skin_palette inset draw matrices frame`
+copies the palette into the frame in one operation. Both push functions
+append one `render.Skin` to `frame.skins` for each nonempty palette.
+The matrices themselves live in `frame.bone_matrices` as `#[math.Mat4]`.
+
+To share a pose across draws, reuse the span from the first draw. Here
+two pieces of the same model use one stored palette. Starting a new frame
+clears both the bindings and the matrices.
+
+```squid
+import * as math from "ink/math"
+import * as render from "ink/render"
+import * as transform from "ink/transform"
+
+io shared_skin (): #[U32] =>
+  let frame = render.empty_frame ()
+  for mesh in 0..2:
+    frame := render.push (render.draw transform.identity ($render.Appearance { mesh, material: 0 })) self
+  frame := render.push_skin_palette 0 0 #[math.Mat4.identity] self
+  let span = frame.skins[0].matrices
+  frame.skins := self.push (render.skin 0 1 span)
+  let bindings = frame.skins.length
+  let stored = frame.bone_matrices.length
+  frame := render.begin_frame self
+  return #[bindings, stored, frame.skins.length, frame.bone_matrices.length]
+```
+
+Each skin overrides consecutive joints starting at zero. For a partial
+override, set `first_joint` on the skin and use a subrange of the matrix
+pool. The adapter expands spans in skin order and counts every use in
+the packet size. Spans are valid only until the frame is cleared or the
+referenced matrices change.
 
 `animation/ik` also provides
 multi-bone `fabrik` (with optional per-joint cone limits and `chain_rotations`)

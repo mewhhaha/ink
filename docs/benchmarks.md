@@ -946,10 +946,10 @@ and appends it to the frame. The direct workload uses
 mapping validation. Both encode the whole packet, including a morph
 weight and a trailing draw vector.
 
-The reference is Ink `4ac7a21` with the staged fixture. The new adapter
-uses SIMD stores for the lanes of each matrix when there are at least
-32 joints and the subsequent fixed sections are short. At this revision,
-large trailing sections and insets with extra vectors kept the generated encoder.
+The reference is Ink `4ac7a21` with the staged fixture. That revision of
+the adapter used SIMD stores for each matrix with at least 32 joints
+and short subsequent fixed sections. The current adapter handles all
+[explicit joint palettes](#shared-joint-palettes) in blocks.
 The following times are median process CPU milliseconds per call across
 three alternating pairs on CPUs 2–3, with one Squid thread, 20 warmups
 and nine samples per size.
@@ -1207,4 +1207,79 @@ pen-instances.wasm       42aab837fd2df7d0 -> 6d7d6b1a3dc7d61d
 tools/profile-frames.mjs b9407a7d3cd3b7d2
 Wchair game.wasm         7e5ed83c9cf2c0a2 -> 2aefefb6ad58274b
 Gdev game.wasm           21e6356651bd7714 -> 658368c9973a852e
+```
+
+## Shared joint palettes
+
+Run `pen tool ink -- bench skin-packet- crowd-packet-encode`. The reference
+was Ink `cae0148`. Both versions used the same compiler, native runner
+and game sources. Each cell below is the median process CPU time per
+call in microseconds across seven alternating pairs on CPU 4, with one
+Squid thread, 20 warmups and nine samples per size.
+
+| 65 joints per draw, including packet output | 1 draw | 16 draws | 64 draws |
+|---|---:|---:|---:|
+| Staged before | 16.06 | 79.82 | 299.29 |
+| Staged after | 13.55 | 45.44 | 162.40 |
+| Direct before | 15.94 | 79.06 | 291.96 |
+| Direct after | 13.47 | 45.74 | 158.61 |
+| One pose shared by all draws | 13.52 | 23.04 | 57.30 |
+
+The fixture fills out small scenes to 32 main draws. Staged builds a
+temporary palette per rig. Direct appends into the frame. Shared appends
+once and reuses the same matrix span. All three send 1,040 joint rows at
+16 rigs and return `[20802, 1040, 15, 64, 0.5, 0.75, 4]`. The last four
+values check joint index, translation, morph and trailing vector. Linear
+memory was 1,728 KiB for staged and direct, 768 KiB for shared.
+
+The original producer made two 76-byte stack copies per posed joint in
+Wasm. Filling reserved rows in place reduced median stack requests in
+the Wchair replay from 342,928 to 183,408 bytes per frame. Separating
+draw metadata from the matrices reduced that further to 175,144 bytes
+and allowed shared spans. A 65-joint palette now occupies 4,180 bytes
+including one 20-byte binding, down from 4,940 bytes before capacity
+rounding. The animation loop computes all four columns together with
+SIMD, preserving affine composition order.
+
+The separate 266-draw encoding fixture builds a frame once and writes
+16 packets. At 1, 1,100 and 4,160 joints, amortized CPU microseconds per
+packet changed from 19.88 to 20.09, 32.89 to 31.50 and 67.96 to 63.58.
+The one-joint ranges overlapped. The middle witness remained
+`[29026, 266, 1100, 16, 59, 1099.5, 6008]`.
+
+All 762 Wchair and 392 Gdev [replay](#game-frame-replays-12-december-2026)
+inputs and packets and both final snapshots matched byte for byte.
+Six alternating pairs on CPUs 2–5 gave the following medians. CPU time
+includes startup and file writes, including the 3.919 s first Wchair
+baseline. Guest frame times omit the first 120 frames.
+
+| Game | Replay CPU (s) | Guest frame (ms) | Linear memory (KiB) |
+|---|---:|---:|---:|
+| Wchair | 0.438 → 0.425 | 0.460 → 0.445 | 3,072 → 2,944 |
+| Gdev | 0.141 → 0.144 | 0.200 → 0.200 | 3,392 → 3,392 |
+
+Wchair crossed 1,024 joints at frame 176. Heap requests reached 155,996
+bytes there, offset by a smaller initial allocation. Including startup,
+the total requested across all frames rose by 200 bytes to 21,291,900.
+Gdev used no joint palettes. Its median stack traffic rose from 723,840
+to 725,632 bytes per frame. Timing ranges overlapped on the shared machine.
+
+None of Wchair's 13,918 warmed draw palettes matched another in the same
+frame. Across adjacent frames, 204,720 of 692,810 joint rows belonged
+to byte-identical complete palettes. Cross-frame caching would require
+retained pose data and invalidation. Even perfect reuse would still
+require writing every row into the current packet.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler                 ca3cdb874d9a00da
+nativeRunner             1e2cd62ffb9c6b15
+lib/animation.sq         142bbad4fe2c5445 -> 2589cd22271dcfc7
+lib/render.sq            40c1c78113794ff0 -> 038dc7f3f1c6f23a
+lib/pen/host.sq          7bbd89fee68e99c4 -> 9da2a84c05d1f544
+tests/pen-instances.sq   f8fa06438cee56c9 -> 1df72db52b433ac6
+pen-instances.wasm       6d7d6b1a3dc7d61d -> 98e63c184a0aae3f
+Wchair game.wasm         2aefefb6ad58274b -> 88d3dca1a9ab5cb1
+Gdev game.wasm           658368c9973a852e -> 9de034ca05ac4c32
 ```

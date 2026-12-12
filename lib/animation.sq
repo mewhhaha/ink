@@ -295,8 +295,7 @@ pub func bind_inverses (rest: #[transform.Pose3])
       out[i] := inv
     return $Just out
 
-// Append one row per joint without building a separate matrix palette.
-// Reject the entire rig before appending rows or calling the projection.
+// Validate the full mapping before changing the destination.
 pub func skin_into (world_pose: &[transform.Affine3])
   -> (joints: &[U32])
   -> (inverse_bind: &[transform.Affine3])
@@ -309,23 +308,37 @@ pub func skin_into (world_pose: &[transform.Affine3])
         return (false, out)
     out := self.reserve joints.length
     for i in 0..joints.length:
-      let matrix = transform.affine_to_mat4 (transform.compose3 world_pose[joints[i]] inverse_bind[i])
+      let a = world_pose[joints[i]]
+      let b = inverse_bind[i]
+      // One lane per column. Only the position takes the translation.
+      let x = (b.x.x, b.y.x, b.z.x, b.position.x)
+      let y = (b.x.y, b.y.y, b.z.y, b.position.y)
+      let z = (b.x.z, b.y.z, b.z.z, b.position.z)
+      let x0 = @simd.f32x4.mul (simd.f32_splat a.x.x) x
+      let x1 = @simd.f32x4.mul (simd.f32_splat a.y.x) y
+      let x2 = @simd.f32x4.mul (simd.f32_splat a.z.x) z
+      let (xx, yx, zx, wx) = @simd.f32x4.add (@simd.f32x4.add x0 x1) x2
+      let y0 = @simd.f32x4.mul (simd.f32_splat a.x.y) x
+      let y1 = @simd.f32x4.mul (simd.f32_splat a.y.y) y
+      let y2 = @simd.f32x4.mul (simd.f32_splat a.z.y) z
+      let (xy, yy, zy, wy) = @simd.f32x4.add (@simd.f32x4.add y0 y1) y2
+      let z0 = @simd.f32x4.mul (simd.f32_splat a.x.z) x
+      let z1 = @simd.f32x4.mul (simd.f32_splat a.y.z) y
+      let z2 = @simd.f32x4.mul (simd.f32_splat a.z.z) z
+      let (xz, yz, zz, wz) = @simd.f32x4.add (@simd.f32x4.add z0 z1) z2
+      let matrix = $math.Mat4 {
+        xx, xy, xz, xw: 0.0, yx, yy, yz, yw: 0.0, zx, zy, zz, zw: 0.0,
+        wx: a.position.x + wx, wy: a.position.y + wy, wz: a.position.z + wz, ww: 1.0,
+      }
       out := self.push (row i matrix)
     return (true, out)
 
-// Skinning matrix palette: `world[joints[i]] * inverse_bind[i]` for each joint.
+// Skinning matrix palette: world[joints[i]] * inverse_bind[i] for each joint.
 pub func skin_matrices (world_pose: #[transform.Affine3])
   -> (joints: #[U32])
   -> (inverse_bind: #[transform.Affine3]): Maybe #[math.Mat4] =>
-    if joints.length != inverse_bind.length:
-      return $Nothing
-    let out = Array.create joints.length math.Mat4.identity
-    for i in 0..joints.length:
-      let node = joints[i]
-      if node >= world_pose.length:
-        return $Nothing
-      out[i] := transform.affine_to_mat4 (transform.compose3 world_pose[node] inverse_bind[i])
-    return $Just out
+    let (ok, out) = skin_into (&world_pose[..]) (&joints[..]) (&inverse_bind[..]) (func _ -> m => m) #[]
+    return if ok then $Just out else $Nothing
 
 // World transform of a bone socket (attachment point) at `local` relative to `bone`.
 pub func socket (world_pose: #[transform.Affine3])

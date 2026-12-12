@@ -176,10 +176,6 @@ pub func wire_pose (pose: render.Pose) => $wire.Pose {
   draw: pose.draw, clip: pose.clip, time: pose.time, weight: pose.weight, inset: pose.inset,
 }
 
-pub func wire_bone_matrix (bone: render.BoneMatrix) => $wire.BoneMatrix {
-  inset: bone.inset, draw: bone.draw, joint: bone.joint, matrix: wire_matrix bone.matrix,
-}
-
 pub func wire_morph_weight (morph: render.MorphWeight) => $wire.MorphWeight {
   inset: morph.inset, draw: morph.draw, target: morph.target, weight: morph.weight,
 }
@@ -547,24 +543,38 @@ func after_bones collections: U32 =>
     + collections.camera_targets.length * protocol.camera_target_floats
     + collections.video_streams.length * protocol.video_stream_floats
 
-// Only move a short suffix. The main draw vectors are appended afterwards.
-func insert_bones (bones: &[render.BoneMatrix]) -> (tail: U32) -> (base: U32)
+// Count emitted rows, including repeated uses of a shared palette.
+func joint_count (skins: &[render.Skin]) -> (length: U32): U32 =>
+  let total = 0u32
+  for skin in skins:
+    let span = skin.matrices
+    lanes.require (span.start <= length and span.count <= length - span.start)
+    lanes.require (span.count <= protocol.max_bone_matrices - total)
+    lanes.require (span.count == 0 or skin.first_joint <= lanes.max_integer - (span.count - 1))
+    total := self + span.count
+  return total
+
+func insert_bones (skins: &[render.Skin]) -> (bones: &[math.Mat4])
+  -> (count: U32) -> (tail: U32) -> (base: U32)
   -> (rows: own #[F32]): #[F32] =>
-    let size = bones.length * protocol.bone_matrix_floats
+    let size = count * protocol.bone_matrix_floats
     let first = rows.length - tail
     rows := pad_lanes size self
+    // Copy backwards when a short palette overlaps the fixed suffix.
     for i in 0..tail:
-      rows[first + size + i] := rows[first + i]
-    rows[base + protocol.header_bone_matrix_count_lane] := U32.to_f32 bones.length
-    for i in 0..bones.length:
-      // Project fields directly. Binding the whole row copies 76 bytes
-      // onto the invocation stack on every iteration.
-      let m = bones[i].matrix
-      let at = first + i * protocol.bone_matrix_floats
-      rows[at + protocol.bone_matrix_inset_lane] := U32.to_f32 bones[i].inset
-      rows[at + protocol.bone_matrix_draw_lane] := U32.to_f32 bones[i].draw
-      rows[at + protocol.bone_matrix_joint_lane] := U32.to_f32 bones[i].joint
-      rows := write_matrix m (at + protocol.bone_matrix_matrix_lane) self
+      let at = first + tail - i - 1
+      rows[at + size] := rows[at]
+    rows[base + protocol.header_bone_matrix_count_lane] := U32.to_f32 count
+    let at = first
+    for skin in skins:
+      let inset = U32.to_f32 skin.inset
+      let draw = U32.to_f32 skin.draw
+      for joint in 0..skin.matrices.count:
+        rows[at + protocol.bone_matrix_inset_lane] := inset
+        rows[at + protocol.bone_matrix_draw_lane] := draw
+        rows[at + protocol.bone_matrix_joint_lane] := U32.to_f32 (skin.first_joint + joint)
+        rows := write_matrix bones[skin.matrices.start + joint] (at + protocol.bone_matrix_matrix_lane) self
+        at := self + protocol.bone_matrix_floats
     return rows
 
 // Both borrowed rows and packed streams keep their source order. The
@@ -626,7 +636,7 @@ pub const projections = {
     id_low: id & 65535,
     id_high: id >> 16,
   },
-  bone_matrice: func context -> value => wire_bone_matrix value,
+  bone_matrice: func context -> value => value,
   morph_weight: func context -> value => wire_morph_weight value,
   motion: func context -> value => wire_motion value,
   ribbon: func context -> value => wire_ribbon value,
@@ -714,7 +724,8 @@ pub func measure_frame_floats (sound: audio.Audio)
       lights: frame.lights, cascades: &shadow.cascades[0..shadow.cascades.length],
       probes: &probe_rows[0..probe_rows.length], reflection_probes, fog_volumes, listener: sound.listener, panners: sound.panners,
       instances: retained.updates, instance_removals: retained.removed,
-      bone_matrices: frame.bone_matrices, morph_weights: frame.morph_weights, motions: frame.motions, ribbons: frame.ribbons,
+      bone_matrices: { length: joint_count frame.skins frame.bone_matrices.length },
+      morph_weights: frame.morph_weights, motions: frame.motions, ribbons: frame.ribbons,
       haptics: frame.haptics, reverb_zones: sound.reverb_zones, synths: sound.synths,
       area_lights: frame.area_lights, pbr_decals: frame.pbr_decals,
       camera_targets: frame.camera_targets, video_streams: frame.video_streams,
@@ -846,6 +857,7 @@ pub func append_frame_with_streams (schema: U32)
     let empty_fog_volumes: #[render.FogVolume] = #[]
     let fog_volumes = fog_volumes_of frame (&empty_fog_volumes[0..0])
     let retained = retained_of frame (&empty_instances[0..0]) (&empty_removed[0..0])
+    let empty_bones: #[wire.BoneMatrix] = #[]
     let collections = {
       state: &state[0..0], draws: frame.draws, solids: frame.solids, decals: frame.decals,
       sounds: sound.sounds, sprites: frame.sprites, insets: frame.insets,
@@ -855,13 +867,14 @@ pub func append_frame_with_streams (schema: U32)
       lights: frame.lights, cascades: &shadow.cascades[0..shadow.cascades.length],
       probes: &probe_rows[0..probe_rows.length], reflection_probes, fog_volumes, listener: sound.listener, panners: sound.panners,
       instances: retained.updates, instance_removals: retained.removed,
-      bone_matrices: frame.bone_matrices, morph_weights: frame.morph_weights, motions: frame.motions, ribbons: frame.ribbons,
+      bone_matrices: &empty_bones[..], morph_weights: frame.morph_weights, motions: frame.motions, ribbons: frame.ribbons,
       haptics: frame.haptics, reverb_zones: sound.reverb_zones, synths: sound.synths,
       area_lights: frame.area_lights, pbr_decals: frame.pbr_decals,
       camera_targets: frame.camera_targets, video_streams: frame.video_streams,
     }
     let count = frame.draws.length + draws.length
-    let bulk = count >= 32 or (count > 0 and frame.bone_matrices.length >= 32)
+    let joints = joint_count frame.skins frame.bone_matrices.length
+    let bulk = count >= 32 or joints > 0
     let context = {
       defer_vectors: bulk,
       view: frame.view, volumes: kept.volumes, services: service_state,
@@ -882,10 +895,6 @@ pub func append_frame_with_streams (schema: U32)
     if bulk:
       collections.draws := &frame.draws[0..0]
       let base = destination.length
-      let tail = if frame.bone_matrices.length >= 32 then after_bones collections else 0
-      let joints = if frame.bone_matrices.length >= 32 and tail <= frame.bone_matrices.length then frame.bone_matrices.length else 0
-      if joints > 0:
-        collections.bone_matrices := &frame.bone_matrices[0..0]
       destination := self.reserve (protocol.packet_header_floats + count * protocol.draw_floats + joints * protocol.bone_matrix_floats)
       destination := pad_lanes (count * protocol.draw_floats) self
       let header_at = destination.length
@@ -893,12 +902,13 @@ pub func append_frame_with_streams (schema: U32)
       destination := protocol_render.append_render_streams header collections projections context empty sounds voices self
       // Copy forward so a small draw block can overlap the header.
       // Clear vacated lanes before writing optional draw fields.
-      for lane in 0..protocol.packet_header_floats:
-        destination[base + lane] := destination[header_at + lane]
-        destination[header_at + lane] := 0.0
+      if count > 0:
+        for lane in 0..protocol.packet_header_floats:
+          destination[base + lane] := destination[header_at + lane]
+          destination[header_at + lane] := 0.0
       destination[base + protocol.header_draw_count_lane] := U32.to_f32 count
       if joints > 0:
-        destination := insert_bones frame.bone_matrices tail base self
+        destination := insert_bones frame.skins frame.bone_matrices joints (after_bones collections) base self
       let at = base + protocol.packet_header_floats
       // Project the fields here too, before passing them to the writer.
       for i in 0..frame.draws.length:

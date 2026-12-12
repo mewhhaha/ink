@@ -387,7 +387,7 @@ pub type RenderFrame is data = $RenderFrame {
   aberration: Vec2, blur: F32, motion_blur: MotionBlur, dof: DepthOfField, reverb: ReverbRoom,
   exposure: Exposure, grade: color.Grade, cdl: color.Cdl, post_look: PostLook, features: Features,
   draws: &[Draw], solids: &[Solid], decals: &[Decal], sprites: &[Sprite], insets: &[Inset],
-  lights: &[PointLight], fields: &[Field], poses: &[Pose], bone_matrices: &[BoneMatrix], morph_weights: &[MorphWeight],
+  lights: &[PointLight], fields: &[Field], poses: &[Pose], skins: &[Skin], bone_matrices: &[math.Mat4], morph_weights: &[MorphWeight],
   motions: &[Motion], emitters: &[Emitter], ribbons: &[RibbonPoint], haptics: &[Haptic],
   area_lights: &[AreaLight], pbr_decals: &[PbrDecal], camera_targets: &[CameraTarget], video_streams: &[VideoStream],
   vectors: &[Vec4], faces: &[Face], inset_draws: &[Draw], field_values: &[F32], extension_values: &[F32],
@@ -399,10 +399,12 @@ pub type RenderFrame is data = $RenderFrame {
 // 0 for the main scene's `draws`, or `1 + k` for `insets[k].draws`.
 pub type Pose is data = $Pose { draw: U32, clip: U32, time: F32, weight: F32, inset: U32 }
 
-// One explicit joint skinning matrix (world joint transform * inverse bind),
-// matching `ink/animation::skin_matrices`. Overrides any clip pose on the same
-// draw, or poses the draw from identity when no clip layers are declared.
-pub type BoneMatrix is data = $BoneMatrix { inset: U32, draw: U32, joint: U32, matrix: math.Mat4 }
+// Consecutive joint overrides for one draw. Multiple draws may refer to
+// the same range in the frame's bone_matrices pool.
+pub type Skin is data = $Skin { inset: U32, draw: U32, first_joint: U32, matrices: Span }
+
+pub func skin (inset: U32) -> (draw: U32) -> (matrices: Span): Skin =>
+  return $Skin { inset, draw, first_joint: 0, matrices }
 
 // One blendshape / morph target weight evaluated on the GPU before skinning.
 pub type MorphWeight is data = $MorphWeight { inset: U32, draw: U32, target: U32, weight: F32 }
@@ -417,9 +419,6 @@ pub func inset_pose (inset: U32)
   -> (weight: F32): Pose =>
     return $Pose { draw, clip, time, weight, inset: inset + 1 }
 
-pub func bone_matrix (draw: U32) -> (joint: U32) -> (matrix: math.Mat4): BoneMatrix =>
-  return $BoneMatrix { inset: 0, draw, joint, matrix }
-
 pub func morph_weight (draw: U32) -> (target: U32) -> (weight: F32): MorphWeight =>
   return $MorphWeight { inset: 0, draw, target, weight }
 
@@ -431,9 +430,11 @@ pub func motion (draw: U32) -> (previous: math.Mat4): Motion =>
 pub func push_skin_pose (inset: U32) -> (draw: U32)
   -> (world: &[transform.Affine3]) -> (joints: &[U32]) -> (inverse_bind: &[transform.Affine3])
   -> (access: own FrameAccess): (Bool, FrameAccess) =>
-    let (ok, rows) = animation.skin_into world joints inverse_bind
-      (func joint -> matrix => $BoneMatrix { inset, draw, joint, matrix }) access.bone_matrices
+    let start = access.bone_matrices.length
+    let (ok, rows) = animation.skin_into world joints inverse_bind (func _ -> m => m) access.bone_matrices
     access.bone_matrices := rows
+    if ok and joints.length > 0:
+      access.skins := self.push (skin inset draw ($Span { start, count: joints.length }))
     return (ok, access)
 
 // Push a full joint matrix palette (e.g. from `ink/animation::skin_matrices`)
@@ -442,8 +443,10 @@ pub func push_skin_palette (inset: U32)
   -> (draw: U32)
   -> (matrices: #[math.Mat4])
   -> (access: own FrameAccess): FrameAccess =>
-    for joint in 0..matrices.length:
-      access.bone_matrices := self.push ($BoneMatrix { inset, draw, joint, matrix: matrices[joint] })
+    if matrices.length > 0:
+      let span = $Span { start: access.bone_matrices.length, count: matrices.length }
+      access.skins := self.push (skin inset draw span)
+      access.bone_matrices := @storage.extend self matrices
     return access
 
 // Particles the host simulates on the GPU from the emitter alone: `rate` a
@@ -580,7 +583,7 @@ pub type FrameAccess is data = $FrameAccess {
   settings: #[Settings],
   draws: #[Draw], solids: #[Solid], decals: #[Decal],
   sprites: #[Sprite], insets: #[Inset], fields: #[Field],
-  lights: #[PointLight], poses: #[Pose], bone_matrices: #[BoneMatrix], morph_weights: #[MorphWeight],
+  lights: #[PointLight], poses: #[Pose], skins: #[Skin], bone_matrices: #[math.Mat4], morph_weights: #[MorphWeight],
   motions: #[Motion], emitters: #[Emitter], ribbons: #[RibbonPoint], haptics: #[Haptic], extensions: #[Extension],
   area_lights: #[AreaLight], pbr_decals: #[PbrDecal], camera_targets: #[CameraTarget], video_streams: #[VideoStream],
   updates: #[Instance], removed: #[U32],
@@ -591,7 +594,7 @@ pub type FrameAccess is data = $FrameAccess {
 pub func empty_frame (): FrameAccess => $FrameAccess {
   settings: #[defaults],
   draws: #[], solids: #[], decals: #[], sprites: #[], insets: #[], fields: #[],
-  lights: #[], poses: #[], bone_matrices: #[], morph_weights: #[],
+  lights: #[], poses: #[], skins: #[], bone_matrices: #[], morph_weights: #[],
   motions: #[], emitters: #[], ribbons: #[], haptics: #[], extensions: #[],
   area_lights: #[], pbr_decals: #[], camera_targets: #[], video_streams: #[],
   updates: #[], removed: #[],
@@ -648,6 +651,7 @@ pub func begin_frame (access: own FrameAccess): FrameAccess =>
   access.insets := self.truncate 0
   access.fields := self.truncate 0
   access.poses := self.truncate 0
+  access.skins := self.truncate 0
   access.bone_matrices := self.truncate 0
   access.morph_weights := self.truncate 0
   access.motions := self.truncate 0
@@ -712,6 +716,7 @@ pub func finish (access: FrameAccess) =>
     solids: &access.solids[0..access.solids.length], decals: &access.decals[0..access.decals.length],
     sprites: &access.sprites[0..access.sprites.length], insets: &access.insets[0..access.insets.length],
     fields: &access.fields[0..access.fields.length], poses: &access.poses[0..access.poses.length],
+    skins: &access.skins[..],
     bone_matrices: &access.bone_matrices[0..access.bone_matrices.length],
     morph_weights: &access.morph_weights[0..access.morph_weights.length],
     motions: &access.motions[0..access.motions.length],
