@@ -699,6 +699,12 @@ image before committing it. The host still copies and hashes that image.
 
 ## Persistence and generated codecs
 
+Use `lanes.splice start end replacement values` for a half-open packet
+edit. The replacement can borrow the same source. The result is a fresh
+array containing the prefix, replacement and suffix. Use `lanes.insert`
+for an insertion. Squid accepts `&values[..]` for the whole range.
+For a suffix, write `&values[start..values.length]` with the explicit end.
+
 Persistence runs known schema functions over concrete application access.
 Section metadata, payload, outcomes, requests and packets have separate owners.
 Decode mutates explicit destinations; restore resets derived caches and

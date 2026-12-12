@@ -43,6 +43,12 @@ Undo keeps 16 edited futures live after replacing
 the redo entry and decoding the preceding scene. Both check that the
 original timeline is intact. Sizes count commands or lanes per scene.
 
+Run `pen tool ink -- bench storage-migrate` to insert two lanes midway
+through a saved section. The fixture checks both sides of the edit, both
+endpoints, the new length and the original source. At 32,768 lanes the
+single-destination version used 512 KiB and 0.011 ms of median process CPU
+time. The earlier slice-and-concatenate version used 768 KiB and 0.103 ms.
+
 ## Independent calculations
 
 Run `pen tool ink -- bench storage-crowd blend_sync_batch compound_batch render_streaming_batch nearest-points`.

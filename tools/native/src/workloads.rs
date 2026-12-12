@@ -58,6 +58,7 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 "input_rows" | "input_staged" | "input_packed" => vec![s - 2., 1., 9., 0.],
                 "audio_rows" | "audio_staged" | "audio_packed" => vec![s, s, s * s],
                 "draw_rows" | "draw_staged" | "draw_packed" => vec![s, sum],
+                "migrate" => vec![s + 2., 0., s / 2. - 1., -1., -2., s / 2., s - 1., s / 2.],
                 "streaming_room" => vec![1., 0., 0., 4. * s, 0.],
                 "streaming_full" => vec![1., 0., 1., 4. * s - 4., 1.],
                 "replay_copy" | "replay_branch" | "replay_auto" | "replay_packed_copy" => {
