@@ -218,7 +218,16 @@ bounded invocation stack (`rt.stack_live_bytes`): replacing large long-lived
 caller-owned `own` arrays with fresh `@array.fill` buffers (or calling
 record-returning closures inside large `0 .. n` loops) can pin tens of MiB on
 the stack across nested owners and trap in `runtime.stack_slow`; populate large
-caller-owned buffers in place instead. `@storage.with_capacity n` at top level
+caller-owned buffers in place instead.
+
+Even a helper that returns an unchanged `Vec3` can matter in a long loop.
+With the local compiler, calling `render.follow_probe_center` on every tick
+of Wchair's 1,800-step debris test triggered `runtime.stack_slow` inside
+the physics function `shape_of`. The same test passed when the caller
+checked squared distance using scalar fields and constructed the vectors
+only when the grid needed to move.
+
+`@storage.with_capacity n` at top level
 (outside loops and inlined helpers) likewise allocates on the bump stack: if
 pushes exceed `n`, growth moves to the heap while pinning the stack slab until
 return, so use `@storage.with_capacity` only for exact or guaranteed upper

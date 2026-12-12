@@ -491,3 +491,77 @@ After   2209f76f562107ae9e695ceeeed0995e629084cde970656dde578c10142a52b2
 Env     e2d386b64b2d76e9fa19fde0d332acd9e8f873bad7fbdbf91a0aaf8ef9ac2baa
 DDGI    27ad674af1a519da7e8003fb1839ff030ad72175b261e59d94a63974843e0f0a
 ```
+
+### Incremental live probe updates
+
+Ink `9edd630` adds `render.follow_probe_center spacing radius center focus`.
+Wchair moves the grid by whole 4.2 m cells once the focus is more than
+9.5 m from the grid center.
+Pen `636d687` wraps the overlapping cells and resets lighting and relocation
+in the entering slices. A cut resets the full grid. Fractional cell
+translations, spacing changes and dimension changes rebuild explicit grids.
+
+Pen uses a primary ray budget. It keeps the authored grid and varies the
+density of refreshed cells. The first 12 frames refresh all cells.
+After that, a quarter of the grid plus a quarter of the settling cells
+are scheduled, rounding each term up. Entering cells and cells eight
+frames old always run, even if they exceed the budget. Frustum coverage and
+time since the last sample raise priority. When an object or light
+changes, cells near its old and new bounds get priority for six
+observations. This estimates convergence
+without reading back the GPU. Distant effects of changes can take
+several frames to propagate.
+
+Using the frozen Wchair script and settings above, we compared Pen `9ae81a9` plus
+the new pass timers against the complete change. Each of three pairs
+used the same guest and assets. After 120 warmup frames, we took the
+median of the sum of the five reported probe pass times for each run,
+then the median across runs. Each run contributed 644 measured frames.
+These GPU times exclude CPU scheduling, copies to the forward atlas
+and forward shading. The probe passes now
+have separate counters from `scene`.
+
+| Wchair after warmup | Full | Incremental |
+|---|---:|---:|
+| Mean primary probe rays per frame | 18,432 | 6,938 |
+| Median relocation time | 16 µs | 4 µs |
+| Median time for all five probe passes | 79.7 µs | 66.1 µs |
+| Median total GPU time | 4.282 ms | 4.308 ms |
+
+Each pair reduced probe time (79.7 → 66.4, 79.7 → 66.1 and
+79.9 → 66.1 µs). The overall frame results varied on the shared machine.
+There was no clear end-to-end speedup. Pen cached unchanged instance
+transforms. The ray scene needed new inverses and bounds for 44,639
+of 277,186 instance records over 644 frames.
+Draw counts matched. Final RGB differences averaged 0.409–0.415 levels
+out of 255 compared with 0.409–0.411 between full-refresh repeats.
+Gdev had no active DDGI, matched draw counts and averaged 0.0004 levels
+of difference on the paired replay.
+
+The first adaptive implementation saved rays but took 78–79 µs versus
+80 µs for full refresh. Relocation still scanned every ray serially
+within each active cell. One GPU workgroup now reduces distances for
+each cell and reconstructs just the winning directions. Ties keep the
+first ray in sampling order.
+
+A separate export of the updated Wchair game exercises grid shifts.
+At 1280×720 with `PEN_GPU_TIMES=1`, entering the editor exposed 87
+cells. Moving sideways and returning exposed 48 cells each time, so
+144 of the 192 cells kept their history on each of those two shifts.
+Use the same headless command with this script before capture and quit.
+
+```sh
+script='wait=135 down=Control key=e up=Control wait=36 shot=entered down=d wait=74 up=d wait=25 shot=shifted down=a wait=74 up=a wait=40'
+```
+
+SHA-256 witnesses for the local builds include concurrent checkout work.
+
+```text
+Full    4182accbf6679a914d5483b043c36abcabd448120ab8f09a789433c3667c4bf6
+Final   79a594a6b51a81eae9943b16cfebba1652d73bed34a549af61feec53a58ebc11
+Wchair  8fb45185b7b7d739ae7efe3d5294b2d25b208ef3db3c205c8d81284740c8aeb1
+Editor  78ea8746a643072e03c81256d1708f95edb6ca85990afde6cbd02372bb7b9ee8
+Gdev    beb8f705da24647a57bec310331218da2ebc2ae5fafc4cb438e31a317a123ff4
+WGSL    6884003217d0a5c6179e8e7eb1be331a10594aeb9d37b6052e6aecf3314a2d55
+Plan    18e4455be4b980395ee00b8d98d6faf06439b6aa0c01b3901041c23138eaf446
+```
