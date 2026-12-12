@@ -1283,3 +1283,72 @@ pen-instances.wasm       6d7d6b1a3dc7d61d -> 98e63c184a0aae3f
 Wchair game.wasm         2aefefb6ad58274b -> 88d3dca1a9ab5cb1
 Gdev game.wasm           658368c9973a852e -> 9de034ca05ac4c32
 ```
+
+## Keeping joint palettes between frames
+
+Run `pen tool ink -- bench skin-packet-direct skin-frames-`. Each
+16-frame call includes the cold frame, 16 rigs of 65 joints, alternating
+draw order and all packet writes. The refresh path retains matrix slots
+by rig and updates only moving rigs. The table shows median process CPU
+microseconds per call across five runs on CPU 4 with one Squid thread,
+20 warmups and nine samples per size.
+
+| Moving rigs | Rebuild all | Refresh | Weighted translation |
+|---:|---:|---:|---:|
+| 1 | 1,003.39 | 486.26 | 262,200 |
+| 12 | 1,060.64 | 931.15 | 273,552 |
+| 16 | 1,071.77 | 1,045.48 | 277,440 |
+
+Both paths used 448 KiB and returned 20,410 packet lanes, 1,040 joints
+and the sum above. The native reference weights each translation by its
+current draw position. With every rig moving, the timing ranges overlapped.
+The existing direct path at 1, 16 and 64 draws changed from 22.49, 85.04
+and 275.21 µs in `dd99a2c` to 23.00, 81.55 and 224.90 µs. The small
+one-draw increase was within the observed variation.
+
+Wchair keeps 905 matrices for 19 bodies in the existing frame pool.
+It compares 285 landmark positions (3,420 bytes of data) before fitting
+a visible body. Later arrivals use transient slots. A separate cache
+that copied the ledge poses into each frame cost another 64 KiB of linear
+memory. Keeping a prefix avoids that copy and requires the caller to
+invalidate the layout on reset or a rig change.
+
+All 762 Wchair and 392 Gdev [replay](#game-frame-replays-12-december-2026)
+inputs, packets and final snapshots matched byte for byte against
+`dd99a2c`. Gdev uses no skin palettes. Wchair also skips copying its
+whole game state when checking collision revisions and reading the lift.
+The original 1,800-step debris test exhausted the Wasm stack with and
+without pose reuse. After the smaller reads, both that test and a
+separate 1,860-step run passed. Longer loops can still retain stack data.
+
+| Wchair warmed median per frame | Before | After both changes |
+|---|---:|---:|
+| Heap requests | 152 | 112 |
+| Heap bytes requested | 28,008 | 19,700 |
+| Open array bytes requested | 18,876 | 15,132 |
+| Stack bytes requested | 183,712 | 182,540 |
+| Packet bytes | 138,692 | 138,692 |
+
+Linear memory stayed at 2,944 KiB. Six alternating pairs on CPUs 2–5
+gave median whole-replay process CPU times of 0.477 and 0.459 s including
+startup and file writes. All six pairs improved. Median guest time after
+120 warmup frames went from 0.555 to 0.545 ms. An earlier six-pair run
+with just pose reuse measured 0.528 to 0.475 s and 0.610 to 0.565 ms.
+Machine load varied, so the two series cannot isolate the cost of the
+collision changes.
+
+Measured SHA-256 prefixes for the fixed source copies follow.
+
+```text
+compiler                 ca3cdb874d9a00da
+nativeRunner             da5df80c9b1f076e
+lib/animation.sq         2589cd22271dcfc7 -> 9179178e241549a4
+lib/render.sq            038dc7f3f1c6f23a -> b4afcb5d4e236284
+tests/pen-instances.sq   1df72db52b433ac6 -> 54c585867d185de8
+pen-instances.wasm       98e63c184a0aae3f -> 4fd4802743d7e5f8
+Wchair game.sq           65138bcf6b85fd0b -> 0b73418f8c84b4da
+Wchair gaol.sq           cc51d66fe2188501 -> ebcdb7d8a6d56dc6
+Wchair presentation.sq   bbe2218be0ce2a5e -> 430687cb99469074
+Wchair game.wasm         0c4d320b89072094 -> af0bf0f9516d368f
+Gdev game.wasm           9de034ca05ac4c32 -> a00c1f87c6b9a1db
+```

@@ -659,6 +659,63 @@ io skin_staged (count: U32) => skin_stats (skin_packet $Staged count)
 io skin_direct (count: U32) => skin_stats (skin_packet $Direct count)
 io skin_shared (count: U32) => skin_stats (skin_packet $Shared count)
 
+// Draw order reverses every tick. Rig identity determines the palette
+// slot even when a different draw now occupies its old packet position.
+func skin_frames (retained: Bool) -> (moving: U32) =>
+  return owners.with_output (func (own access) -> (own state) -> requests -> (own output) =>
+    let joints = #[i | i <- 0..65]
+    let inverse = Array.create 65 transform.identity3
+    let pose = Array.create 65 transform.identity3
+    let sum = 0.0
+    for tick in 0..16:
+      let reuse = retained and tick > 0
+      access.frame := render.begin_frame_with_palettes (if reuse then 16 * 65 else 0) self
+      for i in 0..16:
+        let actor = if tick % 2 == 0 then i else 15 - i
+        access.frame := render.push (draw actor) self
+        let changed = actor < moving
+        if not reuse or changed:
+          pose[0].position.x := from (actor * 16 + (if changed then tick else 0))
+        if reuse:
+          let start = actor * 65
+          if changed:
+            let (ok, rows) = animation.update_skin start (&pose[..]) (&joints[..]) (&inverse[..]) access.frame.bone_matrices
+            if not ok:
+              return @panic "invalid slot"
+            access.frame.bone_matrices := rows
+          access.frame.skins := self.push (render.skin 0 i ($render.Span { start, count: 65 }))
+        else:
+          let (ok, frame) = render.push_skin_pose 0 i (&pose[..]) (&joints[..]) (&inverse[..]) access.frame
+          if not ok:
+            return @panic "invalid rig"
+          access.frame := frame
+      output := owners.encode 1 kept false access state requests self
+      let first = protocol.packet_header_floats + 16 * protocol.draw_floats + protocol.bone_matrix_matrix_lane + 12
+      for i in 0..16:
+        sum := self + output[first + i * 65 * protocol.bone_matrix_floats] * (from i + 1.0)
+    return #[from output.length, output[protocol.header_bone_matrix_count_lane], sum])
+
+io skin_rebuild (moving: U32) => skin_frames false moving
+io skin_refresh (moving: U32) => skin_frames true moving
+
+@[test.suite]
+test "a rejected retained pose cannot partly overwrite adjacent palettes":
+  let pose = Array.create 2 transform.identity3
+  pose[0].position.x := 10.0
+  pose[1].position.x := 20.0
+  let inverse = Array.create 2 transform.identity3
+  let good = #[1, 0]
+  let bad = #[0, 2]
+  let rows = Array.create 4 math.Mat4.identity
+  let (ok, rows) = animation.update_skin 1 (&pose[..]) (&good[..]) (&inverse[..]) rows
+  use test.eq "replace middle pair" true ok
+  let (ok, rows) = animation.update_skin 1 (&pose[..]) (&bad[..]) (&inverse[..]) rows
+  use test.eq "reject final node" false ok
+  let (ok, rows) = animation.update_skin 3 (&pose[..]) (&good[..]) (&inverse[..]) rows
+  use test.eq "reject short range" false ok
+  use test.near_array "neighbors and previous pose" 0.0 #[0.0, 20.0, 10.0, 0.0] #[m.wx | m <- rows]
+  return ()
+
 // A single draw makes the header overlap its temporary location. Place
 // fixed records and an extra vector after the bones to check both offsets.
 func rig_sections (count: U32) =>

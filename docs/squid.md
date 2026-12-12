@@ -1428,8 +1428,38 @@ io shared_skin (): #[U32] =>
 Each skin overrides consecutive joints starting at zero. For a partial
 override, set `first_joint` on the skin and use a subrange of the matrix
 pool. The adapter expands spans in skin order and counts every use in
-the packet size. Spans are valid only until the frame is cleared or the
-referenced matrices change.
+the packet size.
+
+**Keeping poses between frames**
+
+Put reusable palettes first in `frame.bone_matrices`, followed by any
+one-frame poses. After encoding, call
+`frame := render.begin_frame_with_palettes keep frame` to retain the
+first `keep` **matrices**. The call clears every draw and skin binding.
+It rejects a count beyond the previous pool length. The usual
+`render.begin_frame` keeps zero matrices.
+
+Track each span by stable actor identity. When the rig or any pose input
+changes, refresh the span before binding it to this frame's draw. Call
+`animation.update_skin span.start world joints inverse_bind frame.bone_matrices`
+and assign the returned pool back to the frame. Check that the joint count
+matches the slot size. The function checks the destination bounds and
+the entire joint mapping before writing. It returns `(false, pool)` with
+the original values on failure. Rebuild the layout if a rig changes size.
+
+Use `render.skin inset draw span` to bind a current palette, including
+after a change in draw order. Only bound spans enter the packet. Finish
+all updates before borrowing the frame. Bindings share live matrices.
+Clear the retained prefix and its keys together on restore or reset.
+For a pose with fixed rig and head angle, Wchair compares the bits of
+the input landmarks before running inverse kinematics. This also catches
+movement while a body was offscreen.
+
+The local compiler accepted a `#run` loop building spans from fixed
+rig lengths and flags. Calling Wchair's `skeleton` helper in that loop
+or evaluating `rider.resting_world ()` with `#run` produced
+`STORAGE_UNSUPPORTED` (expected a supported closed expression). Keep
+the precomputed layout separate from the runtime pose calculation.
 
 `animation/ik` also provides
 multi-bone `fabrik` (with optional per-joint cone limits and `chain_rotations`)

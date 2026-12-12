@@ -960,6 +960,17 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                     s - 0.5,
                     136. + 16. * 367.,
                 ]);
+            } else if matches!(entry, "skin_rebuild" | "skin_refresh") {
+                let lanes = HEADER_LANES + 16 * (24 + 65 * 19);
+                let mut sum = 0;
+                for tick in 0..16 {
+                    for rig in 0..16 {
+                        let draw = if tick % 2 == 0 { rig } else { 15 - rig };
+                        let offset = if rig < size { tick } else { 0 };
+                        sum += (16 * rig + offset) * (draw + 1);
+                    }
+                }
+                eq(vec![lanes as f64, 1040., sum as f64]);
             } else if matches!(entry, "skin_staged" | "skin_direct" | "skin_shared") {
                 let draws = s.max(32.);
                 let lanes = HEADER_LANES as f64 + draws * 24. + s * 65. * 19. + 8.;
