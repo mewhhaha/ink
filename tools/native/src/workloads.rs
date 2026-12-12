@@ -363,6 +363,24 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/spheres.sq" => {
+            // Integer coordinates in quarter units make tangency exact.
+            let point = |i: usize| [i % 4, i / 4 % 4, i / 16 % 4].map(|v| 4 * v);
+            assert_eq!(v.len(), 256);
+            for (i, &actual) in v.iter().enumerate() {
+                let p = point(i);
+                let mut expected = 0u32;
+                for j in 0..size {
+                    let q = point(j);
+                    let d2: usize = (0..3).map(|k| p[k].abs_diff(q[k]).pow(2)).sum();
+                    if d2 < (i / 64 + 1 + j % 5).pow(2) {
+                        expected |= 1 << j;
+                    }
+                }
+                assert_eq!(actual, f64::from(expected), "{}({size}) query {i}", w.name);
+            }
+            return;
+        }
         "../tests/perf/ray_fan.sq" if matches!(entry, "room_all" | "room_spans") => {
             assert_eq!(v.len(), size);
             for (i, &t) in v.iter().enumerate() {

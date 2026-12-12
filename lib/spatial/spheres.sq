@@ -1,0 +1,55 @@
+//! Strict sphere overlaps in groups of up to 32. Each bit identifies one
+//! sphere in input order. Use finite positions and nonnegative radii in
+//! world units where squared distances and squared radius sums fit F32.
+//!
+//! Key items: [`Block`], [`lanes`], [`block`], [`set`], [`move`], [`overlaps`].
+
+import { Vec3 } from "std/vector"
+import * as simd from "std/simd"
+
+pub type Block is opaque = { start: U32, count: U32, stride: U32 }
+
+// Each of the four columns ends on a four-lane boundary.
+pub func lanes (count: U32): U32 =>
+  if count > 32:
+    return @panic "a sphere mask holds at most 32 spheres"
+  return ((count + 3) / 4) * 16
+
+// Reserve lanes count floats from start in the caller's array.
+pub func block (start: U32) -> (count: U32): Block =>
+  let length = lanes count
+  if start > 0xffffffff - length:
+    return @panic "sphere block offset overflow"
+  return $Block { start, count, stride: length / 4 }
+
+pub func move (b: Block) -> (i: U32) -> (p: Vec3) -> (rows: own #[F32]): #[F32] =>
+  if i >= b.count:
+    return @panic "sphere index outside block"
+  let at = b.start + i
+  rows[at] := p.x
+  rows[at + b.stride] := p.y
+  rows[at + b.stride * 2] := p.z
+  return rows
+
+pub func set (b: Block) -> (i: U32) -> (p: Vec3) -> (radius: F32) -> (rows: own #[F32]): #[F32] =>
+  rows := move b i p self
+  rows[b.start + i + b.stride * 3] := radius
+  return rows
+
+// Initialize all live spheres with set before querying. Padding may contain
+// stale values. After moving the query sphere, recompute the remaining hits.
+pub func overlaps (b: Block) -> (rows: &[F32]) -> (p: Vec3) -> (radius: F32): U32 =>
+  let x = simd.f32_splat p.x
+  let y = simd.f32_splat p.y
+  let z = simd.f32_splat p.z
+  let r = simd.f32_splat radius
+  let mask = 0u32
+  for group in 0..b.stride / 4:
+    let at = b.start + group * 4
+    let dx = simd.f32_sub x (@simd.load rows at)
+    let dy = simd.f32_sub y (@simd.load rows (at + b.stride))
+    let dz = simd.f32_sub z (@simd.load rows (at + b.stride * 2))
+    let size = simd.f32_add r (@simd.load rows (at + b.stride * 3))
+    let sq = simd.f32_add (simd.f32_add (simd.f32_mul dx dx) (simd.f32_mul dy dy)) (simd.f32_mul dz dz)
+    mask := self | (simd.u32_bitmask (simd.f32_lt sq (simd.f32_mul size size)) << (group * 4))
+  return mask & (0xffffffff >> (32 - b.count))

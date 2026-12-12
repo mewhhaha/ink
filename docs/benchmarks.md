@@ -1619,3 +1619,62 @@ Wchair instrumented guest     c56f35e7248e5b46 -> 34ab14c3d58928a2
 Wchair exported game          c25175a221dcb395 -> aaf1471caa22306e
 vision, bodies and contacts   f66552d298d44ff0
 ```
+
+## Ordered sphere contacts
+
+Run `pen tool ink -- bench sphere-mask-`. Each call creates the same
+landmarks and returns 256 U32 overlap masks. The direct loop scans each
+landmark. The grouped loop includes packing four columns once and tests
+four spheres at a time. Rust checks every bit independently using integer
+coordinates in quarter units, including tangencies and bit 31.
+
+Median process CPU microseconds per call across five runs on CPU 4 with
+one Squid thread follow. Each run used 20 warmups and nine samples per
+size. Both workloads used 64 KiB of linear memory. Machine load varied,
+particularly for 32 targets, where direct medians ranged from 36 to 69 µs
+and grouped medians from 10 to 19 µs.
+
+| Targets | Direct (µs) | Grouped (µs) | Sum of all 256 masks |
+|---:|---:|---:|---:|
+| 4 | 11.24 | 6.94 | 248 |
+| 15 | 24.21 | 11.28 | 981672 |
+| 32 | 60.91 | 10.09 | 64258374312 |
+
+Wchair tests 15 landmarks per body. After a contact moves both landmarks,
+the solver updates the target in its group and queries again for later
+indices. This keeps corrections in the original order. In preliminary
+runs, caching the current point alone saved less than 1% of replay CPU
+time. Starting each subsequent SIMD scan at the first unvisited group
+also failed to improve on rescanning the four groups.
+
+In eight alternating pairs on CPUs 2–5, the updated 762-frame
+[Wchair replay](#game-frame-replays-12-december-2026) took less process
+CPU time in every pair. The median fell from 0.513 to 0.476 seconds
+including startup and file writes. The median of guest frame medians
+after 120 warmup frames went from 0.620 to 0.550 ms. These timings
+exclude GPU work. Median temporary array requests rose from 15,408 to
+20,760 bytes per frame. Heap requests and linear memory (3,776 KiB)
+were unchanged.
+
+The comparison used a fixed snapshot of the local game and compiler
+for both variants. All Wchair inputs, packets and the final snapshot
+matched byte for byte. An earlier snapshot also matched, though under
+heavy contention its median guest time rose from 0.82 to 0.91 ms while
+process CPU time fell from 0.556 to 0.528 seconds. Gdev's 392 frames
+and snapshot matched and its Wasm hash stayed unchanged.
+
+Measured SHA-256 prefixes follow.
+
+```text
+compiler (benchmark and Wchair) 04eb1b2e86d7dafc
+nativeRunner                    4b8abb2ae1f84d88
+lib/spatial/spheres.sq          48d3cb588cc69ed2
+tests/perf/spheres.sq           51218e8a8664eaa1
+tools/native/src/workloads.rs   743df957d8f968cb
+spheres.wasm                    af796ae8ba473ebb
+Wchair ragdoll.sq               fd3522e329ef4388 -> 55f80615296e17c8
+Wchair game.wasm                ed86fdb082948506 -> 29c8508739809188
+compiler (earlier and Gdev)     c67511a5450fd952
+earlier Wchair game.wasm        1aa7acb39d819575 -> 3f56f2645117dc23
+Gdev game.wasm                  a00c1f87c6b9a1db
+```

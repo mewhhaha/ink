@@ -96,6 +96,7 @@ Looking for concise, high-performance usage recipes? Start with the **[Idiomatic
 | `ink/physics/d2/shapes`, `ink/physics/d2/broadphase`, `ink/physics/d2/narrowphase`, `ink/physics/d2/joints`, `ink/physics/d2/queries`, `ink/physics/d2/character`, `ink/physics/d2/world` | Production 2D physics: Circle/Box/Capsule/Polygon/Edge shapes, spatial-hash broadphase, 2-point clipped manifolds with ghost-edge anti-snagging, 6 joints, casts/overlaps, platformer controller, warm-started U32 solver with CCD, sleep, and triggers |
 | `ink/spatial`, `ink/spatial/points`, `ink/spatial/point_grid`, `ink/mesh`, `ink/terrain`, `ink/tiles`, `ink/trajectory` | Refittable BVH trees, uniform/paged point grids and exact nearest-point queries, static triangle meshes, heightfields, tile-map collision, and ballistic/authored trajectories |
 | `ink/spatial/rays` | 2D sight rays from a shared origin, with reusable box bounds and convex polygon edges |
+| `ink/spatial/spheres` | Ordered sphere overlap masks for up to 32 targets with in-place updates |
 
 ### Rendering, Cameras, Lighting & Procedural Visuals
 

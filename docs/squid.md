@@ -774,6 +774,23 @@ codec policy to hide an emission failure. See [state](state.md).
 
 ## Geometry, terrain and physics
 
+For repeated sphere queries, import `ink/spatial/spheres`. Allocate
+`spheres.lanes count` floats per group of 0 to 32 spheres. A
+`spheres.block start count` describes a group at a float offset in that
+array. Initialize each target with `rows := spheres.set b i p radius self`.
+Use finite coordinates and nonnegative radii at a scale where squared
+distances and squared sums of radii fit in F32.
+
+`spheres.overlaps b rows centre radius` returns a U32. Bit `i` means the
+query overlaps target `i` strictly. Touching alone does not count. For
+each nonzero mask, `U32.trailing_zeros mask` gives the first hit. Clear
+it with `mask := self & (self - 1)`. After correcting a target, update
+its centre with `rows := spheres.move b i p self`. If the query centre
+also moved, recompute the mask and keep only later indices with
+`mask := spheres.overlaps b rows centre radius & (0xfffffffe << i)`.
+This preserves ascending contact order even when a correction brings
+a previously separated pair into contact.
+
 For many 2D sight rays from one origin, import `ink/spatial/rays`.
 Prepare each axis-aligned box with `rays.bounds origin low high` and
 each direction with `rays.ray direction`. For a nonnegative reach,
