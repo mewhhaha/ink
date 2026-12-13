@@ -1191,6 +1191,12 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         "../tests/perf/adapters.sq" => {
             match entry {
                 "simulation_colliders" => eq(vec![s * 11., sum]),
+                "scoped_parents" => {
+                    let sum: usize = (0..size)
+                        .map(|i| if i % 16 == 0 { size } else { i - i % 16 })
+                        .sum();
+                    eq(vec![s, (32 * sum) as f64]);
+                }
                 "wire_tree" => eq(vec![s, sum, s * (s + 1.) / 2., s]),
                 "frame_packet" => eq(vec![(230 + HEADER_GROWTH) as f64 + s * 24., s, sum]),
                 "decoded_events" | "service_requests" => eq(vec![s, s * 65. + sum]),
@@ -1497,6 +1503,15 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         "math_batch" | "transform_batch" | "color_batch" | "environment_batch" | "shadow_batch"
         | "steering_batch" | "audio_batch" | "terrain_batch" | "shapes_batch" | "contact_batch"
         | "rigid_batch" => assert!((0.0..=0.001).contains(&v[2])),
+        "sky_projection" => {
+            let pi = std::f64::consts::PI;
+            let intensity: f64 = (0..size).map(|i| (1 + i % 8) as f64 / 8.).sum();
+            let moment: f64 = (0..8).map(|i| ((2 * i + 1) as f64 / 16.).powf(1.5)).sum();
+            let red = intensity * moment * (3. / (4. * pi)).sqrt() * pi * pi / 6.;
+            assert_eq!(v[0], s);
+            near(v[1], red, red * 2e-5);
+            near(v[2], s * 2. * pi.powf(1.5), s * 0.0002);
+        }
         "probes_batch" => {
             assert_eq!((v[0], v[1]), (s, s));
             assert!(v[2] <= 1e-6, "{v:?}");

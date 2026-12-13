@@ -2,6 +2,7 @@
 //!
 //! Key items: [`Sky`], [`Sample`], [`Irradiance`], [`Diffuse`], [`sky`].
 
+import * as simd from "std/simd"
 import { Vec3 } from "std/vector"
 import * as math from "./math"
 import * as lighting from "./render/lighting"
@@ -64,10 +65,24 @@ pub func basis (direction: Vec3) =>
     1.0925484306 * d.x * d.z, 0.5462742153 * (d.x * d.x - d.y * d.y)
   ]
 
-// Sums accumulate per channel in one numeric array, updated in place, and
-// become colours once at the end; each term is basis's, without allocating.
+// One accumulator per basis function keeps the RGB channels in SIMD lanes.
+// Each channel still accumulates samples in source order.
+const zero_rgb: simd.F32x4 = (0.0, 0.0, 0.0, 0.0)
+
+func term_rgb (lanes: simd.F32x4) =>
+  let (r, g, b, _) = lanes
+  return math.rgb r g b
+
 pub func integrate (samples: #[Sample]) =>
-  let sums = Array.create 27 0.0
+  let c0 = zero_rgb
+  let c1 = zero_rgb
+  let c2 = zero_rgb
+  let c3 = zero_rgb
+  let c4 = zero_rgb
+  let c5 = zero_rgb
+  let c6 = zero_rgb
+  let c7 = zero_rgb
+  let c8 = zero_rgb
   for sample_index in 0..samples.length:
     let $Sample { direction, radiance, solid_angle } = samples[sample_index]
     let $Vec3 { x, y, z } = direction
@@ -76,7 +91,7 @@ pub func integrate (samples: #[Sample]) =>
       x := self / length
       y := self / length
       z := self / length
-    let $math.Color { r, g, b } = radiance
+    let rgb = (radiance.r, radiance.g, radiance.b, 0.0)
     let w0 = 0.2820947918 * solid_angle * 3.1415926536
     let w1 = 0.4886025119 * y * solid_angle * 2.0943951024
     let w2 = 0.4886025119 * z * solid_angle * 2.0943951024
@@ -86,34 +101,20 @@ pub func integrate (samples: #[Sample]) =>
     let w6 = 0.3153915653 * (3.0 * z * z - 1.0) * solid_angle * 0.7853981634
     let w7 = 1.0925484306 * x * z * solid_angle * 0.7853981634
     let w8 = 0.5462742153 * (x * x - y * y) * solid_angle * 0.7853981634
-    sums[0] := self + r * w0
-    sums[1] := self + g * w0
-    sums[2] := self + b * w0
-    sums[3] := self + r * w1
-    sums[4] := self + g * w1
-    sums[5] := self + b * w1
-    sums[6] := self + r * w2
-    sums[7] := self + g * w2
-    sums[8] := self + b * w2
-    sums[9] := self + r * w3
-    sums[10] := self + g * w3
-    sums[11] := self + b * w3
-    sums[12] := self + r * w4
-    sums[13] := self + g * w4
-    sums[14] := self + b * w4
-    sums[15] := self + r * w5
-    sums[16] := self + g * w5
-    sums[17] := self + b * w5
-    sums[18] := self + r * w6
-    sums[19] := self + g * w6
-    sums[20] := self + b * w6
-    sums[21] := self + r * w7
-    sums[22] := self + g * w7
-    sums[23] := self + b * w7
-    sums[24] := self + r * w8
-    sums[25] := self + g * w8
-    sums[26] := self + b * w8
-  let coefficients = @array.generate 9 (func (i: U32) => math.rgb sums[i * 3] sums[i * 3 + 1] sums[i * 3 + 2])
+    c0 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w0, w0, w0, w0))
+    c1 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w1, w1, w1, w1))
+    c2 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w2, w2, w2, w2))
+    c3 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w3, w3, w3, w3))
+    c4 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w4, w4, w4, w4))
+    c5 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w5, w5, w5, w5))
+    c6 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w6, w6, w6, w6))
+    c7 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w7, w7, w7, w7))
+    c8 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w8, w8, w8, w8))
+  let coefficients = #[
+    term_rgb c0, term_rgb c1, term_rgb c2,
+    term_rgb c3, term_rgb c4, term_rgb c5,
+    term_rgb c6, term_rgb c7, term_rgb c8,
+  ]
   return $Irradiance { coefficients }
 
 pub func evaluate (irradiance: Irradiance) => func (normal: Vec3) =>
@@ -179,6 +180,29 @@ pub func evaluate (irradiance: Irradiance) => func (normal: Vec3) =>
 // reuses for glossy reflections of the same sky.
 pub type Diffuse is data = $Diffuse { tint: math.Color, coefficients: #[math.Color] }
 
+// Azimuth is independent of the gradient and the elevation samples.
+// Preserve the residuals of the ordered F32 sums in the host's default grid.
+func azimuth (columns: U32): #[F32] =>
+  let cols_f = U32.to_f32 columns
+  let step_az = 6.2831853072 / cols_f
+  let sum_c = 0.0
+  let sum_s = 0.0
+  let sum_cc = 0.0
+  let sum_ss = 0.0
+  let sum_cs = 0.0
+  for column in 0..columns:
+    let angle = f32_reduced_radians ((U32.to_f32 column + 0.5) * step_az)
+    let s = f32_sin_reduced angle
+    let c = f32_cos_reduced angle
+    sum_c := self + c
+    sum_s := self + s
+    sum_cc := self + c * c
+    sum_ss := self + s * s
+    sum_cs := self + c * s
+  return #[sum_c, sum_s, sum_cc, sum_ss, sum_cs]
+
+const host_azimuth: #[F32] = #run (azimuth 32)
+
 // The sky's light from every direction, its sun left out, on an equal-area
 // grid of rows x columns midpoints (y steps evenly, azimuth too): a smooth sky
 // needs about 16 x 32. The sun belongs to the scene's directional light.
@@ -190,20 +214,20 @@ pub func project (settings: Sky) => func (rows: U32) => func (columns: U32) =>
   let weight = 12.5663706144 / U32.to_f32 count
   let cols_f = U32.to_f32 columns
   let rows_f = U32.to_f32 rows
-  let step_az = 6.2831853072 / cols_f
-  let sum_c = 0.0
-  let sum_s = 0.0
-  let sum_cc = 0.0
-  let sum_ss = 0.0
-  let sum_cs = 0.0
-  for column in 0..columns:
-    let (s, c) = sin_cos ((U32.to_f32 column + 0.5) * step_az)
-    sum_c := self + c
-    sum_s := self + s
-    sum_cc := self + c * c
-    sum_ss := self + s * s
-    sum_cs := self + c * s
-  let sums = Array.create 27 0.0
+  let (sum_c, sum_s, sum_cc, sum_ss, sum_cs) = if columns == 32
+    then (host_azimuth[0], host_azimuth[1], host_azimuth[2], host_azimuth[3], host_azimuth[4])
+    else do:
+      let weights = azimuth columns
+      break (weights[0], weights[1], weights[2], weights[3], weights[4])
+  let c0 = zero_rgb
+  let c1 = zero_rgb
+  let c2 = zero_rgb
+  let c3 = zero_rgb
+  let c4 = zero_rgb
+  let c5 = zero_rgb
+  let c6 = zero_rgb
+  let c7 = zero_rgb
+  let c8 = zero_rgb
   let k0 = 0.2820947918 * weight * 3.1415926536
   let k1 = 0.4886025119 * weight * 2.0943951024
   let k2 = 1.0925484306 * weight * 0.7853981634
@@ -216,7 +240,7 @@ pub func project (settings: Sky) => func (rows: U32) => func (columns: U32) =>
     let col = if y < 0.0
       then math.Color.lerp horizon ground (sqrt (F32.neg y))
       else math.Color.lerp horizon zenith (sqrt (max 0.0 y))
-    let $math.Color { r, g, b } = col
+    let rgb = (col.r, col.g, col.b, 0.0)
     let w0 = k0 * cols_f
     let w1 = k1 * (cols_f * y)
     let w2 = k1 * (ring * sum_s)
@@ -226,34 +250,20 @@ pub func project (settings: Sky) => func (rows: U32) => func (columns: U32) =>
     let w6 = k6 * (3.0 * ring2 * sum_ss - cols_f)
     let w7 = k2 * (ring2 * sum_cs)
     let w8 = k8 * (ring2 * sum_cc - cols_f * y * y)
-    sums[0] := self + r * w0
-    sums[1] := self + g * w0
-    sums[2] := self + b * w0
-    sums[3] := self + r * w1
-    sums[4] := self + g * w1
-    sums[5] := self + b * w1
-    sums[6] := self + r * w2
-    sums[7] := self + g * w2
-    sums[8] := self + b * w2
-    sums[9] := self + r * w3
-    sums[10] := self + g * w3
-    sums[11] := self + b * w3
-    sums[12] := self + r * w4
-    sums[13] := self + g * w4
-    sums[14] := self + b * w4
-    sums[15] := self + r * w5
-    sums[16] := self + g * w5
-    sums[17] := self + b * w5
-    sums[18] := self + r * w6
-    sums[19] := self + g * w6
-    sums[20] := self + b * w6
-    sums[21] := self + r * w7
-    sums[22] := self + g * w7
-    sums[23] := self + b * w7
-    sums[24] := self + r * w8
-    sums[25] := self + g * w8
-    sums[26] := self + b * w8
-  let coefficients = @array.generate 9 (func (i: U32) => math.rgb sums[i * 3] sums[i * 3 + 1] sums[i * 3 + 2])
+    c0 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w0, w0, w0, w0))
+    c1 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w1, w1, w1, w1))
+    c2 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w2, w2, w2, w2))
+    c3 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w3, w3, w3, w3))
+    c4 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w4, w4, w4, w4))
+    c5 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w5, w5, w5, w5))
+    c6 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w6, w6, w6, w6))
+    c7 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w7, w7, w7, w7))
+    c8 := @simd.f32x4.add self (@simd.f32x4.mul rgb (w8, w8, w8, w8))
+  let coefficients = #[
+    term_rgb c0, term_rgb c1, term_rgb c2,
+    term_rgb c3, term_rgb c4, term_rgb c5,
+    term_rgb c6, term_rgb c7, term_rgb c8,
+  ]
   return $Irradiance { coefficients }
 
 // `irradiance` (a `project`ion) turned into the light of a sky whose

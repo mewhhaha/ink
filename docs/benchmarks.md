@@ -1909,3 +1909,89 @@ Gdev src/actors/kite_line.sq 0d81391074ec3123 -> 25b5eaf7453bcaad
 Gdev src/world/trails.sq     699e2fa57934bab0 -> c5a1712c67c656d0
 Gdev game.wasm               1e28d5671bc097de -> 7e16686288548d8b
 ```
+
+## Sky projection, scoped UI parents and packet scratch
+
+```sh
+SQUID_THREADS=1 taskset -c 4 pen tool ink -- bench \
+  "Pen UI parent encoding" "scoped UI parents" sky-projection environment \
+  icons-packet-encode crowd-packet-encode "Pen frame packing"
+```
+
+Compare Ink `83501c8` and the changed library with the same fixtures.
+A local copy of the native runner warmed both builds for 20 calls and
+alternated their order over 100 pairs on CPU 4 with one worker. Times are
+median process CPU in µs per fixture call, excluding compilation. The
+percentage is the median of the individual paired changes. The ordinary
+runner produced matching Wasm hashes and zero replay growth. All paired
+witnesses matched.
+
+| Workload | Size | Before µs | After µs | Paired change | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| Sky projection, 16 × 32 | 1,024 skies | 1300.14 | 348.85 | −72.9% | 100 |
+| Environment integration | 1,536 samples | 34.88 | 23.11 | −33.9% | 100 |
+| Scoped UI parents, 32 passes | 11 nodes | 13.22 | 11.20 | −16.3% | 98 |
+| Scoped UI parents, 32 passes | 21 nodes | 23.78 | 16.71 | −29.5% | 100 |
+| Scoped UI parents, 32 passes | 1,024 nodes | 815.58 | 558.53 | −31.4% | 100 |
+| Pen UI parent encoding | 2,048 nodes | 763.00 | 698.72 | −9.0% | 96 |
+| Icons, 16 encodes | 198 draws | 471.58 | 459.13 | −2.8% | 59 |
+| Crowd, 16 encodes | 1,100 joints | 853.17 | 827.54 | −3.4% | 70 |
+| Pen frame packing | 256 items | 39.73 | 38.19 | −4.9% | 68 |
+| Pen frame packing | 4,096 items | 362.40 | 364.44 | −0.5% | 54 |
+
+Precomputing the five ordered azimuth sums for 32 columns alone saved
+34.4% at 1,024 skies. Accumulating RGB in parallel brought the saving to
+72.9% while preserving the sample order per channel. Other column counts
+compute the five weights at runtime. Gdev gameplay used 11 scoped nodes
+and the editor used 21 or 22. Reusing the previous sibling's parent is
+cheap at those sizes. Larger sparse trees trade temporary U32 slots for
+fewer searches, falling back to stable sorting after 32 probes.
+
+The packet writer shares indices across UI, buses and probes. The benefit
+diminished as payloads grew. A larger project would have Pen generate
+direct indexed traversal to eliminate the remaining index array. That
+requires generator changes and wire equivalence checks across consumers.
+The large-packet result suggests limited CPU upside from indices alone.
+
+### Local game replays
+
+All 1,498 frames and final snapshots matched byte for byte. Heap request
+counts and bytes are per-frame medians from `tools/profile-frames.mjs`
+after 120 warmup frames. Linear memory stayed unchanged. CPU covers the
+whole Pen packet process including startup and writes, with eight
+alternating pairs on CPUs 2–5. All ranges overlapped. These runs show
+lower Gdev allocation traffic and no demonstrated whole-game speedup.
+
+| Replay | Frames | Heap requests | Heap bytes | Temporary bytes | Median CPU ms |
+|---|---:|---:|---:|---:|---:|
+| Gdev gameplay | 392 | 68 → 58 | 16,648 → 15,112 | 10,652 → 10,324 | 175.94 → 176.49 |
+| Gdev editor | 344 | 35 → 22 | 8,280 → 5,212 | 4,320 → 3,464 | 139.29 → 140.58 |
+| Wchair | 762 | 112 → 112 | 19,700 → 19,700 | 20,740 → 20,432 | 489.89 → 495.67 |
+
+### Numerical witnesses and build identifiers
+
+```text
+sky-projection          [1024, 1478.13818359375, 11403.994140625]
+environment             [1536, 56.319644927978516, 1.6450881958007812e-05]
+scoped UI parents       [11, 352] [21, 3392] [1024, 17580032]
+Pen UI parent encoding  [2048, 2096128, 2098176, 2048]
+icons-packet-encode     [6138, 198, 4, 0, 1, 296]
+crowd-packet-encode     [29026, 266, 1100, 16, 59, 1099.5, 6008]
+Pen frame packing       [6460, 256, 32640] [98620, 4096, 8386560]
+
+SHA-256 prefixes
+compiler                     7d150ba864679e4b
+nativeRunner                 1239914a8d0ff859
+paired runner                09c2e823976e2323
+lib/environment.sq           a09def41f302ae9b -> 0ea7756de7127e3b
+lib/pen/host.sq              6984baec68a67a37 -> 4ea0994c7994112d
+lib/ui/tree.sq               3363e2401deb557c -> bccf72d8d70977bd
+tools/library-bench.sq       23cb6e452eeac476
+tests/perf/adapters.sq       b94863ce8d3049ff
+tests/pen-instances.sq       54c585867d185de8
+library-bench.wasm           80c931b523f587e8 -> 4fe9a07837b61f44
+adapters.wasm                d035b728ed77a795 -> 813a4e292e23a8c1
+pen-instances.wasm           4fd4802743d7e5f8 -> e48f0236c5c16511
+Gdev game.wasm               7e16686288548d8b -> 8af3c254114986b9
+Wchair game.wasm             fa8639b405b1d8cf -> 03a808fd5a12fe8c
+```

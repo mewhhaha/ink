@@ -21,6 +21,7 @@
 //! ```
 
 import * as array from "../arrays"
+import * as hash from "../hash"
 import * as sort from "../sort"
 import * as changes from "../changes"
 import * as graph from "../graph"
@@ -314,11 +315,51 @@ func dense_parent (count: U32) -> (id: U32): U32 =>
 
 func lookup_parents (nodes: &[StoredNode]) -> (out: own #[U32]): #[U32] =>
   let count = nodes.length
-  if count <= 16:
-    for index in 0..count:
-      let above = Maybe.unwrap_or count (declared nodes nodes[index].parent)
+  // Menus usually declare siblings together. Resolve their parent once,
+  // including when the first matching declaration follows the children.
+  if count <= 32:
+    let above = count
+    for i in 0..count:
+      let id = nodes[i].parent
+      if i == 0 or nodes[i - 1].parent != id:
+        above := Maybe.unwrap_or count (declared nodes id)
       out := self.push above
     return out
+  // Store index + 1 so that every U32, including zero, is a valid id.
+  // Limit probing on clustered ids and fall back to stable sorting.
+  let capacity = 1u32 << (32 - U32.leading_zeros (count * 2 - 1))
+  let slots = Array.create capacity 0u32
+  let full = false
+  for i in 0..count:
+    let at = parent_slot nodes slots nodes[i].id
+    if at == capacity:
+      full := true
+      break
+    if slots[at] == 0:
+      slots[at] := i + 1
+  if full:
+    return sorted_parents nodes out
+  let above = count
+  for i in 0..count:
+    let id = nodes[i].parent
+    if i == 0 or nodes[i - 1].parent != id:
+      let at = parent_slot nodes slots id
+      above := if at < capacity and slots[at] != 0 then slots[at] - 1 else count
+    out := self.push above
+  return out
+
+func parent_slot (nodes: &[StoredNode]) -> (slots: #[U32]) -> (id: U32): U32 =>
+  let mask = slots.length - 1
+  let at = hash.u32 id & mask
+  for 0..32:
+    let slot = slots[at]
+    if slot == 0 or nodes[slot - 1].id == id:
+      return at
+    at := (self + 1) & mask
+  return slots.length
+
+func sorted_parents (nodes: &[StoredNode]) -> (out: own #[U32]): #[U32] =>
+  let count = nodes.length
   let keys = Array.create count 0
   for index in 0..count:
     keys[index] := nodes[index].id
@@ -350,8 +391,7 @@ pub func parents_of (nodes: &[StoredNode]): #[U32] =>
   let count = nodes.length
   if dense_ids nodes:
     return @array.generate count (func i => dense_parent count nodes[i].parent)
-  let out: #[U32] = #[]
-  return lookup_parents nodes out
+  return lookup_parents nodes (Array.with_capacity count)
 
 pub func available_at (nodes: &[StoredNode]) => func parents => func (index: U32) =>
   let at = index

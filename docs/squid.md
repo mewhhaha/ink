@@ -2148,6 +2148,12 @@ are not supported inside `#run`, so pack multi-entry static lookup tables into
 flat `.rodata` `#[U32]` literals directly. `Vec2`, `Vec3`, and `Vec4` all come
 from `std/vector`.
 
+In `lib/environment.sq`, the compile-time evaluator rejected both a tuple
+result and `let (s, c) = sin_cos angle` inside the `#run` loop. Reduce the
+angle once with `f32_reduced_radians`, call `f32_sin_reduced` and
+`f32_cos_reduced` separately, and return a flat `#[F32]`. This keeps the
+same ordered sums for precomputed and runtime grids.
+
 Keep `scene.cast_shape` marked `@[noinline]`. Inlining its optional tuple
 inside a filtered loop can zero the hit fields. A ray to a wall two metres
 away returned zero distance, and the ordered cast benchmark summed to zero
