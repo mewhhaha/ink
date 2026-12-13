@@ -1,7 +1,7 @@
-//! A row of the union of soft circular stamps. Coordinates and radii are
+//! A row or square grid of the union of soft circular stamps. Coordinates and radii are
 //! world units. Vec4 carries (x, z, radius, softness); overlap takes max.
 //!
-//! Key items: [`Grid`], [`reach`], [`scalar`], [`vectorized`], [`row`].
+//! Key items: [`Grid`], [`reach`], [`scalar`], [`vectorized`], [`row`], [`raster_into`].
 
 import { Vec4 } from "std/vector"
 import * as array from "./arrays"
@@ -41,6 +41,23 @@ pub func scalar (grid: Grid) -> (patches: #[Vec4]) -> (z: U32) =>
           row[x] := max self (clamp 0.0 1.0 ((place.z - sqrt (dx * dx + dz * dz)) / place.w))
   return row
 
+func paint_span (grid: Grid) -> (place: Vec4) -> (z: U32) -> (low_x: U32) -> (high_x: U32) -> (base: U32) -> (row: own #[F32]): #[F32] =>
+  let dz = grid.origin + U32.to_f32 z * grid.spacing - place.y
+  let stop = low_x + (high_x + 1 - low_x) / 4 * 4
+  for block in 0..(stop - low_x) / 4:
+    let x = low_x + block * 4
+    let at = (U32.to_f32 x, U32.to_f32 (x + 1), U32.to_f32 (x + 2), U32.to_f32 (x + 3))
+    let dx = simd.f32_sub (simd.f32_add (simd.f32_splat grid.origin)
+      (simd.f32_mul at (simd.f32_splat grid.spacing))) (simd.f32_splat place.x)
+    let distance = simd.f32_sqrt (simd.f32_add (simd.f32_mul dx dx) (simd.f32_splat (dz * dz)))
+    let amount = simd.f32_div (simd.f32_sub (simd.f32_splat place.z) distance) (simd.f32_splat place.w)
+    let next = simd.f32_max (simd.load (base + x) row) (simd.f32_min (simd.f32_splat 1.0) (simd.f32_max (simd.f32_splat 0.0) amount))
+    row := simd.store (base + x) next self
+  for x in stop..high_x + 1:
+    let dx = grid.origin + U32.to_f32 x * grid.spacing - place.x
+    row[base + x] := max self (clamp 0.0 1.0 ((place.z - sqrt (dx * dx + dz * dz)) / place.w))
+  return row
+
 pub func vectorized (grid: Grid) -> (patches: #[Vec4]) -> (z: U32) =>
   if grid.cells == 0:
     let empty: #[F32] = #[]
@@ -53,23 +70,27 @@ pub func vectorized (grid: Grid) -> (patches: #[Vec4]) -> (z: U32) =>
       let (low_z, high_z) = reach grid place.y place.z
       if z >= low_z and z <= high_z:
         let (low_x, high_x) = reach grid place.x place.z
-        let dz = grid.origin + U32.to_f32 z * grid.spacing - place.y
-        let stop = low_x + (high_x + 1 - low_x) / 4 * 4
-        for block in 0..(stop - low_x) / 4:
-          let x = low_x + block * 4
-          let at = (U32.to_f32 x, U32.to_f32 (x + 1), U32.to_f32 (x + 2), U32.to_f32 (x + 3))
-          let dx = simd.f32_sub (simd.f32_add (simd.f32_splat grid.origin)
-            (simd.f32_mul at (simd.f32_splat grid.spacing))) (simd.f32_splat place.x)
-          let distance = simd.f32_sqrt (simd.f32_add (simd.f32_mul dx dx) (simd.f32_splat (dz * dz)))
-          let amount = simd.f32_div (simd.f32_sub (simd.f32_splat place.z) distance) (simd.f32_splat place.w)
-          let next = simd.f32_max (simd.load x row) (simd.f32_min (simd.f32_splat 1.0) (simd.f32_max (simd.f32_splat 0.0) amount))
-          row := simd.store x next self
-        for x in stop..high_x + 1:
-          let dx = grid.origin + U32.to_f32 x * grid.spacing - place.x
-          row[x] := max self (clamp 0.0 1.0 ((place.z - sqrt (dx * dx + dz * dz)) / place.w))
+        row := paint_span grid place z low_x high_x 0 self
   return row
 
 // Small stamp sets keep scalar setup; the measured large stamp workloads
 // favor SIMD in both V8 and Wasmtime. This changes no arithmetic or lane order.
 pub func row (grid: Grid) -> (patches: #[Vec4]) -> (z: U32) => return
   if patches.length < 64 then scalar grid patches z else vectorized grid patches z
+
+// Replace the complete row-major grid. Bound each stamp once and visit only
+// the rows and columns it can reach. Stamp order at each pixel is unchanged.
+pub func raster_into (grid: Grid) -> (patches: &[Vec4]) -> (pixels: own #[F32]): #[F32] =>
+  if grid.cells > 32767:
+    return @panic "radial grid byte length overflows U32"
+  pixels := self.truncate 0
+  pixels := array.resize_zero_f32 (grid.cells * grid.cells) self
+  if grid.cells == 0 or not (is_finite grid.origin and is_finite grid.spacing and grid.spacing > 0.0):
+    return pixels
+  for place in patches:
+    if is_finite place.x and is_finite place.y and is_finite place.z and is_finite place.w and place.w > 0.0 and place.z >= 0.0:
+      let (low_z, high_z) = reach grid place.y place.z
+      let (low_x, high_x) = reach grid place.x place.z
+      for z in low_z..high_z + 1:
+        pixels := paint_span grid place z low_x high_x (z * grid.cells) self
+  return pixels

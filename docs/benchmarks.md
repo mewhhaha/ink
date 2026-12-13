@@ -1826,3 +1826,86 @@ Gdev game.wasm                64fbe7dbbf5e4e45 -> 3d27106f96139dad
 Wchair restore trace          91a5f4eba8221712
 Gdev restore trace            fd6e40aaa8d4a84a
 ```
+
+## Whole-grid masks and repeated restores, 13 December 2026
+
+Use `radial.raster_into grid (&patches[..]) pixels` to replace a square
+row-major mask. It clears the caller's array, clips each stamp once and
+updates the covered spans in stamp order. Use `radial.row` for isolated
+dirty rows. Gdev compares the validated stamps before overwriting live
+slots, so restoring the same mask skips rasterization. Changed masks use
+the whole-grid path. Both paths still invalidate the surface cache.
+
+Run `SQUID_THREADS=1 taskset -c 4 pen tool ink -- bench 'soft circle'`.
+The reference appended each of 193 freshly generated rows into a reserved
+array. Both fixtures count covered and fully opaque samples. Median elapsed
+µs over nine samples after 20 warmups include that scan.
+
+| Circles | Row assembly | Whole grid | Witness [length, covered, opaque] |
+|---:|---:|---:|---|
+| 1 | 40.90 | 30.84 | [37249, 9, 5] |
+| 32 | 98.68 | 33.90 | [37249, 288, 160] |
+| 128 | 275.78 | 44.44 | [37249, 1152, 640] |
+
+Both mask fixtures committed 320 KiB at 128 circles. The existing
+128-circle single-row fixture measured 5.64 → 5.65 µs. A separate Squid
+check compares every output sample to unclipped scalar evaluation,
+including overlap, tails, shrinking a reused grid and removing all stamps.
+
+With the [frame replay inputs](#game-frame-replays-12-december-2026), run
+
+```sh
+node tools/profile-frames.mjs "$dir/game" "$dir/packets" --restore 128 30
+node tools/profile-frames.mjs "$dir/game" "$dir/packets" --restore 1024 30
+```
+
+The last argument selects how many recorded frames to verify before
+saving (default 30). This mode runs the original Wasm. Each pair restores
+the same host-owned save and asks for a fresh snapshot. Compare
+`traceSha256` across builds at the same pair count. It covers the initial
+save and every report and snapshot, including opcodes. Compare
+`initialBytes`, `firstPairBytes` and `linearMemoryBytes` for growth.
+
+Wchair retained body, blood, pier, prop and ordinary collision storage.
+Changing only the outer arrays saved 320 KiB at 128 pairs. Tracing writes
+into the prop and collision pools exposed the remaining nested storage.
+Gdev retained kite line nodes even when the save omitted that section.
+This allowed temporary storage from the whole restore to be reclaimed.
+
+| Local game and prefix | Save bytes | Before, 128 pairs KiB | After, 128 pairs KiB | After, 1,024 pairs KiB | 128-pair trace SHA-256 prefix |
+|---|---:|---:|---:|---:|---|
+| Wchair 30 | 7,700 | 14,720 | 3,776 | 3,776 | `91a5f4eba8221712` |
+| Wchair 762 | 8,828 | 15,168 | 3,840 | 3,840 | `33f493f2564f3589` |
+| Gdev 30 | 3,856 | 39,104 | 1,984 | 1,984 | `fd6e40aaa8d4a84a` |
+| Gdev 392 | 10,256 | 44,800 | 3,328 | 3,328 | `ef2252ee0d3feeb0` |
+
+All four traces matched. Pen packet directories including final snapshots
+matched for 762 Wchair, 392 Gdev gameplay and 344 Gdev editor frames.
+In a separate Node timing pass after 30 frames, three warmups and 15
+alternating runs of 128 pairs on CPU 4, median process CPU per pair fell
+from 221.8 to 105.3 µs in Wchair and 952.5 to 631.5 µs in Gdev. Gdev's
+ranges overlapped. These results cover repeated restores of a fixed save.
+Switching levels or restoring new nested geometry can require fresh storage.
+
+Game hashes refer to local working trees including Wchair's in-progress
+winch and Gdev's syntax migration. The isolated Wchair checkpoint also
+matched the 762-frame replay and restore trace against its own parent,
+with 14,080 → 3,840 KiB at 128 pairs after 30 frames.
+
+```text
+SHA-256 prefixes
+compiler                     7d150ba864679e4b
+nativeRunner                 8c3ac1e42d7024e0
+lib/radial.sq                5752fcfb43d2d0fa -> 54cef5c2b7fa792a
+tests/perf/radial.sq         fdc86d031332a394 -> 771c2f4adb54ec1d
+radial.wasm                  5240012678f41388 -> 61fd46c65ae1dc7d
+tools/profile-frames.mjs     d286280c1df717e2
+Wchair src/game.sq           2877d94c4465ce65 -> d465933e376173e7
+Wchair src/level_state.sq    188f5f279efa50c5 -> 422e38bb2ce8aa83
+Wchair src/blood.sq          358efb896bb6441f -> 2c384a4d77aa961d
+Wchair src/gaol.sq           433a6eead326cc4c -> 4119dbb972daaa53
+Wchair game.wasm             48562b0d8205fb37 -> fa8639b405b1d8cf
+Gdev src/actors/kite_line.sq 0d81391074ec3123 -> 25b5eaf7453bcaad
+Gdev src/world/trails.sq     699e2fa57934bab0 -> c5a1712c67c656d0
+Gdev game.wasm               1e28d5671bc097de -> 7e16686288548d8b
+```

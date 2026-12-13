@@ -907,6 +907,12 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
             }
             return;
         }
+        "../tests/perf/radial.sq" if entry == "mask" => {
+            // Each radius-one circle covers its centre and eight neighbours.
+            // Only the centre and the four axial neighbours are fully opaque.
+            eq(vec![193. * 193., 9. * s, 5. * s]);
+            return;
+        }
         "../tests/perf/radial.sq" => {
             assert_eq!(v.len(), 193);
             for (x, value) in v.iter().enumerate() {

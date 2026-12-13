@@ -6,8 +6,12 @@ import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
-const [bundle, packets] = process.argv.slice(2)
-assert(packets, 'usage: node tools/profile-frames.mjs EXPORTED_GAME PEN_PACKETS')
+const [bundle, packets, option, pairs, prefix = '30', ...extra] = process.argv.slice(2)
+const restores = Number(pairs ?? 0)
+const frames = Number(prefix)
+assert(packets && !extra.length && (option === undefined || (option === '--restore' &&
+  Number.isSafeInteger(restores) && restores > 0 && Number.isSafeInteger(frames) && frames >= 0)),
+  'usage: node tools/profile-frames.mjs EXPORTED_GAME PEN_PACKETS [--restore PAIRS [FRAMES]]')
 const wasm = readFileSync(join(bundle, 'game.wasm'))
 const original = new WebAssembly.Module(wasm)
 const imports = WebAssembly.Module.imports(original)
@@ -117,19 +121,26 @@ assert.equal(scene.readUInt32LE(8), 1)
 assert.equal(scene.length, 20 + scene.readUInt32LE(16) * 4)
 const files = readdirSync(join(packets, 'input')).filter(f => f.endsWith('.f32')).sort()
 const warmup = 120
-assert(files.length > warmup)
+if (restores) {
+  assert(frames <= files.length, 'not enough recorded frames')
+  files.length = frames
+} else assert(files.length > warmup)
 const samples = []
+const trace = createHash('sha256')
+let snapshot, initialBytes, firstPairBytes
+let completed = 0
+let op = 0
 let step = 0
 function exchange(_, address) {
   const mem = guest['squid:memory']
   const length = new Uint32Array(mem.buffer, address, 1)[0]
   const reply = new Float32Array(mem.buffer, address + 4, length)
-  assert.equal(reply[0], [4670544, 1, 6][step] ?? 2)
+  assert.equal(reply[0], step === 0 ? 4670544 : op)
   if (step === 0) assert.equal(reply[1], 2)
-  if (step >= 3) {
+  if (op === 2) {
     const output = readFileSync(join(packets, 'output', files[step - 3]))
     assert(output.equals(Buffer.from(mem.buffer, address + 8, (length - 1) * 4)), 'frame ' + (step - 3))
-    if (step - 3 >= warmup) {
+    if (!restores && step - 3 >= warmup) {
       const sample = { 'packet.bytes': output.length }
       for (const name of counters) {
         sample[name + '.calls'] = guest[name + '.calls'].value >>> 0
@@ -137,33 +148,54 @@ function exchange(_, address) {
       }
       samples.push(sample)
     }
+  } else if (op === 3 || op === 4) {
+    // Include each opcode and every payload byte, including the initial save.
+    // The host must own the snapshot before the next guest allocation.
+    const bytes = Buffer.from(mem.buffer, address + 4, length * 4)
+    trace.update(bytes)
+    if (!snapshot) {
+      snapshot = Buffer.from(bytes.subarray(4))
+      initialBytes = mem.buffer.byteLength
+    } else if (op === 3) {
+      completed++
+      if (completed === 1) firstPairBytes = mem.buffer.byteLength
+    }
   }
-  const op = step === 0 ? 1 : step === 1 ? 6 : step - 2 < files.length ? 2 : 0
+  if (step === 0) op = 1
+  else if (step === 1) op = 6
+  else if (step - 2 < files.length) op = 2
+  else if (completed < restores) op = op === 3 ? 4 : 3
+  else op = 0
   const data = op === 6 ? scene.subarray(20) :
-    op === 2 ? readFileSync(join(packets, 'input', files[step - 2])) : Buffer.alloc(0)
+    op === 2 ? readFileSync(join(packets, 'input', files[step - 2])) :
+    op === 4 ? snapshot : Buffer.alloc(0)
   step++
   const ptr = guest['squid:allocate'](data.length + 12)
   new Uint32Array(mem.buffer, ptr, 1)[0] = 2 + data.length / 4
   new Float32Array(mem.buffer, ptr + 4, 2).set([op ? 1 : 0, op])
   new Uint8Array(mem.buffer, ptr + 12, data.length).set(data)
-  for (const name of counters) {
+  if (!restores) for (const name of counters) {
     guest[name + '.calls'].value = 0
     guest[name + '.bytes'].value = 0
   }
   return ptr
 }
 
-const guest = new WebAssembly.Instance(instrument(), {
+const guest = new WebAssembly.Instance(restores ? original : instrument(), {
   'squid:host/1': { call_array_f32_array_f32: exchange },
   'squid:par': { dispatch: ptr => guest['squid:par_run'](ptr) },
 }).exports
 guest.main(null)
-assert.equal(samples.length, files.length - warmup)
+assert.equal(completed, restores)
+if (!restores) assert.equal(samples.length, files.length - warmup)
 const metrics = {}
-for (const name of Object.keys(samples[0])) {
+for (const name of Object.keys(samples[0] ?? {})) {
   const sorted = samples.map(s => s[name]).sort((a, b) => a - b)
   const percentile = f => sorted[Math.floor((sorted.length - 1) * f)]
   metrics[name] = { median: percentile(0.5), p95: percentile(0.95), max: sorted.at(-1) }
 }
+const result = restores
+  ? { restores, snapshotBytes: snapshot.length, initialBytes, firstPairBytes, traceSha256: trace.digest('hex') }
+  : { warmup, metrics }
 console.log(JSON.stringify({ sha256: createHash('sha256').update(wasm).digest('hex'),
-  frames: files.length, warmup, linearMemoryBytes: guest['squid:memory'].buffer.byteLength, metrics }, null, 2))
+  frames: files.length, linearMemoryBytes: guest['squid:memory'].buffer.byteLength, ...result }, null, 2))

@@ -183,6 +183,19 @@ the loop's `owner_mark`/`stack_mark`). Keep mutable scalar/float/hash world stat
 inside a 1-element `#[WorldScalars]` slot (with no nested arrays) and hold
 persistent entity/scene arrays as pre-allocated fields on `Access`, mutated in place
 via `@storage.truncate`/`@storage.push` rather than replaced with fresh arrays.
+
+An unchanged outer descriptor alone does not guarantee reclamation. Writing
+a whole row with an optional array payload into an older pool can pin the
+iteration's temporaries, even when the option is empty. In Wchair, updating
+plain collision fields individually and copying the full row only for new
+slots or custom geometry allowed repeated restores to reuse memory. Avoid
+writing back an already empty nested array just to clear it. A generic
+`#for field in #fields a` patch using `rows[i].(field) := value.(field)`
+hit `ALIASED_UPDATE` with an owned source and `RESULT_NOT_OWNED` with a
+borrowed one. Concrete field writes compiled. For a polymorphic access
+record, put array slicing and replacement in a helper with a concrete
+owner type if inference confuses `#[F32]` with `&[F32]`.
+
 Similarly, `for` loops only emit per-iteration `runtime.rewind_stack` when every
 loop-carried value is a plain value or a plain-element array/tuple/record (never a
 `nominal` wrapper containing arrays such as `shapes.Geometry`) and no
