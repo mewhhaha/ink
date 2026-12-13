@@ -1,7 +1,7 @@
 //! Version 2: request[0] acknowledges renderer publication only. Simulation
 //! mutations already happened and are never rolled back or silently repeated.
 //!
-//! Key items: [`append`], [`valid_state`], [`run`].
+//! Key items: [`valid_state`], [`run`].
 
 import * as lanes from "../lanes"
 
@@ -15,24 +15,11 @@ pub const restore: U32 = 4
 pub const scene: U32 = 5
 pub const load_scene: U32 = 6
 
-pub func append values -> (destination: own #[F32]): #[F32] =>
-  let count: U32 = values.length
-  destination := self.reserve count
-  for i in 0..count:
-    destination := self.push (values.at i)
-  return destination
+pub func valid_state (values: #[F32]) =>
+  values.length <= lanes.max_integer and lanes.finite_span (&values[..]) 0 values.length
 
-pub func valid_state values =>
-  if values.length > lanes.max_integer:
-    return false
-  for value in values:
-    if not (is_finite value):
-      return false
-  return true
-
-// Caller owns both named packet buffers for the entire invocation. Foreign
-// returns a copied temporary which is consumed within the iteration; only the
-// buffers and scalar initialized flag survive the backedge, never a new owner.
+// The host returns a fresh request. Borrow its payload only during execute.
+// Copy any data retained in access. Reuse the reply buffer across requests.
 // execute access operation payload outgoing writes response lanes AFTER the
 // echoed operation. acknowledge access published repairs presentation caches.
 pub func run (execute: own a -> U32 -> &[F32] -> own #[F32] -> (a, #[F32]))
@@ -40,28 +27,22 @@ pub func run (execute: own a -> U32 -> &[F32] -> own #[F32] -> (a, #[F32]))
   -> (access: own a)
   -> (schema: U32)
   -> (scenes: Bool)
-  -> (incoming: own #[F32])
-  -> (outgoing: own #[F32])
   -> (host: #[F32] -> #[F32] ! { Foreign }): a ! { Foreign } =>
-    incoming := self.truncate 0
-    outgoing := self.truncate 0
-    outgoing := append #[magic, version, U32.to_f32 schema, lanes.bit scenes] self
+    let outgoing: #[F32] = #[magic, version, U32.to_f32 schema, lanes.bit scenes]
     let initialized = false
     for ever:
-      use following <- host outgoing
-      lanes.require (following.length >= 2)
-      let published = lanes.flag following[0]
+      use request <- host outgoing
+      lanes.require (request.length >= 2)
+      let published = lanes.flag request[0]
       access := acknowledge access published
-      incoming := self.truncate 0
-      incoming := append following self
-      let operation = lanes.integer incoming[1] 6
+      let operation = lanes.integer request[1] 6
       if operation == stop:
         return access
       lanes.require (initialized or operation == create or operation == restore)
       lanes.require (scenes or (operation != scene and operation != load_scene))
       outgoing := self.truncate 0
       outgoing := self.push (U32.to_f32 operation)
-      let (next_access, next_outgoing) = execute access operation (&incoming[2..incoming.length]) outgoing
+      let (next_access, next_outgoing) = execute access operation (&request[2..request.length]) outgoing
       access := next_access
       outgoing := next_outgoing
       if operation == create or operation == restore:

@@ -1745,3 +1745,84 @@ Gdev game/presentation.sq     b2534089dafb09c6 -> 3f29bd4c46fa6a6f
 Gdev game.wasm                22bf1a9f709af8ee -> a42bde071e04c7b0
 Wchair game.wasm              706be03ea711dc1c -> 097f76ad87521a86
 ```
+
+## Pen requests and pose decoding
+
+Run `pen tool ink -- bench "Pen session" "persistence pose lanes" "persistence round trips" persist-words-bridge_roundtrip persist-words-codec_bridge`.
+The command fixture sums a restore payload. The checkpoint fixture retains
+the payload, checks the restore report, declines publication, requests a
+snapshot and compares every lane. The pose fixture includes packet creation
+and reads interleaved positions and unit quaternions at nonzero offsets.
+
+The reference uses Ink `3b32785` with the same workloads and the previous
+session arguments. In the first five runs on CPU 4, replacing scalar pushes
+with bulk copies alone reduced the 4,096-lane checkpoint median from 41.75
+to 31.98 µs. Borrowing the request and giving the session its own reply
+buffer took 31.77 µs. Checking four exponent fields per load accounted for
+most of the remaining gain. A single-lane component uses a scalar check and
+push. Passing an extra view to validate every wide component slowed the word
+bridge by 2.1% in a paired comparison, so the writer kept its array check.
+
+A temporary native runner loaded both Wasm versions on CPU 4 with one Squid
+thread. It alternated order for 20 warmup pairs and 200 measured pairs per
+size, checking the numerical reference and exact equality. The table gives
+median process CPU time per call and the median percentage change within
+each pair. Load varied across runs. All six workloads had zero replay growth
+and unchanged committed guest memory in the ordinary benchmark.
+
+| Workload | Before (µs) | After (µs) | Paired CPU change | Witness |
+|---|---:|---:|---:|---|
+| 4,096 command lanes | 72.97 | 34.94 | −52.2% | `[4,8386560,1]` |
+| 4,096 checkpoint lanes | 81.39 | 32.79 | −59.8% | `[4096,0,4095]` |
+| 1,024 poses | 177.90 | 87.86 | −50.5% | `[524800,2048]` |
+| 1,024 persisted entities | 298.44 | 282.90 | −4.1% | `[1024,1024,523776,5140]` |
+| 1,024 word bridge entities | 1386.44 | 1383.45 | −0.1% | `[1,1024,9,7,534016,0,4294967295]` |
+| 1,024 standalone bridge codecs | 168.76 | 156.44 | +1.6% | `[523776,67584]` |
+
+All 200 pairs improved in each of the first three cases. The bridge
+round trip improved in 105 pairs and the standalone codec in 65. The
+standalone codec bypasses the changed persistence writer.
+
+The local Wchair and Gdev exports produced identical inputs, replies and
+final snapshots over 762 Wchair, 392 Gdev gameplay and 344 Gdev editor
+frames. Wchair now writes saves directly to the session reply and reads
+frame input from the request view. Median temporary array calls per frame
+fell from 146 to 145 and bytes from 20,760 to 20,740. Gdev's editor used
+4,096 KiB of linear memory instead of 4,160 KiB. Median process CPU times
+for complete Pen replays including startup and file writes were 441 → 437 ms
+for Wchair (six alternating pairs), 182 → 181 ms for Gdev gameplay and
+140 → 136 ms for the editor (eight pairs each). The ranges overlap.
+
+A separate Node replay loaded the scene, ran 30 input frames and restored
+the same snapshot 128 times, requesting a fresh snapshot after each restore.
+All reports and snapshots matched. After three warmups and nine alternating
+runs the median CPU time per pair was 269 → 231 µs in Wchair and
+1,536 → 1,497 µs in Gdev. Both ranges overlap. Final linear memory changed
+from 16,256 to 14,720 KiB in Wchair and 39,040 to 39,104 KiB in Gdev.
+Repeated restores still grow memory. Snapshot-only replays stayed flat.
+
+Measured SHA-256 prefixes follow. The paired persistence fixture omits the
+new test for `finite_span` on both sides. The final Wasm hashes match the
+ordinary benchmark. Game hashes refer to the local working trees.
+
+```text
+compiler                      c715f3543aecbb6e
+nativeRunner (paired)         7af2e907f399002b
+nativeRunner (ordinary)       d002f596b49e0b63
+lib/pen/program.sq            09a85711fa24e6dc -> b6df616cfd19366f
+lib/pen/host.sq               9da2a84c05d1f544 -> 6984baec68a67a37
+lib/pen/simulation.sq         2d58cecaac546d00 -> 847ddc8c8d566756
+lib/lanes.sq                  51c19cc2d56edb5c -> 9c4e5b1efba37273
+lib/codec.sq                  afa6bd78987a3ff4 -> a0cb24064aaf400a
+lib/persist.sq                2edb0635198a33a7 -> 6bd19ec9f6afb0bf
+tests/perf/adapters.sq        fe220ced8da9a455 -> 963735e16bd6b8ba
+tests/persist.sq (paired)     0ab1778aeeb6e89d
+adapters.wasm                 5d8823b46cecd72e -> 146d077e19355223
+persist.wasm                  c62a51d70e8723e1 -> 4656db69191697a8
+word-persist.wasm             d0b80411351e1662 -> 97285ba96b3bb5f4
+Wchair src/game.sq            f001af7dfccac98d -> 2877d94c4465ce65
+Wchair game.wasm              097f76ad87521a86 -> 48562b0d8205fb37
+Gdev game.wasm                64fbe7dbbf5e4e45 -> 3d27106f96139dad
+Wchair restore trace          91a5f4eba8221712
+Gdev restore trace            fd6e40aaa8d4a84a
+```

@@ -155,6 +155,21 @@ func decode_scene (access: own Columns) -> saved =>
   return access
 
 @[test.suite]
+test "finite spans isolate adjacent sections and reject malformed lanes":
+  let inf = F32.from_bits 0x7F800000
+  let nan = F32.from_bits 0xFFC00001
+  let packet = #[inf, -0.0, F32.from_bits 1, F32.from_bits 0x7F7FFFFF, -2.0, 3.0, nan, -inf]
+  let values = &packet[..]
+  use test.holds "unaligned section" (lanes.finite_span values 1 5)
+  use test.holds "infinity in first group" (not (lanes.finite_span values 0 5))
+  use test.holds "NaN in last group" (not (lanes.finite_span values 3 4))
+  use test.holds "NaN in tail" (not (lanes.finite_span values 1 6))
+  use test.holds "negative infinity" (not (lanes.finite_span values 7 1))
+  use test.holds "empty final section" (lanes.finite_span values 8 0)
+  use test.holds "missing tail" (not (lanes.finite_span values 8 1))
+  return test.holds "overflow" (not (lanes.finite_span values 1 0xFFFFFFFF))
+
+@[test.suite]
 test "full state preserves snapshot and all seed bits":
   let (values, report) = with_columns (func (source: own Columns) =>
     source := fixture source
@@ -222,7 +237,7 @@ io split (values: #[F32]): U32 =>
   return sections.length
 
 io whole (values: #[F32]): U32 => lanes.whole values 0
-io bounds (start: U32): #[F32] => lanes.within #[1.0, 2.0] start 2
+io bounds (start: U32): #[F32] => lanes.record #[1.0, 2.0] start 2
 
 io migrated (): #[F32] => with_columns (func (access: own Columns) =>
   let (report, access) = decode_state access #[
@@ -254,6 +269,19 @@ io migrated (): #[F32] => with_columns (func (access: own Columns) =>
     @panic "migrated previous position missing"
   let $Seed kept = access.seed[0]
   return array.concat #[x, before, U32.to_f32 kept] report)
+
+io pose_lanes (count: U32) =>
+  let packet: #[F32] = Array.with_capacity (count * 7)
+  for i in 0..count:
+    packet := self.extend #[U32.to_f32 i, -1.0, 2.0, 0.5, -0.5, 0.5, 0.5]
+  let positions = 0.0
+  let rotations = 0.0
+  for i in 0..count:
+    let p = lanes.vec3 packet (i * 7)
+    let q = lanes.quaternion packet (i * 7 + 3)
+    positions := self + (p.x + p.y + p.z)
+    rotations := self + (q.x - q.y + q.z + q.w)
+  return #[positions, rotations]
 
 io roundtrip (count: U32): #[U32] => with_columns (func (source: own Columns) =>
   let (ids, alive, alive_meta) = ecs.spawn_many source.alive source.alive_meta count

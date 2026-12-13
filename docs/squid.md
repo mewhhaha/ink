@@ -766,7 +766,13 @@ since the checkpoint, within the saved column/alive extent. This does not revive
 entities or change their epoch. Counts, sorted/unique IDs, widths, decoder
 bounds and exact packet consumption remain checked.
 
-Lanes supplies exact/finite guards and codecs. `codec.pack` splits U32 into
+Use `lanes.finite_span values start count` on an F32 view. It returns false
+for missing lanes, infinities and NaNs. An empty span at the end is valid.
+`lanes.vec3` and `lanes.quaternion` read components at an offset without a
+temporary array. The quaternion also checks the squared norm. Use
+`lanes.record values start count` when a decoder needs its own array.
+
+`codec.pack` splits U32 into
 exact F32 halves with strict capacity/padding. Preserve signed-zero/word-level
 witnesses. Models use flat spans with separate payload sections. Change
 inputs/templates and regenerate, never hand-edit derived source or bypass custom
@@ -1884,6 +1890,15 @@ Pen host encodes inside these lifetimes. Session protocol 2 retains explicit
 checkpoint/restore and presentation acknowledgment. Semantic observations carry
 caller-selected schema/identities/decisions in extensions without mutating
 simulation. Generated wire bindings come from the sibling generator.
+
+For a custom session, call
+`program.run execute acknowledge access schema scenes host` from
+`ink/pen/program`. The session reuses its own outgoing array. The host
+returns a fresh request and `execute` receives a view of the payload
+after the acknowledgement and operation. Copy anything that must survive
+the callback. The reply starts with the operation. Append to it with
+`push`, `extend` or `extend_view` and return the updated access and reply.
+A failed publication leaves simulation changes in place.
 
 ## Surface lobes
 

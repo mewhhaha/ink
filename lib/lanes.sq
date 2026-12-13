@@ -50,12 +50,26 @@ pub func splice (start: U32) -> (end: U32) -> (added: &[F32]) -> (values: #[F32]
 pub func insert (index: U32) => func (added: #[F32]) => func (values: #[F32]) =>
   return splice index index (&added[..]) values
 
+// A missing span, infinities and all NaN payloads are invalid. Test four
+// IEEE 754 exponent fields per load, staying inside the requested span.
+pub func finite_span (values: &[F32]) -> (start: U32) -> (count: U32): Bool =>
+  if not (values.has_slice start count):
+    return false
+  let exponent = (0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000)
+  for group in 0..count / 4:
+    let bits = @simd.f32x4.bits (@simd.load values (start + group * 4))
+    if @simd.u32x4.any_true (@simd.u32x4.eq (@simd.u32x4.bit_and bits exponent) exponent):
+      return false
+  for i in count / 4 * 4..count:
+    if not (is_finite values[start + i]):
+      return false
+  return true
+
 // Validate numeric lanes before restoring saved values.
 pub func finite (values: #[F32]) =>
-  for value in values:
-    if not (is_finite value):
-      return @panic "invalid Ink numeric lanes"
-  return ()
+  if values.length == 1:
+    return require (is_finite values[0])
+  return require (finite_span (&values[..]) 0 values.length)
 
 // A lane holding a whole number up to `maximum`. Monomorphic on purpose:
 // every codec's decoder is inferred again wherever the application is used
@@ -107,11 +121,6 @@ pub func product (count: U32) => func (width: U32) =>
   use require (count <= max_integer / width)
   return count * width
 
-// The `count` lanes from `start`, checked to lie within `values`.
-pub func within (values: #[F32]) => func start => func count =>
-  use bounds values start count
-  return record values start count
-
 // Reads a list `listed` wrote at `start`: its count (at most `most`), then
 // each item by `read`, which takes the lanes and where the item starts and
 // returns it and where the next one starts. Returns the items and where the
@@ -153,13 +162,12 @@ pub func record (values: #[F32]) => func start => func count =>
     copied[index] := values[start + index]
   return copied
 
-pub func vec3 values => func start =>
-  let values = within values start 3
-  use finite values
+pub func vec3 (values: #[F32]) => func (start: U32) =>
+  use require (finite_span (&values[..]) start 3)
   return $Vec3 {
-    x: values[0],
-    y: values[1],
-    z: values[2],
+    x: values[start],
+    y: values[start + 1],
+    z: values[start + 2],
   }
 
 pub func positive_vec3 values => func start =>
@@ -169,14 +177,13 @@ pub func positive_vec3 values => func start =>
   use require (vector.z > 0.0)
   return vector
 
-pub func quaternion values => func start =>
-  let values = within values start 4
-  use finite values
+pub func quaternion (values: #[F32]) => func (start: U32) =>
+  use require (finite_span (&values[..]) start 4)
   let rotation = $math.Quat {
-    x: values[0],
-    y: values[1],
-    z: values[2],
-    w: values[3],
+    x: values[start],
+    y: values[start + 1],
+    z: values[start + 2],
+    w: values[start + 3],
   }
   let norm = rotation.dot rotation
   use require (norm > 0.99)

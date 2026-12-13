@@ -1189,6 +1189,7 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                 "frame_packet" => eq(vec![(230 + HEADER_GROWTH) as f64 + s * 24., s, sum]),
                 "decoded_events" | "service_requests" => eq(vec![s, s * 65. + sum]),
                 "commands" => eq(vec![4., sum, 1.]),
+                "checkpoint" => eq(vec![s, 0., s - 1.]),
                 "platform_codec" => eq(vec![
                     s + 14.,
                     s,
@@ -1398,6 +1399,10 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         }
         "steps" => {
             eq(vec![s, s]);
+            return;
+        }
+        "pose_lanes" => {
+            eq(vec![sum + s, 2. * s]);
             return;
         }
         "roundtrip" | "bridge_roundtrip" => {
