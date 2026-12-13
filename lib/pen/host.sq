@@ -2,7 +2,6 @@
 
 import * as audio from "../sound"
 import * as color from "../color"
-import * as array from "../arrays"
 import * as app from "../app"
 import * as graphics from "../graphics"
 import * as lanes from "../lanes"
@@ -309,19 +308,18 @@ pub func wire_service state -> (request: services.Request) => {
   value_count: request.values.count, values: services.values state request.values,
 }
 
-// Explicit source lanes: canonical requests ALWAYS read `services.payload` (even for
-// legacy Save-26 high IDs like 0x800000); kernel requests ALWAYS read `kernel_payload`.
-pub type OutgoingService is data =
-  | $Canonical services.Request
-  | $Kernel services.Request
-
 pub func kernel_span_values (payload: &[F32]) -> (span: services.Span) =>
   lanes.require (span.start <= payload.length and span.count <= payload.length - span.start)
   return &payload[span.start..span.start + span.count]
 
-pub func wire_outgoing_service context -> (tagged: OutgoingService) => case tagged of
-  $Canonical request => wire_service context.services request
-  $Kernel request => {
+// Canonical requests precede kernel requests. The boundary selects the
+// payload pool even when a canonical request has a high id (Save-26).
+pub func wire_outgoing_service context -> (index: U32) =>
+  let requested: &[services.Request] = context.requested
+  if index < requested.length:
+    return wire_service context.services requested[index]
+  let request: services.Request = context.kernel_requested.at (index - requested.length)
+  return {
     request: request.id, service: request.service, operation: request.operation,
     a: request.a, b: request.b, c: request.c, d: request.d,
     value_count: request.values.count, values: kernel_span_values context.kernel_payload request.values,
@@ -329,8 +327,7 @@ pub func wire_outgoing_service context -> (tagged: OutgoingService) => case tagg
 
 pub func clipped (values: &[U32]) -> (room: U32) => &values[0..min values.length room]
 
-// Per-node text scratch is reused only after the preceding projected row has
-// been written. Source UI rows/text stay borrowed through the whole encode.
+// Keep the clipped label views borrowed until the writer appends this row.
 pub func wire_node context -> index =>
   let node: tree.StoredNode = context.nodes.at index
   let labels: &[U32] = context.ui_labels
@@ -341,48 +338,28 @@ pub func wire_node context -> index =>
   let description = clipped (tree.text labels node.description) (protocol.max_ui_text - name.length)
   let value_text = clipped (tree.text labels node.value_text) (protocol.max_ui_text - name.length - description.length)
   let total_text = name.length + description.length + value_text.length
-  let text = array.fill total_text 0.0
-  let offset: U32 = 0
-  for i in 0..name.length:
-    text[offset + i] := U32.to_f32 name[i]
-  offset := self + name.length
-  for i in 0..description.length:
-    text[offset + i] := U32.to_f32 description[i]
-  offset := self + description.length
-  for i in 0..value_text.length:
-    text[offset + i] := U32.to_f32 value_text[i]
   return {
     id: min node.id protocol.max_ui_id, parent, role: node.role,
     x: node.x, y: node.y, width: node.width, height: node.height,
     focusable: node.focusable, focused: node.focused, disabled: node.disabled, hidden: node.hidden, modal: node.modal,
     checked: node.checked, expanded: node.expanded, selected: node.selected, live: node.live,
     value: node.value, minimum: node.minimum, maximum: node.maximum, step: node.step,
-    actions: node.actions, text_length: text.length, name_length: name.length, description_length: description.length,
-    text,
+    actions: node.actions, text_length: total_text, name_length: name.length, description_length: description.length,
+    text: { name, description, value_text },
   }
 
-// Flat pre-packed UI text avoids allocating a per-node #[F32] on every frame.
-pub func wire_node_packed context -> index =>
-  let node: tree.StoredNode = context.nodes.at index
-  let parent = if node.parent != 0 and (context.parents.at index) < index
-    then (context.parents.at index) + 1
-    else 0
-  let span_base = index * 4
-  let start = context.ui_text_spans.at span_base
-  let name_length = context.ui_text_spans.at (span_base + 1)
-  let description_length = context.ui_text_spans.at (span_base + 2)
-  let total_text = context.ui_text_spans.at (span_base + 3)
-  let ui_text: &[F32] = context.ui_text
-  let text = &ui_text[start..start + total_text]
-  return {
-    id: min node.id protocol.max_ui_id, parent, role: node.role,
-    x: node.x, y: node.y, width: node.width, height: node.height,
-    focusable: node.focusable, focused: node.focused, disabled: node.disabled, hidden: node.hidden, modal: node.modal,
-    checked: node.checked, expanded: node.expanded, selected: node.selected, live: node.live,
-    value: node.value, minimum: node.minimum, maximum: node.maximum, step: node.step,
-    actions: node.actions, text_length: total_text, name_length, description_length,
-    text,
-  }
+@[inline]
+pub func append_ui_text text -> (encoded: own #[F32]): #[F32] =>
+  let name: &[U32] = text.name
+  let description: &[U32] = text.description
+  let value_text: &[U32] = text.value_text
+  for i in 0..name.length:
+    encoded := self.push (U32.to_f32 name[i])
+  for i in 0..description.length:
+    encoded := self.push (U32.to_f32 description[i])
+  for i in 0..value_text.length:
+    encoded := self.push (U32.to_f32 value_text[i])
+  return encoded
 
 // Exposure and the grade as the host's present pass reads them.
 pub func wire_exposure (e: render.Exposure) => $wire.Exposure {
@@ -500,7 +477,8 @@ pub func instance_metadata (value: render.Instance) =>
 pub func instance_transform (value: render.Instance) => draw_transform value.draw
 pub func instance_parameters (value: render.Instance) => draw_parameters value.draw
 
-pub func measure_node _context -> (node: tree.StoredNode) =>
+pub func measure_node context -> (index: U32) =>
+  let node: tree.StoredNode = context.nodes.at index
   let name_len = min node.name.count protocol.max_ui_text
   let desc_len = min node.description.count (protocol.max_ui_text - name_len)
   let val_len = min node.value_text.count (protocol.max_ui_text - name_len - desc_len)
@@ -615,7 +593,8 @@ pub const projections = {
   sound: func context -> value => wire_sound context.view value,
   inset: func context -> value => wire_inset context value,
   field: func context -> value => field_patch context value,
-  ui: wire_node_packed,
+  ui: func context -> index => wire_node context.ui index,
+  append_ui_text,
   service: wire_outgoing_service,
   buse: func context -> index => wire_bus context.volumes index (context.buses.at index),
   voice: func context -> value => wire_voice context.view value,
@@ -655,7 +634,7 @@ pub const measure_projections = {
   solid: func context -> value => wire_solid context value,
   field: func context -> value => field_patch context value,
   ui: measure_node,
-  service: wire_outgoing_service,
+  service: func context -> index => wire_service context.services (context.requested.at index),
 }
 
 // Shared render-packet sizing including the 1-float Session-2 response op lane
@@ -703,9 +682,6 @@ pub func measure_frame_floats (sound: audio.Audio)
     let empty_instances: #[render.Instance] = #[]
     let empty_removed: #[U32] = #[]
     let empty_floats = &frame.field_values[0..0]
-    let combined: #[OutgoingService] = #[]
-    for i in 0..requested.length:
-      combined := self.push ($Canonical requested[i])
     let probe_values = probe_values_of frame empty_floats
     let empty_reflection_probes: #[render.ReflectionProbe] = #[]
     let reflection_probes = reflection_probes_of frame (&empty_reflection_probes[0..0])
@@ -717,7 +693,7 @@ pub func measure_frame_floats (sound: audio.Audio)
       state: empty_floats, draws: frame.draws, solids: frame.solids, decals: frame.decals,
       sounds: sound.sounds, sprites: frame.sprites, insets: frame.insets,
       preferences: &stored_preferences[0..stored_preferences.length], fields: frame.fields,
-      ui: visible_nodes, services: &combined[0..combined.length],
+      ui: visible_nodes, services: requested,
       buses: sound.buses, voices: sound.voices, poses: frame.poses, emitters: frame.emitters,
       lights: frame.lights, cascades: &shadow.cascades[0..shadow.cascades.length],
       probes: { length: probe_values.length / protocol.probe_floats }, reflection_probes, fog_volumes, listener: sound.listener, panners: sound.panners,
@@ -730,7 +706,7 @@ pub func measure_frame_floats (sound: audio.Audio)
     }
     let context = {
       view: frame.view, volumes: kept.volumes, services: service_state,
-      kernel_payload: empty_floats, probe_values,
+      requested, nodes: visible_nodes,
       vectors: frame.vectors, faces: frame.faces, inset_draws: frame.inset_draws, field_values: frame.field_values
     }
     return 1 + protocol_render.measure_render_floats collections measure_projections context + extensions_floats frame
@@ -766,10 +742,8 @@ pub func append_frame (schema: U32)
   -> (requested: &[services.Request])
   -> (service_state: services.Services)
   -> (destination: own #[F32]): #[F32] =>
-    let empty_kernel_reqs: #[services.Request] = #[]
-    let empty_kernel_payload: #[F32] = #[]
     return append_frame_with_kernels schema requests sound kept nodes ui_labels frame requested service_state
-      (&empty_kernel_reqs[0..0]) (&empty_kernel_payload[0..0]) destination
+      (&requested[0..0]) (&frame.field_values[0..0]) destination
 
 pub func append_frame_with_kernels (schema: U32)
   -> (requests: #[U32])
@@ -818,38 +792,10 @@ pub func append_frame_with_streams (schema: U32)
     let ui_count = min nodes.length protocol.max_ui_nodes
     let visible_nodes = &nodes[0..ui_count]
     let parents = tree.parents_of visible_nodes
-    // Labels normally occur once. Shared spans can still grow the buffer.
-    let ui_text: #[F32] = Array.with_capacity (min ui_labels.length (ui_count * protocol.max_ui_text))
-    let ui_text_spans = Array.create (ui_count * 4) 0
-    for idx in 0..ui_count:
-      let node = visible_nodes[idx]
-      let name = clipped (tree.text ui_labels node.name) protocol.max_ui_text
-      let description = clipped (tree.text ui_labels node.description) (protocol.max_ui_text - name.length)
-      let value_text = clipped (tree.text ui_labels node.value_text) (protocol.max_ui_text - name.length - description.length)
-      let start = ui_text.length
-      for i in 0..name.length:
-        ui_text := self.push (U32.to_f32 name[i])
-      for i in 0..description.length:
-        ui_text := self.push (U32.to_f32 description[i])
-      for i in 0..value_text.length:
-        ui_text := self.push (U32.to_f32 value_text[i])
-      let sb = idx * 4
-      ui_text_spans[sb] := start
-      ui_text_spans[sb + 1] := name.length
-      ui_text_spans[sb + 2] := description.length
-      ui_text_spans[sb + 3] := name.length + description.length + value_text.length
     let empty_instances: #[render.Instance] = #[]
-    let combined: #[OutgoingService] = #[]
-    for i in 0..requested.length:
-      combined := self.push ($Canonical requested[i])
-    for i in 0..kernel_requested.length:
-      combined := self.push ($Kernel kernel_requested[i])
     let empty_floats = &frame.field_values[0..0]
     let probe_values = probe_values_of frame empty_floats
     let probe_count = probe_values.length / protocol.probe_floats
-    // Each projection needs just its ordinal. Share one index array and
-    // read buses directly from the frame, including their original order.
-    let indices = array.generate (max probe_count (max ui_count sound.buses.length)) identity
     let empty_reflection_probes: #[render.ReflectionProbe] = #[]
     let reflection_probes = reflection_probes_of frame (&empty_reflection_probes[0..0])
     let empty_fog_volumes: #[render.FogVolume] = #[]
@@ -860,10 +806,10 @@ pub func append_frame_with_streams (schema: U32)
       state: empty_floats, draws: frame.draws, solids: frame.solids, decals: frame.decals,
       sounds: sound.sounds, sprites: frame.sprites, insets: frame.insets,
       preferences: &stored_preferences[0..stored_preferences.length], fields: frame.fields,
-      ui: &indices[0..ui_count], services: &combined[0..combined.length],
-      buses: &indices[0..sound.buses.length], voices: sound.voices, poses: frame.poses, emitters: frame.emitters,
+      ui: visible_nodes, services: { length: requested.length + kernel_requested.length },
+      buses: sound.buses, voices: sound.voices, poses: frame.poses, emitters: frame.emitters,
       lights: frame.lights, cascades: &shadow.cascades[0..shadow.cascades.length],
-      probes: &indices[0..probe_count], reflection_probes, fog_volumes, listener: sound.listener, panners: sound.panners,
+      probes: { length: probe_count }, reflection_probes, fog_volumes, listener: sound.listener, panners: sound.panners,
       instances: retained.updates, instance_removals: retained.removed,
       bone_matrices: &empty_bones[..], morph_weights: frame.morph_weights, motions: frame.motions, ribbons: frame.ribbons,
       haptics: frame.haptics, reverb_zones: sound.reverb_zones, synths: sound.synths,
@@ -876,10 +822,9 @@ pub func append_frame_with_streams (schema: U32)
     let context = {
       defer_vectors: bulk, buses: sound.buses,
       view: frame.view, volumes: kept.volumes, services: service_state,
-      kernel_payload, probe_values,
+      requested, kernel_requested, kernel_payload, probe_values,
       vectors: frame.vectors, faces: frame.faces, inset_draws: frame.inset_draws, field_values: frame.field_values,
-      nodes: visible_nodes, parents: &parents[0..parents.length],
-      ui_text: &ui_text[0..ui_text.length], ui_text_spans: &ui_text_spans[0..ui_text_spans.length]
+      ui: { nodes: visible_nodes, parents: &parents[..], ui_labels },
     }
     lanes.require (frame.extensions.length <= protocol.max_extensions)
     for extension in frame.extensions:

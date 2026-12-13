@@ -101,6 +101,34 @@ func with_services run =>
 
 func with_frame run => run (own (render.empty_frame ()))
 
+// Replay a menu with a name, description and value on every row.
+// The empty frame puts the first UI header immediately after the packet header.
+io ui_packet (count: U32) => with_services (func state => with_frame (func (own frame) =>
+  let name = #[66, 114, 105, 103, 104, 116, 110, 101, 115, 115]
+  let description = #[68, 105, 115, 112, 108, 97, 121]
+  let value = #[53, 48, 37]
+  let labels: #[U32] = #[]
+  let nodes: #[tree.StoredNode] = Array.with_capacity count
+  for i in 0..count:
+    let row = ui.slider_node (tree.key 1 i) 0 (&name[..]) 0.5 0.0 1.0 0.1 (&value[..]) ui.nowhere
+    let (next_labels, next_nodes) = tree.declare_owned (ui.described (&description[..]) row) labels nodes
+    labels := next_labels
+    nodes := next_nodes
+  let audio_access = sound.empty_access ()
+  let audio = sound.read audio_access
+  let requested: #[services.Request] = #[]
+  let encoded: #[F32] = #[]
+  let requests = persist.requests ()
+  let view = render.finish frame
+  let sum = 0.0
+  for _ in 0..16:
+    encoded := host.encode_frame 3 requests audio kept (&nodes[..]) (&labels[..]) view (&requested[..]) state self
+    let start = protocol.packet_header_floats + protocol.ui_node_floats
+    for i in 0..count:
+      let at = start + i * (protocol.ui_node_floats + 20)
+      sum := self + encoded[at] + encoded[at + 10] + encoded[at + 19]
+  return #[U32.to_f32 encoded.length, encoded[protocol.header_ui_count_lane], encoded[protocol.header_ui_lanes_lane], sum]))
+
 io frame_packet (count: U32) => with_services (func state => with_frame (func (own frame) =>
   for index in 0..count:
     let matrix = math.Mat4.identity
@@ -193,6 +221,28 @@ io platform_codec (count: U32) =>
   for code in restored.os:
     sum := self + code
   return #[encoded.length, restored.os.length, sum, restored.asked.length]
+
+// Include both sizing and writing. Each request carries two clipboard lanes.
+io service_packet (count: U32) => with_services (func (state: own services.Services) =>
+  for i in 0..count:
+    state := pen_services.copy_text state #[65, i + 65]
+  return with_frame (func (own frame) =>
+    let audio_access = sound.empty_access ()
+    let audio = sound.read audio_access
+    let nodes: #[tree.StoredNode] = #[]
+    let encoded: #[F32] = #[]
+    let requests = persist.requests ()
+    let view = render.finish frame
+    let requested = &state.outbox[..]
+    let sum = 0.0
+    for _ in 0..16:
+      let measured = host.measure_frame_floats audio kept (&nodes[..]) view requested state
+      encoded := host.encode_frame 3 requests audio kept (&nodes[..]) (&empty_text[..]) view requested state self
+      if measured != encoded.length + 1:
+        return #[0.0]
+      for i in 0..count:
+        sum := self + encoded[protocol.packet_header_floats + i * (protocol.service_request_floats + 2) + protocol.service_request_floats + 1]
+    return #[U32.to_f32 encoded.length, encoded[protocol.header_service_count_lane], encoded[protocol.header_service_lanes_lane], sum]))
 
 io service_requests (count: U32) => with_services (func (state: own services.Services) =>
   for index in 0..count:

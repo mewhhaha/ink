@@ -1995,3 +1995,134 @@ pen-instances.wasm           4fd4802743d7e5f8 -> e48f0236c5c16511
 Gdev game.wasm               7e16686288548d8b -> 8af3c254114986b9
 Wchair game.wasm             fa8639b405b1d8cf -> 03a808fd5a12fe8c
 ```
+
+## Indexed packet projections and grouped header stores
+
+Pen `fd95611` passes the ordinal to UI, service, bus and probe projections.
+Ink reads borrowed source pools and writes clipped UI text directly into
+the destination. Canonical services precede kernel services, with each
+side reading its own payload. The writer reserves space for the packet
+and UI headers by extending with a constant zero block, then stores four
+lanes at a time and handles the final scalar lanes. This trades an initial
+zero fill for fewer capacity checks.
+
+```sh
+SQUID_THREADS=1 taskset -c 4 pen tool ink -- bench \
+  "Pen UI text packing" "Pen service packing" "Pen frame packing" \
+  icons-packet-encode crowd-packet-encode
+```
+
+Compare Ink `a5491ea` and the new generator and adapter using the same
+fixtures. A temporary copy of the runner loaded both Wasm modules and
+alternated call order on CPU 4 for 20 warmup pairs and 100 measured
+pairs. Times are median process CPU per fixture call in µs. Changes are
+the median of the individual paired percentages. All witnesses matched.
+The regular runner produced the same new module hashes with zero replay
+growth. The UI workload used 512 → 448 KiB of linear memory.
+
+| Workload | Size | Before µs | After µs | Paired change | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| UI text, 16 encodes | 11 nodes | 73.77 | 66.00 | −10.5% | 99 |
+| UI text, 16 encodes | 21 nodes | 103.95 | 93.87 | −9.6% | 100 |
+| UI text, 16 encodes | 512 nodes | 1536.23 | 1453.93 | −5.3% | 100 |
+| Services, 16 measurements and encodes | 1 request | 46.45 | 39.43 | −15.2% | 100 |
+| Services, 16 measurements and encodes | 16 requests | 70.99 | 55.62 | −21.6% | 100 |
+| Services, 16 measurements and encodes | 256 requests | 1019.14 | 900.04 | −11.6% | 100 |
+| Icons, 16 encodes | 198 draws | 243.38 | 237.23 | −2.7% | 82 |
+| Crowd, 16 encodes | 1,100 joints | 491.40 | 489.61 | −0.7% | 61 |
+| Frame packing | 4,096 draws | 221.34 | 222.36 | +0.2% | 45 |
+
+The smallest change, direct indices alone, saved 3.5–4.2% in the UI
+workload. Iterating over polymorphic text views lost those gains.
+Concrete indexed reads and grouped header stores recovered them. The
+larger change required regenerating all consumers and updating the
+round-trip bridge. Benefits were greatest on small packets and service
+bursts. For large draw blocks the change was within run variation.
+
+### Replay verification
+
+All packet directories matched byte for byte, including all 1,498 frames
+and three final snapshots. Pen also checked 2,000 random input frames
+and 2,000 random render frames against the Rust codec. The allocation
+figures are medians after the first 120 frames with `tools/profile-frames.mjs`.
+Linear memory was unchanged in all three game replays.
+
+| Replay | Frames | Heap requests | Heap bytes | Temporary bytes |
+|---|---:|---:|---:|---:|
+| Gdev gameplay | 392 | 58 → 57 | 15,112 → 14,516 | 10,324 → 10,104 |
+| Gdev editor | 344 | 22 → 21 | 5,212 → 3,932 | 3,464 → 3,024 |
+| Wchair | 762 | 112 → 112 | 19,700 → 19,700 | 20,432 → 20,412 |
+
+Whole-process CPU time included Pen startup and packet writes. After
+warming the module cache, 16 alternating pairs on CPUs 2–5 gave median
+times of 142.88 → 141.83 ms for Gdev, 98.58 → 100.80 ms for the editor
+and 360.18 → 381.31 ms for Wchair. The median paired changes were +2.3%,
+0.0% and +0.5%. Wchair was slower in 10 of 12 additional pairs on CPU 4
+(median paired change +2.4%). The process measurements show no reliable
+end-to-end improvement.
+
+To separate guest execution from process and file costs, a temporary
+runner loaded both Wasm modules into Pen's `Program` on CPU 4. It created
+each game, loaded the same scene and replayed the recorded inputs in
+eight-frame blocks, alternating which build went first across blocks
+and repetitions. It measured process CPU around frame requests and
+acceptance, excluding the first 120 frames and checking every reply
+against the original output outside the timer. Each row covers 12
+replays. Times are medians for the timed portion of one replay.
+
+| Wasmtime engine | Replay | Before ms | After ms | Median paired change | Faster pairs |
+|---|---|---:|---:|---:|---:|
+| Development | Gdev | 52.43 | 52.09 | −1.0% | 11 |
+| Development | Editor | 30.65 | 30.61 | −0.8% | 9 |
+| Development | Wchair | 246.06 | 242.40 | −1.6% | 11 |
+| Standard | Gdev | 47.10 | 46.31 | −1.7% | 11 |
+| Standard | Editor | 25.19 | 24.66 | −2.1% | 12 |
+| Standard | Wchair | 241.70 | 240.65 | +0.1% | 6 |
+
+Compare builds within each row. The development engine uses the
+incremental compiler and epoch checks. The standard engine uses the
+same inlining defaults as `pen packets`. Wchair's faster build reversed
+with block order on the standard engine, so its frame cost is unresolved.
+Gdev saved about one millisecond or less over each timed replay.
+
+### Witnesses and build identifiers
+
+UI witnesses cover packet length, node count, UI lanes and a checksum
+over name, description and value boundaries. Services check measured
+length against the encoded result and sum the second clipboard lane.
+The separate mixed-request fixture checks both canonical payloads and
+the kernel binding hash, including a canonical id of 8,388,608.
+
+```text
+UI text     [800, 11, 484, 30096] [1240, 21, 924, 57456] [22844, 512, 22528, 1400832]
+Services    [326, 1, 10, 1040] [476, 16, 160, 18560] [2876, 256, 2560, 788480]
+Icons       [6138, 198, 4, 0, 1, 296]
+Crowd       [29026, 266, 1100, 16, 59, 1099.5, 6008]
+Frame       [98620, 4096, 8386560]
+
+SHA-256 prefixes
+compiler                     f272194b92301f08
+Pen CLI                      8907e582e42ed62d
+Squid plugin                 3e7dc1f0bcb861f6
+compiler hello, fixtures      42504ae7594c97a9
+compiler hello, Gdev          b6bdc68e9de2822e
+compiler hello, Wchair        f86df9032d582eed
+nativeRunner                 c97a9d7252499638
+paired runner                02e994accb9fdaf3
+development replay runner    51a43314979bbabf
+standard replay runner       a1cbd2bca5392d50
+Pen program.rs               58355b190a1b548f
+Pen generator source set     30bb637e74045a7b
+protocol_render.sq           68a48ff9e9e38b04 -> 329a3f3fb51ebcf6
+lib/pen/host.sq              4ea0994c7994112d -> 2eb6c712e9ab9779
+tests/perf/adapters.sq       8fdc78ba6baf97bd
+tests/pen-instances.sq       54c585867d185de8
+adapters.wasm                032ac216d2563fb4 -> 13b2ca2d5caf2022
+pen-instances.wasm           e48f0236c5c16511 -> 97e77a04c0e0d002
+Gdev game.wasm               8af3c254114986b9 -> 04ccbc1d139310f0
+Wchair game.wasm             03a808fd5a12fe8c -> 4bf3d562e4d427c8
+```
+
+These hashes identify the local builds, including the ongoing Squid
+syntax migration and game edits. The staged Pen source was also built
+separately and passed freshness checks for all three examples.

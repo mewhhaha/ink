@@ -257,6 +257,12 @@ metadata in a separate span per palette eliminated both. Check the generated
 Wasm and the replay probe's `runtime.stack.bytes` counter when changing
 these loops.
 
+Passing `wire_node` directly in the Pen projection record specialized its
+context to the entire frame. Calls from UI tests using only nodes, parents
+and labels then failed with `type_mismatch`. The projection now passes
+`context.ui` through a small wrapper, so both calls use the same record.
+The three clipped text views remain valid only through the current encode.
+
 A changing bank selector inside a large simulation record kept the
 Wchair debris loop from reclaiming solver scratch. Keeping one contact
 array at a stable owner removed that selector. A separate issue arose

@@ -1198,6 +1198,18 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
                     eq(vec![s, (32 * sum) as f64]);
                 }
                 "wire_tree" => eq(vec![s, sum, s * (s + 1.) / 2., s]),
+                "ui_packet" => eq(vec![
+                    (230 + HEADER_GROWTH) as f64 + s * 44.,
+                    s,
+                    s * 44.,
+                    16. * s * (66. + 68. + 37.),
+                ]),
+                "service_packet" => eq(vec![
+                    (230 + HEADER_GROWTH) as f64 + s * 10.,
+                    s,
+                    s * 10.,
+                    16. * (s * 65. + sum),
+                ]),
                 "frame_packet" => eq(vec![(230 + HEADER_GROWTH) as f64 + s * 24., s, sum]),
                 "decoded_events" | "service_requests" => eq(vec![s, s * 65. + sum]),
                 "commands" => eq(vec![4., sum, 1.]),

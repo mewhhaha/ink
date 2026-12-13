@@ -290,7 +290,8 @@ fn pen_packets_preserve_offsets_tails_and_record_meanings() {
     assert_eq!(
         f.floats("kernel_and_canonical_separation", 0),
         vec![
-            8_388_607., 8_388_608., 2., 99., 77., 1., 5., 123.5, 456.5, 0., 1., 3., 42.,
+            8_388_607., 8_388_608., 2., 99., 77., 1., 5., 123.5, 456.5, 0., 1., 3., 42., 11., 22.,
+            33., 44., 1., 2., 3., 4.,
         ]
     );
     // Explicit 3D audio listener and voice/sound panners encode into Pen's wire sections.
