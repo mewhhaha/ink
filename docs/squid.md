@@ -41,8 +41,9 @@ rows contain spans, links or views.
 `&[T]` captures a borrowed range and length, `&T` names a place, and `^T` is a
 checked pool link. None copies data or extends an owner's lifetime.
 `values.view start end` uses an exclusive end, like `&values[start..end]`.
-Use `&values[..]` for the whole array. For a suffix the local compiler
-requires `&values[start..values.length]` and rejects `&values[start..]`.
+Use `&values[..]` for the whole array, `&values[..end]` for a prefix and
+`&values[start..]` for a suffix. `view.to_array` copies the visible range
+into an independent outer array. Nested borrowed data still needs its owner.
 `array.slice start count values` instead copies a range specified by count.
 
 Use `%[T]` for a packed stream consumed in order and `~[T]` for a sequence
@@ -50,7 +51,7 @@ you plan to slice, concatenate or branch. An explicit `@copy` of a sequence
 shares storage until an edit. Declare these parameter types on functions
 that loop over them. With an unconstrained parameter, Squid can lower
 `for edit in edits` to an unavailable `.iter` member. Check an empty borrowed
-range with `view.length == 0`. Views lack `.is_empty`.
+range with `view.is_empty`.
 
 Already have a packed stream? Pass it to `input.receive_packed`,
 `sound.play_packed`, `sound.keep_packed` or `render.emit_packed` in order.
@@ -75,10 +76,11 @@ For packed U32 command IDs, `history.record` starts a log. Pass the log
 returned by `history.play log first end state apply` to the next call.
 Whole playback reads the packed stream directly. Partial playback indexes
 frozen rows once. `history.fork log prefix edits` returns the parent and
-the speculative future, sharing those rows through a sequence. The compiler
-rejects freezing an open generic array with `OWN_FUNCTION_VALUE`. Use a
-concrete row type at that boundary. For generic commands or a known
-branching workflow, start with a sequence.
+the speculative future, sharing those rows through a sequence. Squid can
+freeze a generic owned array of flat commands. The packed log still uses
+U32 IDs. Returning a generic packed log after iterating its commands in
+`play` currently fails with `RESULT_NOT_OWNED`. Use `history.replay` and
+`history.branch` for generic sequences.
 
 Use `history.branch prefix commands edits` for a replay timeline. Replay a
 half-open interval with `history.replay commands first end state apply`.
@@ -172,36 +174,20 @@ array cannot go to an `own` parameter: declare it inside the closure. A `func`
 value defined inside another function may `return` early from its own body, so
 BVH visitors written as local closures (`mesh.ray_hit`) can use ordinary
 control flow. `@spark` marks an array comprehension for SIMD vectorization.
-Indented statement blocks support `else cond:`, `else if cond:`, and
+Indented statement blocks support `else if cond:` and
 `else let pat = expr:` chains, labeled loops (`for[name]`, `break[name]`,
-`continue[name]`), and `do try:` early-return propagation (`use ident <- expr`
-takes a plain identifier on the LHS; destructure tuples with `let (a, b) = p`
-on the following line). In `for ever:` loops (such as `pen/program.run`),
-a boxed loop-carried `Access` record (> 16 words) only releases per-frame temporary
-allocations when every 4-byte word in the carried record stays unchanged (or below
-the loop's `owner_mark`/`stack_mark`). Keep mutable scalar/float/hash world state
-inside a 1-element `#[WorldScalars]` slot (with no nested arrays) and hold
-persistent entity/scene arrays as pre-allocated fields on `Access`, mutated in place
-via `@storage.truncate`/`@storage.push` rather than replaced with fresh arrays.
+`continue[name]`), and `do try:` early-return propagation. A successful
+tuple result can be destructured directly with `use (a, b) <- expr`.
 
-An unchanged outer descriptor alone does not guarantee reclamation. Writing
-a whole row with an optional array payload into an older pool can pin the
-iteration's temporaries, even when the option is empty. In Wchair, updating
-plain collision fields individually and copying the full row only for new
-slots or custom geometry allowed repeated restores to reuse memory. Avoid
-writing back an already empty nested array just to clear it. A generic
-`#for field in #fields a` patch using `rows[i].(field) := value.(field)`
-hit `ALIASED_UPDATE` with an owned source and `RESULT_NOT_OWNED` with a
-borrowed one. Concrete field writes compiled. For a polymorphic access
-record, put array slicing and replacement in a helper with a concrete
-owner type if inference confuses `#[F32]` with `&[F32]`.
+In frame loops, keep persistent owners
+outside the loop. Scalar changes in a boxed product no longer pin scratch
+when the compiler can identify its storage fields. Replacing an array,
+writing nested storage into an older pool or carrying a sum with an unknown
+active payload can still retain allocations. Test repeated restores and
+long sessions at the real memory limit. Use a typed helper if inference
+confuses an array with a borrowed view in a polymorphic access record.
 
-Similarly, `for` loops only emit per-iteration `runtime.rewind_stack` when every
-loop-carried value is a plain value or a plain-element array/tuple/record (never a
-`nominal` wrapper containing arrays such as `shapes.Geometry`) and no
-memory-holding store occurs in the loop body; split hot build passes that need no
-geometry mutations from `nominal` array containers so they run in O(1) stack. Inside
-a `case` arm, wrap multi-line `if ... then ... else ...` bodies in `do:` with `break`
+Inside a `case` arm, wrap multi-line `if ... then ... else ...` bodies in `do:` with `break`
 to avoid `GPU_FRONTEND_SYNTAX_ERROR`. Note that `break` inside a `do:` block
 exits the `do:` block rather than an enclosing `for` loop, and in a `for` loop
 that mutates an array (`arr[j] := ...`), indexing `arr[j - 1].field` directly in
@@ -263,12 +249,10 @@ and labels then failed with `type_mismatch`. The projection now passes
 `context.ui` through a small wrapper, so both calls use the same record.
 The three clipped text views remain valid only through the current encode.
 
-A changing bank selector inside a large simulation record kept the
-Wchair debris loop from reclaiming solver scratch. Keeping one contact
-array at a stable owner removed that selector. A separate issue arose
-when an `@array.generate` closure captured the owned cache to resolve
-proxy ids. Even after the last lookup, updating the cache in that
-function produced `aliased_update`. Pass a borrowed cache into the
+Keep the contact array at a stable owner across solver steps. An
+`@array.generate` closure that captured the owned cache to resolve
+proxy ids prevented the next update in that function (`aliased_update`).
+Pass a borrowed cache into the
 solver and update its owner after the solver returns.
 
 For repeated hull placement, generating fresh arrays of transformed
@@ -401,9 +385,11 @@ one-time expiration and overshoot; there is no hidden clock.
 
 `clock.advance` runs known checkpoint/update stages against a named clock owner.
 `app.stages` composes
-reset/start/normalize/checkpoint/route/interface/event/update/ render/settle
-functions over explicit application access. Each stage has its own effect row.
-Parenthesize a curried stage's final callable to attach effects to that call.
+reset/start/normalize/checkpoint/route/interface/event/update/render/settle
+functions over explicit application access. Each use of the `Action` or
+`Stage` alias gets an independent effect row. Keep the shared world type
+explicit. Removing all parameter types leaves polymorphic no-ops unresolved
+in callers. Parenthesize the final callable to attach effects to that call.
 Control and wall time have separate owners. Invalidate after explicit restore;
 normalize/checkpoint run at the next boundary. Reset output only after preceding
 encoding finishes.
@@ -2070,10 +2056,8 @@ and rebuild it with the owners exchanged. Binding one field to a local
 before assigning the other can leave the local borrowed and report
 `OWN_ARGUMENT` on truncation. See `render/cache.settle`.
 
-A loop that appends a view to an owner and immediately continues can
-report `SPENT_VALUE` on the loop itself. In Gdev's terrain row encoder,
-putting the remaining appends in an explicit `else` kept the same owner
-live across both paths.
+A branch can rebind an owner and immediately `continue`. Thread the returned
+owner through every path that reaches the next iteration.
 
 In `#for field in #fields t`, `value.(field)` reads the reflected field,
 `value.(field) := expr` updates it in place (including `self`), and expression-position
@@ -2091,29 +2075,15 @@ cast repairs missing evidence.
 
 A `break` inside a loop that updates fields of an `own` record in place (`s.a[i] := x`) can raise `aliased_update`; carry a Bool flag through the loop instead. Take `own` arguments from separate locals: `x := f x.field` on a record you also read later is `spent_value`/`own_argument`, so read what you need before the call. `a |> f` does not exist. An empty `#[]` in a record needs an annotated local (`let rows: #[~Row] = #[]`) first.
 
-A `continue` placed right after rebinding an `own` local (`work := f work; continue`) loses that rebinding at the loop's back edge (`spent_value` at the next iteration's first use, or `own_argument`). Move the body into a helper that `return`s the successor, or set a flag and `continue` after the branch. A loop bound such as `for k in 0 .. work.order.length` holds `work` for the loop; copy the length into a local first. Reading a field of an `own` local in the result expression (`return (work, $R { cost: work.costs[g] })`) is `result_not_owned`: bind the scalar first. `import` lines must precede all declarations, and a type annotation is needed on empty `#[]` locals (`let a: #[~U32] = #[]`).
+A loop bound such as `for k in 0 .. work.order.length` holds `work` for the loop; copy the length into a local first. Reading a field of an `own` local in the result expression (`return (work, $R { cost: work.costs[g] })`) is `result_not_owned`: bind the scalar first. `import` lines must precede all declarations, and a type annotation is needed on empty `#[]` locals (`let a: #[~U32] = #[]`).
 
 A module's own `func wrap` silently shadows the prelude's `wrap period value` when the shapes agree: a later `wrap w x` in the module calls the local one with no diagnostic (the subsurface kernel's `wrap` once turned `grid_height`'s addressing into garbage); give helpers names distinct from prelude functions (`wrap`, `lerp`, `clamp`, `saturate`, ...). `min a b` is `if a < b then a else b` and `max` likewise, so a NaN first argument gives the second and a NaN second argument gives the NaN: `min nan 1.0` is 1 (`min (ratio * tint) 1.0` turns a NaN index of refraction into a perfect mirror's `f0`) while `clamp` and `saturate`, whose NaN is the second argument of both, pass it through. Test NaN only for inputs that must propagate (geometry), and write `if length <= eps: <fallback> else: <normalize>` so a NaN falls into the normalizing branch. `pen test-squid tests/x.sq` does not compile a module that has no `test_` entries; compile it through a Rust `Fixture` (`tools/native`) to see diagnostics, which carry byte offsets only. Closures passed as `F32 -> F32 -> F32` parameters, six-element tuple results, thirteen curried scalars and `:=` on names destructured from tuples inside `if`/`else` all compile.
 
 `math.Vec3` is not a type (`Vec3` comes from `std/vector`); the diagnostic is the cryptic `unsupported_type: This annotation type is not implemented in the native compiler`. A module with an `io` cannot be imported by another test (`entry_module`): keep shared test helpers, such as `tests/shadow_support.sq`, free of entries.
 
-Assigning a record of more than about sixteen scalar lanes into a field of an
-array element (`settings[0].grade := g`) is `storage_unsupported: update of a boxed
-field inside an element`, whether its lanes are scalars, `Vec3`s or `U32`s; fewer
-(`Clouds`, `Lighting`, 15 lanes) compile. `color.Grade` and `color.Cdl` are two
-records for that reason, as `render.Settings.grade` and `.cdl`.
-
-The limit is 16 scalar lanes: a 16-lane record assigns into an element's field and
-a 17-lane one is `storage_unsupported` (checked with plain F32 records). `render.Fog`
-has 17 (five scalars, three albedo lanes, four light and sky scales, the noise's
-amount and scale, the drift's three), so `access.frame.settings[0].fog := fog` no
-longer compiles. Write the fields (`settings[0].fog.density := ...` works), or
-`access.frame.settings := render.set_fog fog self`, which reads the row, replaces the
-field and writes the row back (the whole `Settings` row assigns fine). Where `access`
-has no known type yet (a `draw (own access)` that nothing annotates) that update is
-`ambiguous_operator: Unresolved update requirement`: use `access.frame := render.prepare_fog
-fog self`, the same on a typed frame. Splitting the
-record, as `Grade` and `Cdl` were, would have changed the wire-mirroring shape.
+A typed settings array supports `settings[0].fog := fog`, including all 17
+lanes of `render.Fog`. Keep `render.prepare_fog` for a generic caller that
+needs the frame type. `Grade` and `Cdl` mirror separate wire fields.
 
 Writing `access.frame.settings[0].exposure.dt := ...` after binding aliases of
 other fields of `access` (`let control: Control = access.control`) is
@@ -2126,13 +2096,12 @@ return a computed value but not to mutate `let` locals in its arms; pull the
 arm's work into a helper that returns the successor (`color.grade_tables`) or
 `let $Just first = a else:` and return early.
 
-Squid has no `else if`: nest an `if` inside `else:` (the checker reports the
-whole declaration as a grammar error). Vector methods are qualified through the
+Use `else if condition:` for chained conditions. Vector methods are qualified through the
 imported module, `vector.Vec3.dot`, not `Vec3.dot`. Rebinding a fresh array from
 a callback result or another name needs `@copy`; an `own` argument is
 spent by the call, so pass `(@copy x)` to keep reading it.
 Parenthesize negative argument literals and bitwise-or array elements; use do
-for statement-bearing case arms and nest block if inside else. Compare record
+for statement-bearing case arms and `else if` for chained guards. Compare record
 fields explicitly. Recursive functions combining `own` array parameters with
 callback parameters can fail with `type_mismatch`; rewrite bounded walks
 (such as `ai/bt.tick`) iteratively over an explicit local stack array. Keep
@@ -2142,28 +2111,19 @@ indices at runtime when constant evaluation cannot support them.
 Auto-borrowing `#[T]` to `&[T]` applies at direct call sites, which lets APIs
 such as `ink/codec` (`unpack`, `LaneDecode`, `ByteDecode`, `decode_record`) and
 `arrays.replace_into` accept both owned arrays and borrowed views through a
-single `&[T]` signature. Three boundaries still require explicit annotations or
-eta-wrappers: (1) an unannotated lambda parameter passed straight to a `&[T]`
-callee is inferred as `&[T]`, so annotate `(xs: #[T])` when storing the lambda
-into a `#[T] -> R` record field; (2) passing a `&[T] -> R` function as a
-higher-order argument where `#[T] -> R` is expected requires an eta-wrapper
-`func xs => callee xs`; (3) string literals (`Text`) do not auto-borrow to
-`&[U32]`. `#run` evaluates closed flat scalar expressions and `@array.generate` /
+single `&[T]` signature. A named unary view reader can also take an array at a
+callback boundary when its result is numeric, Boolean or unit. Annotate
+lambda inputs explicitly when storing a function in a typed record.
+String literals do not auto-borrow to `&[U32]`. `#run` evaluates closed flat scalar expressions and `@array.generate` /
 `@array.fill` tables; nested array literals (`#[#[U32]]`) and `@storage.push`
 are not supported inside `#run`, so pack multi-entry static lookup tables into
 flat `.rodata` `#[U32]` literals directly. `Vec2`, `Vec3`, and `Vec4` all come
 from `std/vector`.
 
-In `lib/environment.sq`, the compile-time evaluator rejected both a tuple
-result and `let (s, c) = sin_cos angle` inside the `#run` loop. Reduce the
-angle once with `f32_reduced_radians`, call `f32_sin_reduced` and
-`f32_cos_reduced` separately, and return a flat `#[F32]`. This keeps the
-same ordered sums for precomputed and runtime grids.
+`#run` can destructure tuples. In `lib/environment.sq`, the staged and
+runtime paths use the same `let (s, c) = sin_cos angle` and sum order.
 
-Keep `scene.cast_shape` marked `@[noinline]`. Inlining its optional tuple
-inside a filtered loop can zero the hit fields. A ray to a wall two metres
-away returned zero distance, and the ordered cast benchmark summed to zero
-instead of 24. A callback whose entire body is `@panic` can also trigger
+A callback whose entire body is `@panic` can also trigger
 `STORAGE_UNSUPPORTED` on a later loop when inlined. A named `@[noinline]`
 function keeps the trap in `tests/retained.sq` and compiles.
 
