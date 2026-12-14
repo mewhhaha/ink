@@ -7,7 +7,7 @@
 //!   Pen browser host under `demos/pen/` plus a scoped `demos/service-worker.js`.
 //! - `examples/<slug>/`: top-level pure-Squid Wasm example pages with an on-demand
 //!   `source.sq` viewer and ABI 8 browser runner.
-//! - `docs/`: compiler-backed HTML API reference (`squid doc ink --html`).
+//! - `docs/`: HTML API reference (`squid doc lib --html`).
 use anyhow::{Context, Result, bail, ensure};
 use pen_plugins::{BuildResult, Plugins};
 use serde::Serialize;
@@ -378,21 +378,6 @@ fn find_squid_lang_root(root: &Path) -> Result<PathBuf> {
         candidate.display()
     );
     Ok(candidate)
-}
-
-fn find_squidc(squid_lang: &Path) -> Result<PathBuf> {
-    let direct = squid_lang.join("compiler-goose/build/squidc-goose");
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    let gz = squid_lang.join("generated/compiler/squidc.gz");
-    if gz.is_file() {
-        return Ok(gz);
-    }
-    bail!(
-        "no Squid compiler found under {} (expected compiler-goose/build/squidc-goose or generated/compiler/squidc.gz)",
-        squid_lang.display()
-    );
 }
 
 fn copy_file_checked(src: &Path, dst: &Path) -> Result<()> {
@@ -1109,6 +1094,7 @@ fn build_pen_demo(
             "plugin": "squid",
             "settings": {
                 "std": squid_lang.join("std"),
+                "runtimeIndexChecks": true,
                 "imports": {
                     "ink/": format!("{}/", root.join("lib").display()),
                     "pen/": format!("{}/", root.join("tests/fixtures/pen").display())
@@ -1181,40 +1167,15 @@ fn build_pen_demo(
     Ok(())
 }
 
-fn try_build_docs(root: &Path, squid_lang: &Path, out_dir: &Path) -> Result<bool> {
-    let docs_out = out_dir.join("docs");
-    let cli_ts = squid_lang.join("host/cli.ts");
-    if cli_ts.is_file() {
-        let deno_candidates = [
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".deno/bin/deno")),
-            Some(PathBuf::from("deno")),
-        ];
-        for candidate in deno_candidates.into_iter().flatten() {
-            if let Ok(status) = Command::new(&candidate)
-                .current_dir(root)
-                .args(["run", "--allow-all"])
-                .arg(&cli_ts)
-                .args(["doc", "ink", "--html", "--out"])
-                .arg(&docs_out)
-                .status()
-                && status.success()
-            {
-                return Ok(true);
-            }
-        }
-    }
-    if let Ok(status) = Command::new("squid")
+fn build_docs(root: &Path, out_dir: &Path) -> Result<()> {
+    let status = Command::new("squid")
         .current_dir(root)
-        .args(["doc", "ink", "--html", "--out"])
-        .arg(&docs_out)
+        .args(["doc", "lib", "--html", "--out"])
+        .arg(out_dir.join("docs"))
         .status()
-        && status.success()
-    {
-        return Ok(true);
-    }
-    Ok(false)
+        .context("running squid doc lib")?;
+    ensure!(status.success(), "squid doc lib failed");
+    Ok(())
 }
 
 fn ensure_safe_overwrite_target(root: &Path, out_dir: &Path) -> Result<()> {
@@ -1243,7 +1204,8 @@ pub fn build(root: &Path, out_dir: &Path, include_docs: bool, overwrite: bool) -
     std::fs::create_dir_all(out_dir)?;
 
     let squid_lang = find_squid_lang_root(&root)?;
-    let squidc = find_squidc(&squid_lang)?;
+    let squidc = squid_lang.join("compiler-goose/build/squidc-goose");
+    ensure!(squidc.is_file(), "missing compiler: {}", squidc.display());
     let pen_bin = find_pen_bin();
     let staging_root = root.join(format!(".cache/site-staging-{}", std::process::id()));
     std::fs::create_dir_all(&staging_root)?;
@@ -1256,15 +1218,13 @@ pub fn build(root: &Path, out_dir: &Path, include_docs: bool, overwrite: bool) -
     let _cleanup = Cleanup(staging_root.clone());
 
     // Docs come first so every detail page knows whether to link them.
-    let has_docs = if include_docs {
-        eprintln!("Generating compiler-backed HTML API docs (squid doc ink --html)...");
-        try_build_docs(&root, &squid_lang, out_dir)?
-    } else {
-        false
-    };
+    if include_docs {
+        eprintln!("Generating HTML API docs (squid doc lib --html)...");
+        build_docs(&root, out_dir)?;
+    }
     let site = SiteMeta {
         asset_version: asset_version_tag(),
-        has_docs,
+        has_docs: include_docs,
     };
 
     for spec in PEN_DEMOS {
@@ -1364,7 +1324,7 @@ pub fn build(root: &Path, out_dir: &Path, include_docs: bool, overwrite: bool) -
 
     std::fs::write(
         out_dir.join("index.html"),
-        render_index_html(has_docs, &site.asset_version),
+        render_index_html(site.has_docs, &site.asset_version),
     )?;
     std::fs::write(out_dir.join("style.css"), STYLE_CSS)?;
     std::fs::write(out_dir.join("app.js"), APP_JS)?;
@@ -1378,7 +1338,7 @@ pub fn build(root: &Path, out_dir: &Path, include_docs: bool, overwrite: bool) -
         out_dir.display(),
         PEN_DEMOS.len(),
         WASM_EXAMPLES.len(),
-        if has_docs { "included" } else { "skipped" }
+        if site.has_docs { "included" } else { "skipped" }
     );
     Ok(())
 }

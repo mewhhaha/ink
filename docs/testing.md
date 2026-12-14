@@ -27,7 +27,9 @@ benchmark sizes and coverage; a test runs every workload's smallest witness. The
 benchmark command runs every size and its replay/memory checks.
 
 `pen tool ink -- fmt --check` checks Rust formatting.
-`squid doc ink --check-links --test` verifies every intra-doc symbol link across `lib/` and compiles/runs all ```` ```squid ```` doctests to ABI 8 Wasm (`squid doc ink --html --out DIR` exports a static HTML site with runnable browser examples).
+`squid doc lib --html --out DIR` exports the HTML API reference.
+The Rust distribution tests check links and run examples from the README and
+the architecture, Squid and shader guides.
 `pen tool ink -- generate tools/generate.json` checks generated fixtures without
 changing them; append `--write` to regenerate. Generation config has a `jobs`
 array with these alternatives:
@@ -53,7 +55,7 @@ spaces.
 Pages examples gallery: it compiles the interactive asset-free Pen demos via
 `pen build --web` (sharing one deduplicated `pen/` WebGPU runtime across all
 demos), compiles every standalone `examples/*.sq` fixture to ABI 8 Wasm for
-in-browser execution, and runs `squid doc ink --html` into `DIR/docs`.
+in-browser execution, and runs `squid doc lib --html` into `DIR/docs`.
 `.github/workflows/pages.yml` builds and publishes this site to GitHub Pages.
 
 Pen owns compiler caching and deadlines. Runtime correctness assertions live in

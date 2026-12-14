@@ -385,4 +385,4 @@ test expect_trap "rejects invalid argument":
   @panic "out of range"
 ```
 
-Document modules with top-of-file `//!` headers, verified intra-doc symbol links (`` [`Symbol`] ``), and runnable ```` ```squid ```` examples checked by `squid doc ink --check-links --test`. Run `squid test` standalone via `squid.json` or `pen test-squid` for Squid + Rust + headless GPU checks.
+Document modules with top-of-file `//!` headers and short examples. Preview the API reference with `squid doc lib --html --out docs-site`. Run `squid test` standalone via `squid.json` or `pen test-squid` for Squid + Rust + headless GPU checks.

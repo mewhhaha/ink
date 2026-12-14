@@ -209,10 +209,9 @@ squid test --filter navigation              # Filter Squid test suites by name
 pen test-squid                              # All Squid suites + Rust reference & headless GPU tests
 pen test-squid --filter navigation          # Filter both Squid and Rust suites
 pen test-squid tests/dialogs.sq           # Run one Squid fixture file
-squid doc ink --check-links --test          # Verify intra-doc links and run all lib/ doctests
-squid doc ink/numeric                       # Print compiler-checked Markdown API for one module
-squid doc ink --search Quat                 # Search symbols, signatures, and doc comments
-squid doc ink --html --out docs-site        # Export static HTML site with live Wasm examples
+squid doc lib/numeric.sq                    # Print the module API and its dependencies
+squid doc lib --search Quat                 # Search symbols, signatures, and doc comments
+squid doc lib --html --out docs-site        # Export the HTML API reference
 pen tool ink -- fmt --check                # Format check
 pen tool ink -- generate tools/generate.json
 pen tool ink -- bench                      # Full 335-workload benchmark + witnesses
