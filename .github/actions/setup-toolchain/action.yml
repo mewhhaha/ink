@@ -1,53 +1,61 @@
 name: Install Pen and Squid
-description: Download the toolchain and check out its matching sources for Ink's Rust tools and documentation
+description: Use the Squid release bundle and build Pen and its compiler plugin from the same revision as Ink's Rust dependencies
 inputs:
-  pen-version:
-    description: Pen release tag
-    default: v0.1.6
+  pen-revision:
+    description: Pen commit with squid-host and the Squid compiler plugin
+    default: 4ff68fff2fa9e480752ffcb52acc6326aabcbb8d
   squid-version:
     description: Squid release tag
-    default: v0.1.0
+    default: v0.14.0
 runs:
   using: composite
   steps:
     - uses: actions/checkout@v4
       with:
         repository: mewhhaha/pen
-        ref: refs/tags/${{ inputs.pen-version }}
+        ref: ${{ inputs.pen-revision }}
         path: pen
         persist-credentials: false
     - uses: actions/checkout@v4
       with:
         repository: mewhhaha/squid-lang
-        ref: refs/tags/${{ inputs.sq-version }}
+        ref: refs/tags/${{ inputs.squid-version }}
         path: squid-lang
         persist-credentials: false
-    - name: Download and verify release bundles
+    - name: Install the verified Linux x64 Squid bundle
       shell: bash
       env:
-        PEN_VERSION: ${{ inputs.pen-version }}
-        SQUID_VERSION: ${{ inputs.sq-version }}
+        SQUID_VERSION: ${{ inputs.squid-version }}
       run: |
         set -euo pipefail
-        download() {
-          local repo=$1 tag=$2 archive=$3 dest=$4
-          local url="https://github.com/mewhhaha/$repo/releases/download/$tag"
-          curl -fsSL --retry 3 -O "$url/$archive" -O "$url/$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          mkdir -p "$dest"
-          tar -xzf "$archive" -C "$dest"
-          test "$(cat "$dest/source-commit")" = "$(git -C "$GITHUB_WORKSPACE/$repo" rev-parse HEAD)"
-        }
-
         cd "$(mktemp -d "$RUNNER_TEMP/ink-toolchain.XXXXXX")"
-        pen_dir="$PWD/pen"
-        download pen "$PEN_VERSION" "pen-tools-${PEN_VERSION#v}-ubuntu-24.04-x86_64.tar.gz" "$pen_dir"
-        download squid-lang "$SQUID_VERSION" "squid-${SQUID_VERSION#v}-ubuntu-24.04-x86_64.tar.gz" "$PWD/squid"
-        install -D -m 755 squid/squidc "$GITHUB_WORKSPACE/squid-lang/compiler-goose/build/squidc-goose"
-        cp -a squid/std/. "$GITHUB_WORKSPACE/squid-lang/std/"
-        echo "$pen_dir" >> "$GITHUB_PATH"
-        echo "PEN_PLUGINS=$pen_dir/plugins" >> "$GITHUB_ENV"
+        url="https://github.com/mewhhaha/squid-lang/releases/download/$SQUID_VERSION"
+        bundle="squid-${SQUID_VERSION#v}-linux-x64"
+        curl -fsSL --retry 3 -O "$url/$bundle.tar.gz" -O "$url/SHA256SUMS.txt"
+        sha256sum --check --ignore-missing SHA256SUMS.txt
+        tar -xzf "$bundle.tar.gz"
+        root="$GITHUB_WORKSPACE/squid-lang"
+        test "$(cat "$bundle/source-commit")" = "$(git -C "$root" rev-parse HEAD)"
+        install -D -m 755 "$bundle/bin/squidc" "$root/compiler-goose/build/squidc-goose"
+        "$bundle/bin/squid" --version
+        echo "$PWD/$bundle/bin" >> "$GITHUB_PATH"
     - name: Install Rust for Ink's native tools
       shell: bash
       working-directory: ink
       run: rustup toolchain install --profile minimal --component rustfmt
+    - name: Build Pen and its Squid plugin
+      shell: bash
+      working-directory: pen
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/pen/target
+        CARGO_PROFILE_RELEASE_LTO: "false"
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends pkg-config cmake libasound2-dev libdbus-1-dev libudev-dev
+        rustup toolchain install --profile minimal --target wasm32-wasip2
+        cargo build --locked --release -p pen
+        cargo build --locked --release --manifest-path plugins/Cargo.toml --target wasm32-wasip2
+        install -D -m 644 target/wasm32-wasip2/release/pen_plugin_squid.wasm target/release/plugins/squid.wasm
+        echo "$PWD/target/release" >> "$GITHUB_PATH"
+        echo "PEN_PLUGINS=$PWD/target/release/plugins" >> "$GITHUB_ENV"
