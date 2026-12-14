@@ -72,15 +72,13 @@ the main draw vectors, even when insets reuse the same draw span.
 Keep an existing contiguous draw buffer as a borrowed view. If the
 producer already emits a packed stream, pass it through directly.
 
-For packed U32 command IDs, `history.record` starts a log. Pass the log
+For packed flat commands, `history.record` starts a log. Pass the log
 returned by `history.play log first end state apply` to the next call.
 Whole playback reads the packed stream directly. Partial playback indexes
 frozen rows once. `history.fork log prefix edits` returns the parent and
-the speculative future, sharing those rows through a sequence. Squid can
-freeze a generic owned array of flat commands. The packed log still uses
-U32 IDs. Returning a generic packed log after iterating its commands in
-`play` currently fails with `RESULT_NOT_OWNED`. Use `history.replay` and
-`history.branch` for generic sequences.
+the speculative future, sharing those rows through a sequence. Use `history.Log a` for
+a flat record or scalar command type. Keep variable-size data in a separate
+pool and store spans in the log.
 
 Use `history.branch prefix commands edits` for a replay timeline. Replay a
 half-open interval with `history.replay commands first end state apply`.
@@ -896,18 +894,18 @@ source faces is needed.
 `editor.declare_toolbar access title edit edit_keys details` declares
 the title and mode toggle in both modes. In edit mode it then invokes
 `details` once with the updated owner. Resolve the other labels there
-and call `editor.declare_tools access settings words presentation`.
+and call `editor.declare_tools access source settings words presentation`.
 `editor.Words` takes fixed arrays of four tool names and eleven command
 names, with matching shortcut labels. Each entry borrows a codepoint
 view until declaration copies it into the UI label pool. The brush
 list stops after 64 live entries. Selection is independent of that cap.
 
-Keep label owners separate from the record that receives the UI nodes.
-With the local compiler, a view returned by reading Gdev's locale cache
-through its frame record kept the whole record borrowed. Even passing
-only `access.ui_labels` as an owner produced `OWN_ARGUMENT`. Binding
-the resolved labels to local arrays first lets the record move into
-the declaration while those labels are borrowed.
+Only the output pools need to move. Pass a record of borrowed editor,
+lens and camera views alongside the owned `ui_labels` and `ui_nodes`.
+Use `editor.brush_data` to borrow the brush pool and faces. A label can
+then borrow a locale view right up to declaration. A button whose name
+is already in this frame's label pool can use `ui.stored_button` with
+that span. Keep the span paired with its original pool.
 
 Scene Sources carry world pose, collider, optional rigid/walker and borrowed
 planes. Persistent authored source storage splits optional `Rigid`/`Walker`
@@ -2051,10 +2049,9 @@ with iteration by value. In the Pen encoder, changing a pass from
 streams only support sequential iteration, so validate each row while
 writing it to avoid a separate pass.
 
-To swap two owned arrays inside a record, destructure the record first
-and rebuild it with the owners exchanged. Binding one field to a local
-before assigning the other can leave the local borrowed and report
-`OWN_ARGUMENT` on truncation. See `render/cache.settle`.
+Swap disjoint record fields simultaneously, as in `render/cache.settle`:
+`(state.moving, state.scratch) := (state.scratch, state.moving)`. Truncate
+the new scratch buffer after the swap.
 
 A branch can rebind an owner and immediately `continue`. Thread the returned
 owner through every path that reaches the next iteration.
@@ -2079,7 +2076,7 @@ A loop bound such as `for k in 0 .. work.order.length` holds `work` for the loop
 
 A module's own `func wrap` silently shadows the prelude's `wrap period value` when the shapes agree: a later `wrap w x` in the module calls the local one with no diagnostic (the subsurface kernel's `wrap` once turned `grid_height`'s addressing into garbage); give helpers names distinct from prelude functions (`wrap`, `lerp`, `clamp`, `saturate`, ...). `min a b` is `if a < b then a else b` and `max` likewise, so a NaN first argument gives the second and a NaN second argument gives the NaN: `min nan 1.0` is 1 (`min (ratio * tint) 1.0` turns a NaN index of refraction into a perfect mirror's `f0`) while `clamp` and `saturate`, whose NaN is the second argument of both, pass it through. Test NaN only for inputs that must propagate (geometry), and write `if length <= eps: <fallback> else: <normalize>` so a NaN falls into the normalizing branch. `pen test-squid tests/x.sq` does not compile a module that has no `test_` entries; compile it through a Rust `Fixture` (`tools/native`) to see diagnostics, which carry byte offsets only. Closures passed as `F32 -> F32 -> F32` parameters, six-element tuple results, thirteen curried scalars and `:=` on names destructured from tuples inside `if`/`else` all compile.
 
-`math.Vec3` is not a type (`Vec3` comes from `std/vector`); the diagnostic is the cryptic `unsupported_type: This annotation type is not implemented in the native compiler`. A module with an `io` cannot be imported by another test (`entry_module`): keep shared test helpers, such as `tests/shadow_support.sq`, free of entries.
+`math.Vec3` is not a type (`Vec3` comes from `std/vector`); check the namespace alias and public exports for `UNSUPPORTED_TYPE`. A module with an `io` cannot be imported by another test (`entry_module`): keep shared test helpers, such as `tests/shadow_support.sq`, free of entries.
 
 A typed settings array supports `settings[0].fog := fog`, including all 17
 lanes of `render.Fog`. Keep `render.prepare_fog` for a generic caller that
