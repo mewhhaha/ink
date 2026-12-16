@@ -389,7 +389,10 @@ are discarded; zero limit discards all whole ticks. Seconds must be finite and
 nonnegative, step positive. Boundaries follow F32 precision. Timers expose tick,
 one-time expiration and overshoot; there is no hidden clock.
 
-`clock.advance` runs known checkpoint/update stages against a named clock owner.
+`clock.advance` runs checkpoint and update stages with a `clock.Clock` field
+on the world. Start with `clock: clock.clock` and read `access.clock.tick`
+from the returned world. The editor takes `camera` and `camera_previous`
+as direct `view.Camera` fields.
 `app.stages` composes
 reset/start/normalize/checkpoint/route/interface/event/update/render/settle
 functions over explicit application access. Each use of the `Action` or

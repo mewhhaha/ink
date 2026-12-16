@@ -9,6 +9,13 @@ optional host, not part of the core library.
 
 ## Named owners and explicit copies
 
+Keep independent flat values directly in the access record. For example,
+the fixed-step clock is a `clock.Clock`, and the editor uses `view.Camera` for
+both `camera` and `camera_previous`. Updating one value returns the new
+record. The previous camera remains a separate snapshot. Use
+`persist.read_resource` and `persist.read_snapshotted_resource` to decode
+these values alongside the restore outcome.
+
 Each mutable pool has a separately named owner. Access records alias existing
 owners for a call; they do not allocate a world or preserve an earlier version.
 Use `#[T]` for contiguous pools, `#[N; T]` for fixed lengths, `%[T]` for packed

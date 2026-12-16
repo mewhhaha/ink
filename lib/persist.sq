@@ -208,23 +208,30 @@ pub func converted codec -> (section: Section) -> values =>
     return $Just payload
   return codec.migrate section.version payload
 
+pub func read_resource codec
+  -> initial
+  -> sections
+  -> values =>
+    let found = find codec.key sections
+    let $Just section = found else:
+      return (initial, $Outcome { key: codec.key, fate: $Missing, saved: 0, version: codec.version })
+    lanes.require (section.width == 0)
+    let fate = if section.version == codec.version then $Kept else $Migrated
+    let value = initial
+    if let $Just payload = converted codec section values:
+      value := codec.decode payload
+    else:
+      fate := $Reset
+    return (value, $Outcome { key: codec.key, fate, saved: section.version, version: codec.version })
+
 pub func restore_resource codec
   -> initial
   -> (owner: own #[a])
   -> sections
   -> values: (#[a], Outcome) =>
-    let found = find codec.key sections
-    let $Just section = found else:
-      owner[0] := initial
-      return (owner, $Outcome { key: codec.key, fate: $Missing, saved: 0, version: codec.version })
-    lanes.require (section.width == 0)
-    let fate = if section.version == codec.version then $Kept else $Migrated
-    if let $Just payload = converted codec section values:
-      owner[0] := codec.decode payload
-    else:
-      owner[0] := initial
-      fate := $Reset
-    return (owner, $Outcome { key: codec.key, fate, saved: section.version, version: codec.version })
+    let (value, outcome) = read_resource codec initial sections values
+    owner[0] := value
+    return (owner, outcome)
 
 // Pool codecs write fixed record widths, retaining the existing flag+padding
 // format. Only flat component rows enter a pool; nested data uses span policies.
@@ -493,16 +500,12 @@ pub func decode_scene schema -> values -> decode_schema -> (own access) =>
   decoded scene_magic schema values decode_schema access
 
 // Snapshot resources retain the existing current-count/current/previous layout.
-pub func restore_snapshotted_resource codec
+pub func read_snapshotted_resource codec
   -> initial
-  -> (own current)
-  -> (own previous)
   -> sections
   -> values =>
     let $Just section = find codec.key sections else:
-      current[0] := initial
-      previous[0] := initial
-      return (current, previous, $Outcome { key: codec.key, fate: $Missing, saved: 0, version: codec.version })
+      return (initial, initial, $Outcome { key: codec.key, fate: $Missing, saved: 0, version: codec.version })
     lanes.require (section.width == 0 and section.count >= 1)
     let count = lanes.integer (values.at section.start) lanes.max_integer
     lanes.require (count <= section.count - 1)
@@ -517,17 +520,19 @@ pub func restore_snapshotted_resource codec
     let fate = if section.version == codec.version then $Kept else $Migrated
     if let $Just encoded = now:
       if let $Just encoded_before = before:
-        current[0] := codec.decode encoded
-        previous[0] := codec.decode encoded_before
-      else:
-        current[0] := initial
-        previous[0] := initial
-        fate := $Reset
-    else:
-      current[0] := initial
-      previous[0] := initial
-      fate := $Reset
-    return (current, previous, $Outcome { key: codec.key, fate, saved: section.version, version: codec.version })
+        return (codec.decode encoded, codec.decode encoded_before, $Outcome { key: codec.key, fate, saved: section.version, version: codec.version })
+    return (initial, initial, $Outcome { key: codec.key, fate: $Reset, saved: section.version, version: codec.version })
+
+pub func restore_snapshotted_resource codec
+  -> initial
+  -> (own current)
+  -> (own previous)
+  -> sections
+  -> values =>
+    let (now, before, outcome) = read_snapshotted_resource codec initial sections values
+    current[0] := now
+    previous[0] := before
+    return (current, previous, outcome)
 
 func is_reset (fate: Fate): Bool => case fate of
   $Reset => true
