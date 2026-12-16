@@ -310,38 +310,25 @@ pub func write_snapshotted_component codec
     w.sections := self.push ($Section { key: codec.key, version: codec.version, width, start, count })
     return w
 
-pub func step_restore_row (decode: #[F32] -> own s -> (a, s))
-  -> (migrate: U32 -> #[F32] -> Maybe (#[F32]))
-  -> (alive_at: U32 -> Bool)
-  -> (value_at: U32 -> F32)
-  -> (section: Section)
-  -> (version: U32)
-  -> (width: U32)
-  -> (stride: U32)
-  -> (id: U32)
-  -> (acc: own (s, #[Maybe a], #[Fate])): (s, #[Maybe a], #[Fate]) =>
-    let (cur_state, cur_decoded, cur_fate) = acc
-    if let $Reset = cur_fate[0]:
-      return (cur_state, cur_decoded, cur_fate)
-    let start: U32 = section.start + id * stride
-    let present = lanes.flag (value_at start)
-    if present:
-      lanes.require (alive_at id)
-      let old: #[F32] = array.generate section.width (func (i: U32) => value_at (start + i + 1))
-      let converted: Maybe (#[F32]) = if section.version == version
-        then $Just old
-        else migrate section.version old
-      if let $Just row = converted:
-        lanes.require (row.length == width)
-        let (item, next_state) = decode row cur_state
-        cur_decoded := self.push ($Just item)
-        return (next_state, cur_decoded, cur_fate)
-      cur_fate[0] := $Reset
-      return (cur_state, cur_decoded, cur_fate)
-    for i in 0..section.width:
-      lanes.require (value_at (start + i + 1) == 0.0)
-    cur_decoded := self.push $Nothing
-    return (cur_state, cur_decoded, cur_fate)
+// A component's field order, migration policy and fixed lane width travel
+// together. The same layout can write a live pool or a pair of snapshots.
+pub type Layout a is data = $Layout { codec: lanes.Codec a, width: U32 }
+
+pub func write_rows (layout: Layout a) -> (pool: ecs.Pool a) -> (w: own Writer): Writer =>
+  write_component layout.codec layout.width pool w
+
+pub func read_rows (layout: Layout a) -> alive -> (pool: own ecs.Pool a)
+  -> (meta: own ecs.Metadata) -> sections -> values =>
+    restore_component layout.codec layout.width alive pool meta sections values
+
+pub func write_pair (layout: Layout a) -> alive -> (current: ecs.Pool a)
+  -> (previous: ecs.Pool a) -> (w: own Writer): Writer =>
+    write_snapshotted_component layout.codec layout.width alive current previous w
+
+pub func read_pair (layout: Layout a) -> copy_value -> alive -> (current: own ecs.Pool a)
+  -> (current_meta: own ecs.Metadata) -> (previous: own ecs.Pool a)
+  -> (previous_meta: own ecs.Metadata) -> sections -> values =>
+    restore_snapshotted_component layout.codec layout.width copy_value alive current current_meta previous previous_meta sections values
 
 pub func restore_component_with codec
   -> (width: U32)
@@ -363,25 +350,37 @@ pub func restore_component_with codec
       meta[2] := 0
       return (pool, meta, state, $Outcome { key: key, fate: $Missing, saved: 0, version: version })
     let saved: U32 = section.version
-    let init_fate: #[Fate] = #[if section.version == version then $Kept else $Migrated]
+    let fate: Fate = if saved == version then $Kept else $Migrated
     lanes.require (section.width < lanes.max_integer)
     let stride: U32 = section.width + 1
     lanes.require (section.count % stride == 0 and section.count / stride <= alive_count)
-    if section.version == version:
+    if saved == version:
       lanes.require (section.width == width)
     let decoded: #[Maybe a] = #[]
-    let loop_acc = (state, decoded, init_fate)
     for id in 0..section.count / stride:
-      loop_acc := step_restore_row decode migrate (func i => alive.at i) (func i => values.at i) section version width stride id self
-    let (final_state, final_decoded, final_fate_arr) = loop_acc
-    let fate: Fate = final_fate_arr[0]
+      let start = section.start + id * stride
+      if lanes.flag (values.at start):
+        lanes.require (alive.at id)
+        let old = array.generate section.width (func i => values.at (start + i + 1))
+        let converted = if saved == version then $Just old else migrate saved old
+        let $Just row = converted else:
+          fate := $Reset
+          break
+        lanes.require (row.length == width)
+        let (item, next) = decode row state
+        state := next
+        decoded := self.push ($Just item)
+      else:
+        for i in 0..section.width:
+          lanes.require (values.at (start + i + 1) == 0.0)
+        decoded := self.push $Nothing
     if let $Reset = fate:
       pool := ecs.clear_pool self
     else:
-      pool := ecs.load_maybe_rows (&final_decoded[0..final_decoded.length]) self
+      pool := ecs.load_maybe_rows (&decoded[..]) self
     meta[1] := 0
     meta[2] := 0
-    return (pool, meta, final_state, $Outcome { key: key, fate, saved, version: version })
+    return (pool, meta, state, $Outcome { key: key, fate, saved, version: version })
 
 pub func decode_component_rows codec -> (width: U32) -> alive -> sections -> values =>
   let decode_row = func values -> start -> count =>

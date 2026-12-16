@@ -232,6 +232,14 @@ record-returning closures inside large `0 .. n` loops) can pin tens of MiB on
 the stack across nested owners and trap in `runtime.stack_slow`; populate large
 caller-owned buffers in place instead.
 
+For filtered appends, bind a borrowed input field once before the loop
+(`let list = clip.events`). Iterating over `0..list.length` with a final
+conditional `found := self.push list[i].id` lets Squid check the view and
+output capacity once per pass when there is room. Reading through the
+record on each iteration can miss that optimization. In `animation.events`,
+reserve at most 16,384 IDs (64 KiB) and let denser windows grow normally.
+This keeps short windows from reserving an entire large clip.
+
 For wide rows in borrowed arrays, compare a direct field read with
 binding the entire row first. In the Pen encoder, passing draw fields
 separately avoided copying each 100-byte draw. Constructing a 19-word
