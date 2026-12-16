@@ -23,6 +23,12 @@ Use `func` and explicit `return`, curried `->` arguments, `$Constructor`, `true`
 `return` exits the function; `break value` finishes the nearest `do` expression.
 Contiguous arrays use `#[...]`. Lists use `[...]`.
 
+The Pen host passes its response buffer to the application's save and scene
+encoders with `access.response := application.encode_state access (own self)`
+and the equivalent call to `encode_scene`. Both callbacks take the buffer
+by ownership. The explicit transfer tells Squid which callback signature
+to infer before the application record is known.
+
 ```squid
 io doubled (count: U32) : Array U32 => return do:
   let values: Array U32 = #[]
