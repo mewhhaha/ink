@@ -128,6 +128,10 @@ func resolve_collider_pre (p: Vec3) -> (r: F32) -> (c: Collider): Maybe Vec3 =>
       let resolved = $Vec3 { x: p.x + n.x * pen, y: p.y + n.y * pen, z: p.z + n.z * pen }
       break if is_finite pen and math.finite3 resolved then $Just resolved else $Nothing
 
+// Read each link endpoint once. Keep the original particles intact until
+// every constraint and collision has succeeded.
+type Prediction is data = $Prediction { position: Vec3, inv_mass: F32, radius: F32 }
+
 // Step a cloth or rope particle system with XPBD distance constraints.
 // Particles with `inv_mass <= 0.0` are pinned.
 pub func step_cloth (gravity: Vec3)
@@ -170,9 +174,9 @@ pub func step_cloth (gravity: Vec3)
     let accel_z = (gravity.z + wind.z) * dt2
     if not (is_finite accel_x and is_finite accel_y and is_finite accel_z):
       return (false, particles)
-    let positions = Array.create count math.zero3
-    for i in 0..count:
-      let pt = particles[i]
+    let predicted: #[Prediction] = Array.with_capacity count
+    for pt in particles:
+      let p = pt.position
       if pt.inv_mass > 0.0:
         let vx = (pt.position.x - pt.previous.x) * damp
         let vy = (pt.position.y - pt.previous.y) * damp
@@ -182,19 +186,20 @@ pub func step_cloth (gravity: Vec3)
         let nz = pt.position.z + vz + accel_z
         if not (is_finite vx and is_finite vy and is_finite vz and is_finite nx and is_finite ny and is_finite nz):
           return (false, particles)
-        positions[i] := math.vec3 nx ny nz
-      else:
-        positions[i] := pt.position
+        p := math.vec3 nx ny nz
+      predicted := self.push ($Prediction { position: p, inv_mass: pt.inv_mass, radius: pt.radius })
     let iters = clamp 1 4096 iterations
     for 0..iters:
       for link in links:
         let a = link.a
         let b = link.b
-        let wa = max 0.0 particles[a].inv_mass
-        let wb = max 0.0 particles[b].inv_mass
+        let left = predicted[a]
+        let right = predicted[b]
+        let wa = left.inv_mass
+        let wb = right.inv_mass
         if wa > 0.0 or wb > 0.0:
-          let pa = positions[a]
-          let pb = positions[b]
+          let pa = left.position
+          let pb = right.position
           let dx = pb.x - pa.x
           let dy = pb.y - pa.y
           let dz = pb.z - pa.z
@@ -233,7 +238,7 @@ pub func step_cloth (gravity: Vec3)
                 let nz = pa.z + dir_z * move_a
                 if not (is_finite nx and is_finite ny and is_finite nz):
                   return (false, particles)
-                positions[a] := math.vec3 nx ny nz
+                predicted[a].position := math.vec3 nx ny nz
               if wb > 0.0:
                 let move_b = corr * wb
                 let nx = pb.x - dir_x * move_b
@@ -241,7 +246,7 @@ pub func step_cloth (gravity: Vec3)
                 let nz = pb.z - dir_z * move_b
                 if not (is_finite nx and is_finite ny and is_finite nz):
                   return (false, particles)
-                positions[b] := math.vec3 nx ny nz
+                predicted[b].position := math.vec3 nx ny nz
             else if is_finite alpha:
               let w_scale = max (max wa wb) alpha
               if not (is_finite w_scale) or w_scale <= 0.0:
@@ -258,7 +263,7 @@ pub func step_cloth (gravity: Vec3)
                 let nz = pa.z + dir_z * move_a
                 if not (is_finite move_a and is_finite nx and is_finite ny and is_finite nz):
                   return (false, particles)
-                positions[a] := math.vec3 nx ny nz
+                predicted[a].position := math.vec3 nx ny nz
               if wb > 0.0:
                 let move_b = stretch * (swb / sdenom)
                 let nx = pb.x - dir_x * move_b
@@ -266,24 +271,23 @@ pub func step_cloth (gravity: Vec3)
                 let nz = pb.z - dir_z * move_b
                 if not (is_finite move_b and is_finite nx and is_finite ny and is_finite nz):
                   return (false, particles)
-                positions[b] := math.vec3 nx ny nz
+                predicted[b].position := math.vec3 nx ny nz
             else if link.compliance == 0.0:
               return (false, particles)
       if has_colliders:
-        for i in 0..count:
-          let pt = particles[i]
+        for pt := in predicted:
           if pt.inv_mass > 0.0:
-            let p = positions[i]
+            let p = pt.position
             for c in pre_colliders:
               let $Just next_pos = resolve_collider_pre p pt.radius c else:
                 return (false, particles)
               p := next_pos
-            positions[i] := p
+            pt.position := p
     for i in 0..count:
       let pt = particles[i]
       let prev = if pt.inv_mass > 0.0 then pt.position else pt.previous
       particles[i] := $Particle {
-        position: positions[i],
+        position: predicted[i].position,
         previous: prev,
         inv_mass: pt.inv_mass,
         radius: pt.radius,

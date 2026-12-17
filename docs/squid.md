@@ -154,6 +154,13 @@ layout explicitly for calculations used by both record types.
 Readonly generic helpers use `.length` and `.at index`; mutation needs a
 concrete owner contract. Bind aliases from an access record before mutation
 loops, so the backedge carries the needed pool rather than an entire record.
+
+Inside `@storage.with_indices`, parameterize a temporary edge record by its
+index type, e.g. `type Edge i is data = $Edge { a: i, b: i }` with an array
+of type `#[Edge (Index n)]`. Using `Edge n` with fields of type `Index n`
+left the length unresolved when the direct backend emitted
+`Array.with_capacity` in the cloth solver experiment.
+
 Known callbacks must retain their actual latent effects and live captures. They
 are not runtime callable storage. Host calls retain explicit `Foreign`.
 When a callback consumes an owner, spell out its type at the receiving
