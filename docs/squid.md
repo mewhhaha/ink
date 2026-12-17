@@ -2059,6 +2059,18 @@ lobe. Weights clamp to [0, 1].
 
 ## Compiler quirks and limits
 
+Use `&xs[..]` for a whole borrowed view. Squid now proves the implicit
+zero is in range even for an empty array or a nested view. A dynamic
+suffix such as `&xs[start..]` still needs evidence that `start <= xs.length`.
+
+Annotate the collection parameter when a local closure iterates it and
+inference leaves `Array.drive_steps` unresolved (see `tests/six-more.sq`).
+In `ecs/recipe.plan`, returning a missing key from an untyped root loop
+can produce `result_not_owned`. The concrete `#[U32]` type makes the
+scalar result clear. In `render/cache.emit_runs`, iterating directly
+over `state.moving` can also prevent returning the owner. Keep the
+indexed read there.
+
 In a loop over a borrowed view of large records, compare indexed access
 with iteration by value. In the Pen encoder, changing a pass from
 `for draw in frame.draws` to `for i in 0..frame.draws.length` with
