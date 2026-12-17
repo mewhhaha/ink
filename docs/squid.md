@@ -2070,12 +2070,13 @@ missing key from the loop. In `render/cache.emit_runs`, a temporary
 read of the whole owner while iterating `state.moving` ends before
 the owner is returned. An alias retained after the loop still matters.
 
-In a loop over a borrowed view of large records, compare indexed access
-with iteration by value. In the Pen encoder, changing a pass from
-`for draw in frame.draws` to `for i in 0..frame.draws.length` with
-`let draw = frame.draws[i]` saved about 448 KiB at 4,096 draws. Packed
-streams only support sequential iteration, so validate each row while
-writing it to avoid a separate pass.
+Use direct iteration when reading fields of large records. Squid can
+load the fields needed by the loop at the start of each iteration.
+In the Pen encoder, `for draw in frame.draws` now uses the same guest
+memory as indexed field reads for 4,096 draws. Passing or keeping a
+whole record can still require a copy. Packed streams only support
+sequential iteration, so validate each row while writing it to avoid
+a separate pass.
 
 Swap disjoint record fields simultaneously, as in `render/cache.settle`:
 `(state.moving, state.scratch) := (state.scratch, state.moving)`. Truncate
