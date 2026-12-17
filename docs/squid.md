@@ -2063,13 +2063,12 @@ Use `&xs[..]` for a whole borrowed view. Squid now proves the implicit
 zero is in range even for an empty array or a nested view. A dynamic
 suffix such as `&xs[start..]` still needs evidence that `start <= xs.length`.
 
-Annotate the collection parameter when a local closure iterates it and
-inference leaves `Array.drive_steps` unresolved (see `tests/six-more.sq`).
-In `ecs/recipe.plan`, returning a missing key from an untyped root loop
-can produce `result_not_owned`. The concrete `#[U32]` type makes the
-scalar result clear. In `render/cache.emit_runs`, iterating directly
-over `state.moving` can also prevent returning the owner. Keep the
-indexed read there.
+Local consumers can infer the element type at each call, including
+when iterating a record array or a view (see `tests/six-more.sq`).
+`ecs/recipe.plan` accepts either form for the roots and can return a
+missing key from the loop. In `render/cache.emit_runs`, a temporary
+read of the whole owner while iterating `state.moving` ends before
+the owner is returned. An alias retained after the loop still matters.
 
 In a loop over a borrowed view of large records, compare indexed access
 with iteration by value. In the Pen encoder, changing a pass from
