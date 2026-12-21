@@ -44,6 +44,19 @@ io doubled (count: U32) : Array U32 => return do:
 independent outer storage; copy nested payloads under an explicit policy when
 rows contain spans, links or views.
 
+Keep the owner when a helper returns its input unchanged. For example,
+`(let handled, line) := ui.edit line code` gives the line back for every key.
+An ignored key returns `false` and preserves the original caret. Moving the
+caret reuses the text. In 2D physics, `canonical_pairs` takes the pair buffer
+by ownership and compacts the sorted pairs in place. Copy first if you need
+to keep the original ordering.
+
+Take a field directly from a fresh result, as in
+`current := (slice_mesh current pl).front`. When reading a field through a
+loop, a named view such as `let pending = &access.events[..]` leaves sibling
+fields writable. Keep an explicit snapshot if a callback needs ownership of
+the entire access record while the events are still in use.
+
 `&[T]` captures a borrowed range and length, `&T` names a place, and `^T` is a
 checked pool link. None copies data or extends an owner's lifetime.
 `values.view start end` uses an exclusive end, like `&values[start..end]`.
