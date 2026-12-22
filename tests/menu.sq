@@ -73,8 +73,8 @@ test "choice keeps value then arrow highlights and glyphs in order" => with_menu
     use test.fail "choice" "expected Choice control"
     return ()
   let row = shape.rows.at 0
-  let left = menu.choice_sprites labels options_pool style shape row options chosen style.value (math.vec2 (shape.values + 10.0) 40.0) 0.0 1.0
-  let right = menu.choice_sprites labels options_pool style shape row options chosen style.value (math.vec2 (shape.right - 10.0) 40.0) 0.0 1.0
+  let left = menu.choice_sprites_into labels options_pool style shape row options chosen style.value (math.vec2 (shape.values + 10.0) 40.0) 0.0 1.0 #[]
+  let right = menu.choice_sprites_into labels options_pool style shape row options chosen style.value (math.vec2 (shape.right - 10.0) 40.0) 0.0 1.0 #[]
   use test.eq "left highlight order" #[
     fixture.face.material,
     style.fill,
@@ -88,3 +88,73 @@ test "choice keeps value then arrow highlights and glyphs in order" => with_menu
     fixture.face.material,
   ] #[sprite.material | sprite <- right]
   return ()))
+
+test "values copy only the selected text and retain their own storage" => with_menu (func labels -> options_pool -> shape -> choice -> single -> words => test.run (func () =>
+  let label = $tree.Span { start: 0, count: 1 }
+  let toggle = $ui.Toggle { label, on: true }
+  let copied = menu.value_of labels options_pool words toggle
+  use test.eq "toggle" #[89] copied
+  copied[0] := 42
+  use test.eq "input unchanged" #[89] words.on.to_array
+  use test.eq "other toggle" #[78] (menu.value_of labels options_pool words ($ui.Toggle { label, on: false }))
+  use test.eq "choice" #[8249, 32, 66, 32, 8250] (menu.value_of labels options_pool words choice)
+  use test.eq "one option" #[65] (menu.value_of labels options_pool words single)
+  use test.eq "percentage" #[55, 51, 37] (menu.percent_of words 0.728)
+  use test.eq "empty" #[] (menu.value_of labels options_pool words ($ui.Button { label }))
+  return ()))
+
+@[test.suite]
+test "centring measures spaces and moves only appended glyphs":
+  let white = math.vec4 1.0 1.0 1.0 1.0
+  let out = #[ui.unwritten]
+  out := ui.centred_into fixture.face #[65, 32, 66] 100.0 40.0 10.0 white self
+  out := ui.centred_into fixture.face #[32] 50.0 30.0 10.0 white self
+  out := ui.centred_into fixture.face #[] 0.0 30.0 10.0 white self
+  use test.near_array "x" 0.0001 #[0.0, 92.0, 104.0] #[sprite.x | sprite <- out]
+  use test.eq "materials" #[0, 7, 7] #[sprite.material | sprite <- out]
+
+test "menu rows append after existing sprites in either direction" => with_menu (func labels -> options_pool -> shape -> choice -> single -> words => test.run (func () =>
+  let pointer = math.vec2 (-1.0) (-1.0)
+  let out = #[ui.unwritten]
+  out := menu.sprites_rtl false labels options_pool style words menu.unfocused shape #[choice] 0.0 0.0 1.0 pointer self
+  let used = out.length
+  out := menu.sprites_rtl true labels options_pool style words menu.unfocused shape #[single] 0.0 0.0 1.0 pointer self
+  out := menu.row_sprites_into false labels options_pool style words menu.unfocused shape #[single] 0.0 0.0 1.0 pointer 99 self
+  use test.eq "first row" 6 used
+  use test.eq "combined" #[0, 3, 7, 7, 7, 7, 3, 7, 7] #[sprite.material | sprite <- out]
+  return ()))
+
+@[test.suite]
+test "a stored control reuses its label and speaks the displayed option after pool growth":
+  let labels = #[65u32, 66, 67, 55, 53, 37]
+  let label = $tree.Span { start: 0, count: 1 }
+  let last = $tree.Span { start: 2, count: 1 }
+  let percent = $tree.Span { start: 3, count: 3 }
+  let pool = #[label, $tree.Span { start: 1, count: 1 }, last]
+  let options = $tree.Span { start: 1, count: 2 }
+  let controls = #[
+    $ui.Button { label },
+    $ui.Toggle { label, on: true },
+    $ui.Slider { label, value: 0.75, low: 0.0, high: 1.0, step: 0.25 },
+    $ui.Choice { label, options, chosen: 99 },
+    $ui.Choice { label, options: tree.no_span, chosen: 0 },
+    $ui.Choice { label, options: $tree.Span { start: 2, count: 2 }, chosen: 1 },
+    $ui.Choice { label, options: $tree.Span { start: 4294967295, count: 2 }, chosen: 1 },
+  ]
+  let nodes: #[tree.StoredNode] = #[]
+  for control in controls:
+    let stored = ui.stored_control labels pool 9 2 control percent ui.nowhere
+    let node = ui.control_node labels pool 9 2 control (tree.text labels percent) ui.nowhere
+    use test.eq "role" node.role stored.role
+    use test.eq "actions" node.actions stored.actions
+    use test.eq "switch" node.checked stored.checked
+    use test.eq "value" node.value_text.to_array (tree.text labels stored.value_text).to_array
+    nodes := self.push stored
+  labels := self.extend #[120u32 | _ <- 0..256]
+  for node in nodes:
+    use test.eq "name" #[65] (tree.text labels node.name).to_array
+  use test.eq "slider" #[55, 53, 37] (tree.text labels nodes[2].value_text).to_array
+  use test.eq "choice has no decoration" #[67] (tree.text labels nodes[3].value_text).to_array
+  use test.eq "same option span" last.start nodes[3].value_text.start
+  use test.eq "disabled" #[false, false, false, false, true, true, true] #[node.disabled | node <- nodes]
+  use test.eq "spoken lengths" #[0, 0, 3, 1, 0, 0, 0] #[node.value_text.count | node <- nodes]

@@ -20,8 +20,9 @@ supplies these hooks at composition time.
 
 Use `func` and explicit `return`, curried `->` arguments, `$Constructor`, `true`
 / `false`, and short-circuit `and` / `or`. A result annotation precedes `=>`.
-`return` exits the function; `break value` finishes the nearest `do` expression.
-Contiguous arrays use `#[...]`. Lists use `[...]`.
+An ordinary function returns with `return`. Inside a nested `do:`, `break value`
+or `return value` finishes that expression. Use `return[name]` to target the
+enclosing named function.
 
 The Pen host passes its response buffer to the application's save and scene
 encoders with `access.response := application.encode_state access (own self)`
@@ -30,12 +31,23 @@ by ownership. The explicit transfer tells Squid which callback signature
 to infer before the application record is known.
 
 ```squid
-io doubled (count: U32) : Array U32 => return do:
-  let values: Array U32 = #[]
-  for index in 0 .. count:
-    values := @storage.push self (index * 2)
-  return values
+io doubled (count: U32): #[U32] =>
+  return #[index * 2 | index <- 0..count]
 ```
+
+Choose the result that the caller needs. `#[x | x <- source]` collects into
+a fresh array. `[x | x <- source]` is a stream. A consumer such as `iter.find`
+can stop the stream at its first match. For a stateful source, `produce:`
+can keep a cursor and `yield` from a loop or a statement `case` arm. Each
+`yield` can end the traversal, so evaluate effects in the order the caller
+should see them. Put the handler around the traversal. For example, inside
+`numeric.run_fallback`, use `use term <- numeric.div 0.0 x y` at each division.
+
+Keep a reusable destination explicit. `menu.row_sprites_into` and
+`ui.centred_into` append directly to the given sprite buffer, leaving the
+prefix in place. `ui.stored_control` retains checked spans in the same frame
+label pool. Only the formatted slider value needs extra text. A choice
+uses the selected option itself, without its arrows.
 
 `Array T` (`#[T]`) is a dynamic contiguous array permitting indexed writes,
 `@storage.push`, `@storage.pop`, and `@storage.truncate` when uniquely owned;
@@ -211,38 +223,24 @@ active payload can still retain allocations. Test repeated restores and
 long sessions at the real memory limit. Use a typed helper if inference
 confuses an array with a borrowed view in a polymorphic access record.
 
-Inside a `case` arm, wrap multi-line `if ... then ... else ...` bodies in `do:` with `break`
-to avoid `GPU_FRONTEND_SYNTAX_ERROR`. Note that `break` inside a `do:` block
-exits the `do:` block rather than an enclosing `for` loop, and in a `for` loop
-that mutates an array (`arr[j] := ...`), indexing `arr[j - 1].field` directly in
-an `if ... else: break` header can trigger `aliased_update`; bind
-`let prev = arr[j - 1]` into a plain local before branching and `break`ing.
-Union variants with record payloads (`$Box { half_w: F32, half_h: F32 }`) must be
-destructured by field pattern (`$Box { half_w, half_h } =>` or `$mod.Box { half_w, half_h } =>`
-across modules) rather than bound as a single variable, because single-variable
-binding exposes the positional tuple rather than named fields; and `case` arms
-are expressions (wrap statements or `return` inside `do:` or bind first).
+Use an indented suite for a statement `case` arm. It can rebind an outer
+local, return from the enclosing function or yield from a producer. When
+the `case` itself supplies a value, each arm is an expression. In that case
+use `do:` and `break value` for several steps. Destructure named fields
+in patterns such as `$mod.Box { half_w, half_h } =>`.
+
 Multi-line boolean conditions in statement `if ...:` headers can trigger
 `LAYOUT_SUITE` when the closing line before `:` is indented to the same column
 as the body; bind long conditions in a `let cond = (...)` local first.
-Replacing an `own #[T]` binding with a freshly created array inside an `if`
-branch can trigger `RESULT_NOT_OWNED`
-when returned; route conditional replacement through a small `own` helper
-(`func adopt (dst: own #[T]) -> (src: own #[T]) : #[T]`). In hot polymorphic
-loops, prefer `for item in rows:` over `rows[i].field`, and call view methods
-directly (`values.at i`) rather than binding `let read: U32 -> U32 = values.at`,
-which prevents specialization and forces indirect calls (~3x slower). Note that
-iterating an array field of an `own` record via `for x in rec.arr:` keeps the
-hidden `for` borrow alive across subsequent statements and can trigger
-`OWN_ARGUMENT` if `rec` is later moved to an `own` parameter; use indexed
-`for k in 0 .. rec.arr.length:` in that case. Similarly, an `else: break` branch or `continue`
-inside a `for` loop that contains a nested loop mutating an `own` record or
-array can trigger `ALIASED_UPDATE`; prefer an early `return` (when the loop ends
-the function) or guard the body with `if / else` without `break` or `continue`. Inside an effectful `use` call such as `use test.eq "label" expected actual`,
-bind any pure function call, array `.length`, or dotted method projection into a
-plain `let` local first — Squid typechecks the entire argument expression tree of
-a `use` statement under the enclosing effect row and reports `effect_mismatch`
-otherwise. When testing CPS helpers that pass `own` storage into a callback
+A local owner can take a fresh array on just one branch and return it at
+the join. A loop over `work.costs` borrows that field until its last use.
+You can update a sibling, exit early with `break`, then give `work` to an
+`own` parameter. Passing all of `work` to a reader that returns a view
+can keep all its fields borrowed. Pass the individual fields that supply
+the view, as in `locale.read_fields` in Gdev.
+
+Pure expressions such as `(tree.text labels span).to_array` or
+`sprites.length` work directly in `use test.eq`. When testing CPS helpers that pass `own` storage into a callback
 (such as `with_access` or `with_columns`), return observed plain values/tuples
 from the callback and assert them inside `@[test.suite] test "..." :` instead of
 wrapping `own`-mutating code in `test.run`, which triggers `OWN_ARGUMENT` on
@@ -305,24 +303,23 @@ only when the grid needed to move.
 pushes exceed `n`, growth moves to the heap while pinning the stack slab until
 return, so use `@storage.with_capacity` only for exact or guaranteed upper
 bounds and `let out = #[]; @storage.reserve out estimate` when the capacity is
-only an estimate. Use `@storage.extend` for bulk copies of non-trivial slices,
-not tiny 1–3 element appends inside hot loops where direct `@storage.push`
-avoids extend overhead. Guarding a hot indexed write loop with a conditional
+only an estimate. Append an array with `out := self.extend values` or a view
+with `out := self.extend_view values`. Scalar chunks of one to three elements
+have an inline copy path inside loops. For a single value use `self.push x`.
+Guarding a hot indexed write loop with a conditional
 `if out.length < n: @storage.reserve out ...` invalidates cached array bounds at
 the branch merge, so avoid redundant reserve branches when callers already pass
 exact-sized buffers. `@array.fill n 0` defaults `0` to `U32`; bind a typed
-local (`let zero64: U64 = 0`) when filling `#[U64]`. On polymorphic text views,
-indexed `for i in 0 .. len: text.at i` avoids iterator overhead compared to
-`for code in text:`. Over-inlining medium helpers into hot loops can bloat Wasm
+local (`let zero64: U64 = 0`) when filling `#[U64]`. A direct view traversal and an
+indexed traversal can both specialize. Compare the actual loop before
+switching forms. Over-inlining medium helpers into hot loops can bloat Wasm
 locals and spill registers in the host compiler. Any tuple, record, or nominal
 type larger than 16 words (`box_words = 16`; `#[T]` is 2 words, `&[T]` is 4
 words) is heap-boxed and prevents the compiler from inlining functions that
 return it — keep hot return values (such as `Maybe audio.Prepared` or flat pool
 descriptors) at or below 16 words, or write directly into caller-owned arrays.
-Updating a scalar field directly on an `own` nominal wrapper that also holds
-`#[...]` array fields (e.g. `pool.flags := 1`) can trigger `RESULT_NOT_OWNED`
-when returning the wrapper; destructure the wrapper, update the local, and
-reconstruct it on return. Mutating fields on a local copy of a boxed (>16-word)
+An `own` record with array fields supports direct scalar updates such as
+`pool.flags := 1` before returning the record. Mutating fields on a local copy of a boxed (>16-word)
 struct allocates a fresh boxed copy, whereas mutating `output[i].field := v`
 writes directly into the array slot; likewise, avoid binding >16-word view
 elements into locals (`let entry = nodes[i]`) or copying them with per-element
@@ -337,21 +334,15 @@ to avoid allocating a partial closure per iteration. In tight scalar loops with
 known final length, pre-sized `@array.fill` + indexed `arr[k] := v` +
 `@storage.truncate` avoids per-iteration capacity checks from `@storage.push`.
 Top-level `let` bindings that build mutable arrays re-evaluate on every
-reference; keep reusable fixtures local to the caller when measuring. Bare
-`return` inside a nested `do:` block (such as a `case` arm `=> do:`) exits that
-`do:` block lexically rather than the enclosing function; use `break` or a
-sentinel/flag when exiting from an enclosing function with an owning result
-(named `return[fn]` currently requires a non-owning result in the direct
-backend). An unannotated polymorphic helper that contains an untyped numeric
+reference. Keep reusable fixtures local to the caller when measuring.
+An unannotated polymorphic helper that contains an untyped numeric
 literal interacting with a parameter field or length (`0` in `access.control[0]
 := 0`, `0 .. proxies.length`, or `!= 0`) defers generalization until module end,
 which can unify distinct same-module call sites; annotate those literals
 (`0u32`, `0.0f32`) or the local/helper parameter so it generalizes immediately.
-Core Ink modules import lightweight array helpers from `ink/arrays` rather than
-`std/array`, because `std/array` transitively imports `std/map` and `std/set`
-(~358k associated-type normalization steps), and `std/vector` imports `std/text`
-and `std/char` (multi-module graphs like `tests/hardening.sq` need a higher
-`inferenceBudget` in `pen.json`). Top-level literal scalar arrays (`const t:
+Core Ink modules import the small shared array operations from `ink/arrays`,
+which re-exports `std/array_core`. Use `std/array` for the larger API.
+Top-level literal scalar arrays (`const t:
 #[U32] = #[...]`) and `#run` scalar arrays (`const t: #[F32] = #run (...)`) go
 into Wasm `.rodata` only when referenced directly at the read or extend site
 (`t[i]`, `t.length`, `@simd.load t i`, or `@storage.extend dst t`); binding a
@@ -2115,13 +2106,18 @@ generic decoders alongside `codec.encode_lanes`, `codec.encode_record`, and
 
 Concrete result/reader types matter across imported generic boundaries. Use real
 Maybe/Array/row contracts when early empty constructors or generic reads leave
-payload evidence open. Explicit numeric conversions avoid unresolved `from`
-inside a comparison. Preserve effects and guards; no dummy owner or unchecked
-cast repairs missing evidence.
+payload evidence open. A result annotation such as
+`let number: U32 = from value` selects a conversion at its definition.
+A later use can also select it. With several possible results and no clue
+from the caller, annotate the result. Keep concrete F32 and U32 conversions
+at saved packet boundaries to show their representation.
 
-A `break` inside a loop that updates fields of an `own` record in place (`s.a[i] := x`) can raise `aliased_update`; carry a Bool flag through the loop instead. Take `own` arguments from separate locals: `x := f x.field` on a record you also read later is `spent_value`/`own_argument`, so read what you need before the call. `a |> f` does not exist. An empty `#[]` in a record needs an annotated local (`let rows: #[~Row] = #[]`) first.
-
-A loop bound such as `for k in 0 .. work.order.length` holds `work` for the loop; copy the length into a local first. Reading a field of an `own` local in the result expression (`return (work, $R { cost: work.costs[g] })`) is `result_not_owned`: bind the scalar first. `import` lines must precede all declarations, and a type annotation is needed on empty `#[]` locals (`let a: #[~U32] = #[]`).
+`for i in 0..work.costs.length:` can update `work.costs[i]` in place. A return
+such as `return (work, $Row { cost: work.costs[i] })` can take a scalar snapshot
+alongside its owner. A view would still alias the returned storage. Choose an
+explicit copy when the caller needs independent storage. `x |> f` pipes a value
+to a function. `#[]` can take its element type from a record field or a later
+push. Keep `import` lines before declarations.
 
 A module's own `func wrap` silently shadows the prelude's `wrap period value` when the shapes agree: a later `wrap w x` in the module calls the local one with no diagnostic (the subsurface kernel's `wrap` once turned `grid_height`'s addressing into garbage); give helpers names distinct from prelude functions (`wrap`, `lerp`, `clamp`, `saturate`, ...). `min a b` is `if a < b then a else b` and `max` likewise, so a NaN first argument gives the second and a NaN second argument gives the NaN: `min nan 1.0` is 1 (`min (ratio * tint) 1.0` turns a NaN index of refraction into a perfect mirror's `f0`) while `clamp` and `saturate`, whose NaN is the second argument of both, pass it through. Test NaN only for inputs that must propagate (geometry), and write `if length <= eps: <fallback> else: <normalize>` so a NaN falls into the normalizing branch. `pen test-squid tests/x.sq` does not compile a module that has no `test_` entries; compile it through a Rust `Fixture` (`tools/native`) to see diagnostics, which carry byte offsets only. Closures passed as `F32 -> F32 -> F32` parameters, six-element tuple results, thirteen curried scalars and `:=` on names destructured from tuples inside `if`/`else` all compile.
 
@@ -2131,24 +2127,18 @@ A typed settings array supports `settings[0].fog := fog`, including all 17
 lanes of `render.Fog`. Keep `render.prepare_fog` for a generic caller that
 needs the frame type. `Grade` and `Cdl` mirror separate wire fields.
 
-Writing `access.frame.settings[0].exposure.dt := ...` after binding aliases of
-other fields of `access` (`let control: Control = access.control`) is
-`aliased_update`, in a function that goes on to use `access`: read what you need
-as a scalar (`let seconds = if app.paused access.control then 0.0 else
-access.wall[0].seconds`) and write after, or the later field writes see the earlier
-borrows. A `$Just x` argument of a curried call needs its own parentheses
-(`color.grade g ($Just first) other ...`). `case` on a `Maybe` is a fine way to
-return a computed value but not to mutate `let` locals in its arms; pull the
-arm's work into a helper that returns the successor (`color.grade_tables`) or
-`let $Just first = a else:` and return early.
+For an update such as `access.frame.settings[0].exposure.dt := seconds`,
+read only what the calculation needs. A scalar such as
+`let seconds = if app.paused access.control then 0.0 else access.wall[0].seconds`
+can outlive the access used to compute it.
 
-Use `else if condition:` for chained conditions. Vector methods are qualified through the
-imported module, `vector.Vec3.dot`, not `Vec3.dot`. Rebinding a fresh array from
-a callback result or another name needs `@copy`; an `own` argument is
-spent by the call, so pass `(@copy x)` to keep reading it.
-Parenthesize negative argument literals and bitwise-or array elements; use do
-for statement-bearing case arms and `else if` for chained guards. Compare record
-fields explicitly. Recursive functions combining `own` array parameters with
+Parenthesize a constructor application such as `($Just first)`
+in a curried call. Use `else if condition:` for chained conditions.
+Qualify vector methods through the imported module, as in `vector.Vec3.dot`.
+An `own` argument is spent by the call. Pass `(@copy x)` if you need to keep
+reading the old value. Parenthesize negative argument literals and
+bitwise-or array elements. Compare record fields explicitly.
+Recursive functions combining `own` array parameters with
 callback parameters can fail with `type_mismatch`; rewrite bounded walks
 (such as `ai/bt.tick`) iteratively over an explicit local stack array. Keep
 generated constant caches modest and build discardable

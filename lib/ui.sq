@@ -233,14 +233,14 @@ pub func measure (face: font.Font) => func (codes: &[U32]) => func (size: F32) =
     width := self + (font.glyph face code).advance * size
   return width
 
-// Push text glyphs directly into a caller-owned sprite pool.
-pub func text_into (face: font.Font)
+// Keep the final pen position so centring only needs one glyph lookup.
+func write_text (face: font.Font)
   -> (codes: &[U32])
   -> (x: F32)
   -> (baseline: F32)
   -> (size: F32)
   -> (color: Vec4)
-  -> (out: own #[render.Sprite]): #[render.Sprite] =>
+  -> (out: own #[render.Sprite]): (#[render.Sprite], F32) =>
     let pen = x
     for code in codes:
       let glyph = font.glyph face code
@@ -252,6 +252,17 @@ pub func text_into (face: font.Font)
           color, material: face.material, parameters: none,
         })
       pen := self + glyph.advance * size
+    return (out, pen)
+
+// Push text glyphs directly into a caller-owned sprite pool.
+pub func text_into (face: font.Font)
+  -> (codes: &[U32])
+  -> (x: F32)
+  -> (baseline: F32)
+  -> (size: F32)
+  -> (color: Vec4)
+  -> (out: own #[render.Sprite]): #[render.Sprite] =>
+    let (out, _) = write_text face codes x baseline size color out
     return out
 
 // Push centred text glyphs directly into `out` in a single glyph lookup pass.
@@ -262,22 +273,11 @@ pub func centred_into (face: font.Font)
   -> (size: F32)
   -> (color: Vec4)
   -> (out: own #[render.Sprite]): #[render.Sprite] =>
-    let scratch: #[render.Sprite] = #[]
-    let width = 0.0
-    for code in codes:
-      let glyph = font.glyph face code
-      if glyph.width > 0.0:
-        scratch := self.push ($render.Sprite {
-          x: width + glyph.left * size, y: baseline + glyph.top * size,
-          width: glyph.width * size, height: glyph.height * size,
-          u0: glyph.u0, v0: glyph.v0, u1: glyph.u1, v1: glyph.v1,
-          color, material: face.material, parameters: none,
-        })
-      width := self + glyph.advance * size
+    let start = out.length
+    let (out, width) = write_text face codes 0.0 baseline size color out
     let shift = middle - width * 0.5
-    for sprite in scratch:
-      sprite.x := self + shift
-      out := self.push sprite
+    for i in start..out.length:
+      out[i].x := self + shift
     return out
 
 // Push shadowed text (all shadows then foregrounds) in a single glyph pass.
@@ -661,35 +661,49 @@ pub func live (made: tree.Node) =>
   made.live := vocabulary.live_polite
   return made
 
-// A menu's `control` as a node: a button, a switch for a toggle, a slider,
-// or a spin button through a choice's options, its value in `words` (what
-// the row shows).
-pub func control_node (labels: &[U32])
+// The displayed option and spoken value must agree, including for a stale
+// selection. A missing option disables the control.
+pub func selected_option (pool: &[tree.Span]) -> (options: tree.Span) -> (chosen: U32): Maybe (U32, tree.Span) =>
+  if options.count == 0 or options.start >= pool.length:
+    return $Nothing
+  let index = min chosen (options.count - 1)
+  if index >= pool.length - options.start:
+    return $Nothing
+  return $Just (index, pool[options.start + index])
+
+func describe_control (labels: &[U32])
   -> (options_pool: &[tree.Span])
   -> (id: U32)
   -> (parent: U32)
   -> (control: Control)
   -> (words: &[U32])
-  -> (rect: Rect) =>
-    case control of
-      $Button { label } => button_node id parent (tree.text labels label) rect
-      $Toggle { label, on } => switch_node id parent (tree.text labels label) on rect
-      $Slider {
-        label,
-        value,
-        low,
-        high,
-        step: size,
-      } => slider_node id parent (tree.text labels label) value low high size words rect
-      $Choice { label, options, chosen } => do:
-        let name = tree.text labels label
-        if options.count == 0 or options.start >= options_pool.length:
-          break disabled_when true (spin_node id parent name 0.0 0.0 0.0 1.0 (&tree.no_text[..0]) rect)
-        let current = min chosen (options.count - 1)
-        if current >= options_pool.length - options.start:
-          break disabled_when true (spin_node id parent name 0.0 0.0 0.0 1.0 (&tree.no_text[..0]) rect)
-        let option_span = options_pool[options.start + current]
-        break spin_node id parent name (U32.to_f32 current) 0.0 (U32.to_f32 (options.count - 1)) 1.0 (tree.text labels option_span) rect
+  -> (slider_text: tree.Span)
+  -> (rect: Rect): (tree.Node, tree.Span) =>
+    let name = tree.text labels (label control)
+    return case control of
+      $Button _ => (button_node id parent name rect, tree.no_span)
+      $Toggle { on } => (switch_node id parent name on rect, tree.no_span)
+      $Slider { value, low, high, step: size } =>
+        (slider_node id parent name value low high size words rect, slider_text)
+      $Choice { options, chosen } => do:
+        let $Just (index, selected) = selected_option options_pool options chosen else:
+          let empty = spin_node id parent name 0.0 0.0 0.0 1.0 (&tree.no_text[..0]) rect
+          break (disabled_when true empty, tree.no_span)
+        let current = U32.to_f32 index
+        let last = U32.to_f32 (options.count - 1)
+        break (spin_node id parent name current 0.0 last 1.0 (tree.text labels selected) rect, selected)
+
+// A node that borrows its name, choice or formatted slider text for this call.
+pub func control_node labels -> options_pool -> id -> parent -> control -> words -> rect =>
+  let (node, _) = describe_control labels options_pool id parent control words tree.no_span rect
+  return node
+
+// Retain the spans in the frame pool. Only sliders need a formatted value
+// added to that pool. Choices already point at their spoken option.
+pub func stored_control (labels: &[U32]) -> options_pool -> id -> parent -> control -> (slider_text: tree.Span) -> rect =>
+  let words = tree.text labels slider_text
+  let (node, value) = describe_control labels options_pool id parent control words slider_text rect
+  return tree.stored_node node (label control) tree.no_span value
 
 pub func set (control: Control) => func (value: F32) =>
   if not (is_finite value):
