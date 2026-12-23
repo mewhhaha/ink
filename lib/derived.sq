@@ -25,9 +25,9 @@ pub type Cache value is data = $Cache {
   stamp: Stamp, computes: U32, hits: U32, cause: Cause,
 }
 
-pub func clock (region: U32) => func (origin: U32) => $Clock { region, origin, sequence: 0 }
+pub func clock (region: U32) -> (origin: U32) => $Clock { region, origin, sequence: 0 }
 
-pub func branch (origin: U32) => func (before: Clock) =>
+pub func branch (origin: U32) -> (before: Clock) =>
   if origin == before.origin:
     return @panic "derived branch needs a fresh origin"
   return clock before.region origin
@@ -38,25 +38,25 @@ pub func issue (before: Clock) =>
   let next = $Clock { region: before.region, origin: before.origin, sequence: before.sequence + 1 }
   return (next, $Stamp { region: next.region, origin: next.origin, sequence: next.sequence })
 
-pub func same (a: Stamp) =>
-  func (b: Stamp) => a.region == b.region and a.origin == b.origin and a.sequence == b.sequence
+pub func same (a: Stamp)
+  -> (b: Stamp) => a.region == b.region and a.origin == b.origin and a.sequence == b.sequence
 
-pub func source (key: U32) => func value => func clock =>
+pub func source (key: U32) -> value -> clock =>
   let (clock, stamp) = issue clock
   return (clock, $Source { key, stamp, value })
 
 // Replace the value, not its old stamp. Installing an explicitly retained value
 // therefore issues a new revision in the current world.
-pub func replace value => func (before: Source value) => func clock => source before.key value clock
+pub func replace value -> (before: Source value) -> clock => source before.key value clock
 
-pub func replace_equal equal => func value => func (before: Source value) => func clock =>
+pub func replace_equal equal -> value -> (before: Source value) -> clock =>
   if equal before.value value:
     return (clock, before)
   return replace value before clock
 
 pub func dependency (source: Source value) => $Dependency { key: source.key, stamp: source.stamp }
 
-pub func result_dependency (key: U32) => func (cache: Cache value) =>
+pub func result_dependency (key: U32) -> (cache: Cache value) =>
   if not (Maybe.is_some cache.value):
     return @panic "derived dependency has no result"
   return $Dependency { key, stamp: cache.stamp }
@@ -78,49 +78,49 @@ pub func increment (value: U32) => if value == 4294967295 then value else value 
 // component field or membership set. Update their Source at the write site;
 // checking the cache does O(dependency count) work, never scans component rows.
 // The pure callback cannot perform ECS effects or hidden reads.
-pub func evaluate (clock: Clock) => func (dependencies: #[Dependency]) => return
-  func (compute: Unit -> value)
-    -> (before: Cache value)
-    -> (retained: own #[Dependency]): (Clock, Cache value, value, #[Dependency]) =>
-      if dependencies.length > before.capacity:
-        return @panic "derived dependency capacity exceeded"
-      let reason = $Reused
-      let valid = Maybe.is_some before.value
-      if not valid:
-        reason := before.cause
-      else if before.stamp.region != clock.region:
-        valid := false
-        reason := $ForeignRegion
-      else if dependencies.length != retained.length:
-        valid := false
-        reason := $DependenciesChanged
-      for i in 0..dependencies.length:
-        if dependencies[i].stamp.region != clock.region:
-          return @panic "derived dependency belongs to another region"
-        if i > 0:
-          if dependencies[i].key <= dependencies[i - 1].key:
-            return @panic "derived dependency keys must be unique and increasing"
-        if valid:
-          if dependencies[i].key != retained[i].key:
-            valid := false
-            reason := $DependenciesChanged
-          else if not (same dependencies[i].stamp retained[i].stamp):
-            valid := false
-            reason := $Changed dependencies[i].key
+pub func evaluate (clock: Clock) -> (dependencies: #[Dependency])
+  -> (compute: Unit -> value)
+  -> (before: Cache value)
+  -> (retained: own #[Dependency]): (Clock, Cache value, value, #[Dependency]) =>
+    if dependencies.length > before.capacity:
+      return @panic "derived dependency capacity exceeded"
+    let reason = $Reused
+    let valid = Maybe.is_some before.value
+    if not valid:
+      reason := before.cause
+    else if before.stamp.region != clock.region:
+      valid := false
+      reason := $ForeignRegion
+    else if dependencies.length != retained.length:
+      valid := false
+      reason := $DependenciesChanged
+    for i in 0..dependencies.length:
+      if dependencies[i].stamp.region != clock.region:
+        return @panic "derived dependency belongs to another region"
+      if i > 0:
+        if dependencies[i].key <= dependencies[i - 1].key:
+          return @panic "derived dependency keys must be unique and increasing"
       if valid:
-        let $Just value = before.value else:
-          return @panic "derived cache invariant"
-        before.hits := increment self
-        before.cause := $Reused
-        return (clock, before, value, retained)
-      let value = compute ()
-      let (clock, stamp) = issue clock
-      retained := array.replace_into self dependencies
-      let result = $Cache {
-        capacity: before.capacity, value: $Just value,
-        stamp, computes: increment before.computes, hits: before.hits, cause: reason
-      }
-      return (clock, result, value, retained)
+        if dependencies[i].key != retained[i].key:
+          valid := false
+          reason := $DependenciesChanged
+        else if not (same dependencies[i].stamp retained[i].stamp):
+          valid := false
+          reason := $Changed dependencies[i].key
+    if valid:
+      let $Just value = before.value else:
+        return @panic "derived cache invariant"
+      before.hits := increment self
+      before.cause := $Reused
+      return (clock, before, value, retained)
+    let value = compute ()
+    let (clock, stamp) = issue clock
+    retained := array.replace_into self dependencies
+    let result = $Cache {
+      capacity: before.capacity, value: $Just value,
+      stamp, computes: increment before.computes, hits: before.hits, cause: reason
+    }
+    return (clock, result, value, retained)
 
 // Dependency adjacency is flat and caller-owned. Return one independent flat
 // order array; no per-node owning arrays survive as inline graph elements.
