@@ -52,9 +52,12 @@ uses the selected option itself, without its arrows.
 `Array T` (`#[T]`) is a dynamic contiguous array permitting indexed writes,
 `@storage.push`, `@storage.pop`, and `@storage.truncate` when uniquely owned;
 `#[N; T]` fixes the length statically. Declare every owner independently.
-`@freeze` produces an O(1) read-only `*T` handle; `@copy` makes
-independent outer storage; copy nested payloads under an explicit policy when
-rows contain spans, links or views.
+`@freeze` produces an O(1) read-only `*T` handle. `rows.copy` and
+`@copy rows` copy owned arrays recursively. Two positions holding the same
+writable array become two independent rows. A view, span or link inside a
+row still refers to its original storage. Collecting `#[row | row <- rows]`
+only creates a new outer array. For a stream of rows that need separate
+edits, write `#[row.copy | row <- source]`.
 
 Keep the owner when a helper returns its input unchanged. For example,
 `(let handled, line) := ui.edit line code` gives the line back for every key.
@@ -78,8 +81,9 @@ into an independent outer array. Nested borrowed data still needs its owner.
 `array.slice start count values` instead copies a range specified by count.
 
 Use `%[T]` for a packed stream consumed in order and `~[T]` for a sequence
-you plan to slice, concatenate or branch. An explicit `@copy` of a sequence
-shares storage until an edit. Declare these parameter types on functions
+you plan to slice, concatenate or branch. A sequence of flat values shares
+its tree until an edit. Copying a sequence of writable arrays also copies
+each array. Declare these parameter types on functions
 that loop over them. With an unconstrained parameter, Squid can lower
 `for edit in edits` to an unavailable `.iter` member. Check an empty borrowed
 range with `view.is_empty`.
@@ -2108,9 +2112,10 @@ Concrete result/reader types matter across imported generic boundaries. Use real
 Maybe/Array/row contracts when early empty constructors or generic reads leave
 payload evidence open. A result annotation such as
 `let number: U32 = from value` selects a conversion at its definition.
-A later use can also select it. With several possible results and no clue
-from the caller, annotate the result. Keep concrete F32 and U32 conversions
-at saved packet boundaries to show their representation.
+The function result can also select it. In `lanes.integer`, the F32
+parameter and U32 result fix both conversions. The check
+`value == from number` converts the decoded count back to F32 to ensure
+it survived the round trip. Keep this check before using a saved count.
 
 `for i in 0..work.costs.length:` can update `work.costs[i]` in place. A return
 such as `return (work, $Row { cost: work.costs[i] })` can take a scalar snapshot
