@@ -28,10 +28,12 @@ const drag_distance: F32 = 6.0
 
 pub type State is data = $State {
   active: Bool, dragging: Bool, marked: Bool, filming: Bool, film_changed: Bool,
+  // The toggle key that is down, so its repeats do nothing.
+  held: U32,
   x: F32, y: F32, end_x: F32, end_y: F32, until: F32,
 }
 pub const off = $State {
-  active: false, dragging: false, marked: false, filming: false, film_changed: false,
+  active: false, dragging: false, marked: false, filming: false, film_changed: false, held: 0,
   x: 0.0, y: 0.0, end_x: 0.0, end_y: 0.0, until: 0.0,
 }
 
@@ -42,18 +44,25 @@ pub type Box is data = $Box { x: F32, y: F32, width: F32, height: F32, color: Ve
 // is where the event happened.
 pub func receive (state: State) -> (x: F32) -> (y: F32) -> (ev: events.Event): State =>
   if let $events.KeyDown code = ev:
-    if code == toggle_key:
+    let repeated = code == state.held
+    if code == toggle_key or code == film_key:
+      state.held := code
+    if code == toggle_key and not repeated:
       let next = off
       next.active := not state.active
-      next.film_changed := state.filming
+      next.film_changed := state.filming or state.film_changed
+      next.held := code
       return next
     if state.active and code == mark_key and not state.dragging:
       state.dragging := true
       state.x := x
       state.y := y
-    if state.active and code == film_key:
+    if state.active and code == film_key and not repeated:
       state.filming := not state.filming
       state.film_changed := true
+  if let $events.KeyUp code = ev:
+    if code == state.held:
+      state.held := 0
   if state.dragging:
     state.end_x := x
     state.end_y := y
@@ -63,6 +72,7 @@ pub func receive (state: State) -> (x: F32) -> (y: F32) -> (ev: events.Event): S
         state.marked := true
   if let $events.FocusLost = ev:
     state.dragging := false
+    state.held := 0
   return state
 
 func area (state: State): (F32, F32, F32, F32) =>
@@ -72,14 +82,18 @@ func area (state: State): (F32, F32, F32, F32) =>
     return (state.x, state.y, 0.0, 0.0)
   return (min state.x state.end_x, min state.y state.end_y, max 1.0 width, max 1.0 height)
 
-// Send what the player asked for since the last frame.
+func has_room (requests: services.Services): Bool =>
+  return requests.outbox.length + requests.waiting.length < services.max_requests
+
+// Send what the player asked for since the last frame. A full queue takes
+// nothing, so the request stays for a later frame.
 pub func send (state: State) -> (seconds: F32) -> (requests: own services.Services): (State, services.Services) =>
-  if state.marked:
+  if state.marked and has_room requests:
     let (x, y, width, height) = area state
     requests := services.tell self protocol.service_devtools protocol.devtools_op_mark x y width height #[]
     state.marked := false
     state.until := seconds + notice_seconds
-  if state.film_changed:
+  if state.film_changed and has_room requests:
     let interval = if state.filming then film_interval else 0.0
     requests := services.tell self protocol.service_devtools protocol.devtools_op_film interval 0.0 0.0 0.0 #[]
     state.film_changed := false
