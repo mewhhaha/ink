@@ -1191,6 +1191,10 @@ pub fn check(w: &Workload, size: usize, v: &[f64]) {
         "../tests/perf/adapters.sq" => {
             match entry {
                 "simulation_colliders" => eq(vec![s * 11., sum]),
+                "review_marks" => {
+                    let widths: usize = (0..size).map(|i| i % 100 + 10).sum();
+                    eq(vec![s, widths as f64, 8. * s]);
+                }
                 "scoped_parents" => {
                     let sum: usize = (0..size)
                         .map(|i| if i % 16 == 0 { size } else { i - i % 16 })
