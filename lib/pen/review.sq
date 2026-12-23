@@ -1,0 +1,138 @@
+//! Lets a player point at the running game: F7 turns review on, F4 marks a point or a dragged area and F8 films.
+//!
+//! Developer tools own one [`State`]. Pen saves the pictures and hands them to
+//! whoever waits with `pen live mark`. The caller draws [`boxes`] with any flat
+//! sprite material and may show [`label`] in its own font.
+//!
+//! ```squid
+//! import * as events from "ink/events"
+//! import * as review from "ink/pen/review"
+//! let state = review.receive review.off 40.0 30.0 ($events.KeyDown review.toggle_key)
+//! review.label state 0.0 // => "REVIEW"
+//! ```
+
+import { Vec4 } from "std/vector"
+import * as protocol from "pen/protocol"
+import * as events from "../events"
+import * as math from "../math"
+import * as services from "../services"
+
+pub const toggle_key: U32 = 0x110207
+pub const mark_key: U32 = 0x110204
+pub const film_key: U32 = 0x110208
+// Ten pictures a second show motion without flooding the disk.
+const film_interval: F32 = 6.0
+const notice_seconds: F32 = 1.6
+// A shaky tap is still a point, in output pixels.
+const drag_distance: F32 = 6.0
+
+pub type State is data = $State {
+  active: Bool, dragging: Bool, marked: Bool, filming: Bool, film_changed: Bool,
+  // The toggle key that is down, so its repeats do nothing.
+  held: U32,
+  x: F32, y: F32, end_x: F32, end_y: F32, until: F32,
+}
+pub const off = $State {
+  active: false, dragging: false, marked: false, filming: false, film_changed: false, held: 0,
+  x: 0.0, y: 0.0, end_x: 0.0, end_y: 0.0, until: 0.0,
+}
+
+// A solid rectangle in output pixels, from its top left corner.
+pub type Box is data = $Box { x: F32, y: F32, width: F32, height: F32, color: Vec4 }
+
+// Keys never reach the game's own bindings through this module. The pointer
+// is where the event happened.
+pub func receive (state: State) -> (x: F32) -> (y: F32) -> (ev: events.Event): State =>
+  if let $events.KeyDown code = ev:
+    let repeated = code == state.held
+    if code == toggle_key or code == film_key:
+      state.held := code
+    if code == toggle_key and not repeated:
+      let next = off
+      next.active := not state.active
+      next.film_changed := state.filming or state.film_changed
+      next.held := code
+      return next
+    if state.active and code == mark_key and not (state.dragging or state.marked):
+      state.dragging := true
+      state.x := x
+      state.y := y
+    if state.active and code == film_key and not repeated:
+      state.filming := not state.filming
+      state.film_changed := true
+  if let $events.KeyUp code = ev:
+    if code == state.held:
+      state.held := 0
+  if state.dragging:
+    state.end_x := x
+    state.end_y := y
+    if let $events.KeyUp code = ev:
+      if code == mark_key:
+        state.dragging := false
+        state.marked := true
+  if let $events.FocusLost = ev:
+    state.dragging := false
+    state.held := 0
+  return state
+
+func area (state: State): (F32, F32, F32, F32) =>
+  let width = abs (state.end_x - state.x)
+  let height = abs (state.end_y - state.y)
+  if width < drag_distance and height < drag_distance:
+    return (state.x, state.y, 0.0, 0.0)
+  return (min state.x state.end_x, min state.y state.end_y, max 1.0 width, max 1.0 height)
+
+func has_room (requests: services.Services): Bool =>
+  return requests.outbox.length + requests.waiting.length < services.max_requests
+
+func is_devtools (request: services.Request) -> (operation: U32): Bool =>
+  return request.service == protocol.service_devtools and request.operation == operation
+
+// The queue drops a request equal to an unanswered one. A start, a stop and a
+// second start, or two marks of one place, must not overlap.
+func pending (requests: services.Services) -> (operation: U32): Bool =>
+  for request in requests.outbox:
+    if is_devtools request operation:
+      return true
+  for request in requests.waiting:
+    if is_devtools request operation:
+      return true
+  return false
+
+// Send what the player asked for since the last frame. A full queue takes
+// nothing, so the request stays for a later frame.
+pub func send (state: State) -> (seconds: F32) -> (requests: own services.Services): (State, services.Services) =>
+  if state.marked and has_room requests and not (pending requests protocol.devtools_op_mark):
+    let (x, y, width, height) = area state
+    requests := services.tell self protocol.service_devtools protocol.devtools_op_mark x y width height #[]
+    state.marked := false
+    state.until := seconds + notice_seconds
+  if state.film_changed and has_room requests and not (pending requests protocol.devtools_op_film):
+    let interval = if state.filming then film_interval else 0.0
+    requests := services.tell self protocol.service_devtools protocol.devtools_op_film interval 0.0 0.0 0.0 #[]
+    state.film_changed := false
+  return (state, requests)
+
+pub func label (state: State) -> (seconds: F32) => return
+  if state.dragging then "MARKING" else if seconds < state.until then "MARKED" else if state.filming then "FILMING" else "REVIEW"
+
+func outline (boxes: own #[Box]) -> (x: F32) -> (y: F32) -> (width: F32) -> (height: F32) -> (edge: F32) -> (color: Vec4): #[Box] =>
+  boxes := self.push ($Box { x: x - edge, y: y - edge, width: width + edge * 2.0, height: edge, color })
+  boxes := self.push ($Box { x: x - edge, y: y + height, width: width + edge * 2.0, height: edge, color })
+  boxes := self.push ($Box { x: x - edge, y, width: edge, height, color })
+  boxes := self.push ($Box { x: x + width, y, width: edge, height, color })
+  return boxes
+
+// The pointer and the last mark. Pen leaves them out of the saved pictures.
+pub func boxes (state: State) -> (x: F32) -> (y: F32) -> (seconds: F32) -> (height: F32): #[Box] =>
+  let out: #[Box] = #[]
+  if not state.active:
+    return out
+  let s = max 1.0 (height / 900.0)
+  let pointer = if state.filming then math.vec4 1.0 0.25 0.2 1.0 else math.vec4 0.23 1.0 0.84 1.0
+  out := outline self (x - 8.0 * s) (y - 8.0 * s) (16.0 * s) (16.0 * s) (2.0 * s) pointer
+  if state.dragging or seconds < state.until:
+    let (left, top, w, h) = area state
+    let around = if w == 0.0 then 12.0 * s else 0.0
+    out := outline self (left - around) (top - around) (w + around * 2.0) (h + around * 2.0) (3.0 * s) (math.vec4 1.0 0.65 0.09 1.0)
+  return out
