@@ -20,9 +20,9 @@ supplies these hooks at composition time.
 
 Use `func` and explicit `return`, curried `->` arguments, `$Constructor`, `true`
 / `false`, and short-circuit `and` / `or`. A result annotation precedes `=>`.
-An ordinary function returns with `return`. Inside a nested `do:`, `break value`
-or `return value` finishes that expression. Use `return[name]` to target the
-enclosing named function.
+An ordinary function returns with `return`. Inside a nested `do:`, `return value`
+finishes that expression. Use `return[name]` to target the enclosing named
+function.
 
 The Pen host passes its response buffer to the application's save and scene
 encoders with `access.response := application.encode_state access (own self)`
@@ -230,7 +230,7 @@ confuses an array with a borrowed view in a polymorphic access record.
 Use an indented suite for a statement `case` arm. It can rebind an outer
 local, return from the enclosing function or yield from a producer. When
 the `case` itself supplies a value, each arm is an expression. In that case
-use `do:` and `break value` for several steps. Destructure named fields
+use `do:` and `return value` for several steps. Destructure named fields
 in patterns such as `$mod.Box { half_w, half_h } =>`.
 
 Multi-line boolean conditions in statement `if ...:` headers can trigger
@@ -2102,8 +2102,8 @@ owner through every path that reaches the next iteration.
 
 In `#for field in #fields t`, `value.(field)` reads the reflected field,
 `value.(field) := expr` updates it in place (including `self`), and expression-position
-`#for field in #fields t:` builds records field-by-field using `break value` and
-`field.default`. `codec.decode_lanes` and `codec.decode_record` use this to derive
+`#for field in #fields t:` builds records field-by-field using `return value` and
+`field.default`; `return[name]` leaves the enclosing function from there. `codec.decode_lanes` and `codec.decode_record` use this to derive
 generic decoders alongside `codec.encode_lanes`, `codec.encode_record`, and
 `codec.lane_count`. Custom lane decoders can still advance a typed cursor with
 `codec.read_lane` when enforcing extra domain ranges or invariants.

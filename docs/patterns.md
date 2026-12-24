@@ -119,13 +119,13 @@ Guarded calls return immediately when finite and invoke `Numeric.non_finite` onl
 import * as numeric from "ink/numeric"
 
 func aim_angle (dy: F32) -> (dx: F32) : F32 ! { numeric.Numeric } =>
-  numeric.safe_atan2 0.0 dy dx
+  return use numeric.safe_atan2 0.0 dy dx
 
 // Dev/CI: trap immediately          | Release: quiet fallback
-let dev_val = numeric.run_strict (func () => aim_angle y x)
-let rel_val = numeric.run_fallback (func () => aim_angle y x)
+let dev_val = numeric.run_strict (func () => return use aim_angle y x)
+let rel_val = numeric.run_fallback (func () => return use aim_angle y x)
 // Playtest telemetry: recover AND record fault site tags
-use (val, sites) <- numeric.run_collecting fault_log (func () => aim_angle y x)
+let (val, sites) = numeric.run_collecting fault_log (func () => return use aim_angle y x)
 ```
 
 ### 4d. Zero-reflection `#for #fields` record boundary guards
@@ -303,7 +303,7 @@ if done:
 import * as rollback from "ink/net/rollback"
 
 (session, let ok) := rollback.receive (&packet[0..packet.length]) session
-let (session, state, ring, outcome) =
+(session, state, ring, let outcome) :=
   rollback.advance rollback.repeat_last step save load checksum (&local_input[0..lanes]) session state ring
 let out_packet = rollback.encode session peer_id 1
 ```
