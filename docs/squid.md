@@ -20,9 +20,9 @@ supplies these hooks at composition time.
 
 Use `func` and explicit `return`, curried `->` arguments, `$Constructor`, `true`
 / `false`, and short-circuit `and` / `or`. A result annotation precedes `=>`.
-An ordinary function returns with `return`. Inside a nested `do:`, `break value`
-or `return value` finishes that expression. Use `return[name]` to target the
-enclosing named function.
+An ordinary function returns with `return`. Inside a nested `do:`, `return value`
+finishes that expression. Use `return[name]` to target the enclosing named
+function.
 
 The Pen host passes its response buffer to the application's save and scene
 encoders with `access.response := application.encode_state access (own self)`
@@ -230,7 +230,7 @@ confuses an array with a borrowed view in a polymorphic access record.
 Use an indented suite for a statement `case` arm. It can rebind an outer
 local, return from the enclosing function or yield from a producer. When
 the `case` itself supplies a value, each arm is an expression. In that case
-use `do:` and `break value` for several steps. Destructure named fields
+use `do:` and `return value` for several steps. Destructure named fields
 in patterns such as `$mod.Box { half_w, half_h } =>`.
 
 Multi-line boolean conditions in statement `if ...:` headers can trigger
@@ -599,7 +599,7 @@ import * as handles from "ink/handles"
 type Item is data = $Item
 io item () : U32 => return do:
   let values: handles.Store [Item, U32] = handles.empty $Item 7 1 8
-  let (found, values) = handles.insert $Item 42 values
+  (let found, values) := handles.insert $Item 42 values
   let $Just target = found else:
     return 0
   return Maybe.unwrap_or 0 (handles.get target values)
@@ -629,8 +629,8 @@ io component () : U32 => return do:
   let entity_meta = ecs.metadata 1
   let values: ecs.Pool U32 = ecs.pool ()
   let value_meta = ecs.metadata 1
-  let (id, alive, entity_meta) = ecs.spawn alive entity_meta
-  let (values, value_meta) = ecs.insert alive values value_meta id 17
+  (let id, alive, entity_meta) := ecs.spawn alive entity_meta
+  (values, value_meta) := ecs.insert alive values value_meta id 17
   return Maybe.unwrap_or 0 (ecs.read values id)
 ```
 
@@ -1702,11 +1702,11 @@ io mesh_frames (): #[F32] =>
   let looks = #[$Just ($render.Appearance { mesh: 0, material: 1 })]
   let stream = cache.stream ()
   let frame = render.empty_frame ()
-  let (stream, frame) = cache.update_emit current previous looks 0.0 #[] stream frame
+  (stream, frame) := cache.update_emit current previous looks 0.0 #[] stream frame
   let first = frame.draws[0].matrix.wx
-  let (stream, frame) = cache.update_emit current previous looks 0.5 #[0] stream (render.begin_frame frame)
+  (stream, frame) := cache.update_emit current previous looks 0.5 #[0] stream (render.begin_frame frame)
   let second = frame.draws[0].matrix.wx
-  let (_, frame) = cache.update_emit current previous looks 0.5 #[] stream (render.begin_frame frame)
+  (_, frame) := cache.update_emit current previous looks 0.5 #[] stream (render.begin_frame frame)
   return #[first, second, frame.draws[0].matrix.wx]
 ```
 
@@ -1751,11 +1751,11 @@ io scene_draws (): #[U32] =>
   let changed: #[U32] = #[]
   let dirty = #[0]
   let frame = render.empty_frame ()
-  let (scene, changed, frame) = instances.scene_block true (&nodes[0..3]) (&dirty[0..0]) scene changed frame
+  (scene, changed, frame) := instances.scene_block true (&nodes[0..3]) (&dirty[0..0]) scene changed frame
   let count = frame.updates.length
   nodes[0].visible := false
   frame := render.begin_frame self
-  let (_, changed, frame) = instances.scene_block false (&nodes[0..3]) (&dirty[0..1]) scene changed frame
+  (_, changed, frame) := instances.scene_block false (&nodes[0..3]) (&dirty[0..1]) scene changed frame
   return #[count, changed.length, frame.updates.length, frame.removed[0]]
 ```
 
@@ -1844,11 +1844,11 @@ io tracked_draws (): #[U32] =>
   let frame = render.empty_frame ()
   current := ecs.put_row alive self 0 (transform.from_xyz 2.0 0.0 0.0)
   looks := ecs.put_row alive self 0 ($render.Appearance { mesh: 0, material: 0 })
-  let (ok, state, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
+  (let ok, state, frame) := instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   let count = frame.updates.length
-  let (looks, _, log, meta) = ecs.remove_tracked looks revision log meta 0
+  (looks, _, log, meta) := ecs.remove_tracked looks revision log meta 0
   frame := render.begin_frame self
-  let (next_ok, _, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
+  (let next_ok, _, frame) := instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   if not (ok and next_ok):
     return @panic "unsupported retained frame"
   return #[count, frame.updates.length, frame.removed.length]
@@ -2102,8 +2102,8 @@ owner through every path that reaches the next iteration.
 
 In `#for field in #fields t`, `value.(field)` reads the reflected field,
 `value.(field) := expr` updates it in place (including `self`), and expression-position
-`#for field in #fields t:` builds records field-by-field using `break value` and
-`field.default`. `codec.decode_lanes` and `codec.decode_record` use this to derive
+`#for field in #fields t:` builds records field-by-field using `return value` and
+`field.default`; `return[name]` leaves the enclosing function from there. `codec.decode_lanes` and `codec.decode_record` use this to derive
 generic decoders alongside `codec.encode_lanes`, `codec.encode_record`, and
 `codec.lane_count`. Custom lane decoders can still advance a typed cursor with
 `codec.read_lane` when enforcing extra domain ranges or invariants.
