@@ -164,7 +164,7 @@ pub fn emit(s: &Shape, p: &Plan, specialize: bool) -> Result<String> {
                     format!("{} v{i}", scalar(&f.ty).unwrap().0),
                 ]);
             }
-            encode.push(format!("    break #[{}]", words.join(", ")));
+            encode.push(format!("    return #[{}]", words.join(", ")));
         } else {
             for (i, _, _) in &fs {
                 encode.push(format!("    let payload{i} = _derive_codec.encode v{i}"));
@@ -196,7 +196,7 @@ pub fn emit(s: &Shape, p: &Plan, specialize: bool) -> Result<String> {
                     encode.push(format!("    cursor := self + 2 + payload{i}.length"));
                 }
             }
-            encode.push("    break out".into());
+            encode.push("    return out".into());
         }
         push(
             &mut decode,

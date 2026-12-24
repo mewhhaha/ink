@@ -599,7 +599,7 @@ import * as handles from "ink/handles"
 type Item is data = $Item
 io item () : U32 => return do:
   let values: handles.Store [Item, U32] = handles.empty $Item 7 1 8
-  let (found, values) = handles.insert $Item 42 values
+  (let found, values) := handles.insert $Item 42 values
   let $Just target = found else:
     return 0
   return Maybe.unwrap_or 0 (handles.get target values)
@@ -629,8 +629,8 @@ io component () : U32 => return do:
   let entity_meta = ecs.metadata 1
   let values: ecs.Pool U32 = ecs.pool ()
   let value_meta = ecs.metadata 1
-  let (id, alive, entity_meta) = ecs.spawn alive entity_meta
-  let (values, value_meta) = ecs.insert alive values value_meta id 17
+  (let id, alive, entity_meta) := ecs.spawn alive entity_meta
+  (values, value_meta) := ecs.insert alive values value_meta id 17
   return Maybe.unwrap_or 0 (ecs.read values id)
 ```
 
@@ -1702,11 +1702,11 @@ io mesh_frames (): #[F32] =>
   let looks = #[$Just ($render.Appearance { mesh: 0, material: 1 })]
   let stream = cache.stream ()
   let frame = render.empty_frame ()
-  let (stream, frame) = cache.update_emit current previous looks 0.0 #[] stream frame
+  (stream, frame) := cache.update_emit current previous looks 0.0 #[] stream frame
   let first = frame.draws[0].matrix.wx
-  let (stream, frame) = cache.update_emit current previous looks 0.5 #[0] stream (render.begin_frame frame)
+  (stream, frame) := cache.update_emit current previous looks 0.5 #[0] stream (render.begin_frame frame)
   let second = frame.draws[0].matrix.wx
-  let (_, frame) = cache.update_emit current previous looks 0.5 #[] stream (render.begin_frame frame)
+  (_, frame) := cache.update_emit current previous looks 0.5 #[] stream (render.begin_frame frame)
   return #[first, second, frame.draws[0].matrix.wx]
 ```
 
@@ -1751,11 +1751,11 @@ io scene_draws (): #[U32] =>
   let changed: #[U32] = #[]
   let dirty = #[0]
   let frame = render.empty_frame ()
-  let (scene, changed, frame) = instances.scene_block true (&nodes[0..3]) (&dirty[0..0]) scene changed frame
+  (scene, changed, frame) := instances.scene_block true (&nodes[0..3]) (&dirty[0..0]) scene changed frame
   let count = frame.updates.length
   nodes[0].visible := false
   frame := render.begin_frame self
-  let (_, changed, frame) = instances.scene_block false (&nodes[0..3]) (&dirty[0..1]) scene changed frame
+  (_, changed, frame) := instances.scene_block false (&nodes[0..3]) (&dirty[0..1]) scene changed frame
   return #[count, changed.length, frame.updates.length, frame.removed[0]]
 ```
 
@@ -1844,11 +1844,11 @@ io tracked_draws (): #[U32] =>
   let frame = render.empty_frame ()
   current := ecs.put_row alive self 0 (transform.from_xyz 2.0 0.0 0.0)
   looks := ecs.put_row alive self 0 ($render.Appearance { mesh: 0, material: 0 })
-  let (ok, state, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
+  (let ok, state, frame) := instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   let count = frame.updates.length
-  let (looks, _, log, meta) = ecs.remove_tracked looks revision log meta 0
+  (looks, _, log, meta) := ecs.remove_tracked looks revision log meta 0
   frame := render.begin_frame self
-  let (next_ok, _, frame) = instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
+  (let next_ok, _, frame) := instances.adaptive (ecs.rows current) (ecs.rows previous) (ecs.rows looks) 1.0 #[] log meta state frame
   if not (ok and next_ok):
     return @panic "unsupported retained frame"
   return #[count, frame.updates.length, frame.removed.length]

@@ -128,7 +128,7 @@ fn dataflow_dependency_order_results_and_effect_rejection() {
     }
     let path = root().join("tests/native_effectful.sq");
     let source = format!(
-        "type Observed is effect = U32 -> U32\nfunc twice (x: U32) => return Observed x\nfunc next (x: U32) => return x + 1\nfunc sum (a: U32) -> (b: U32) => return a + b\n{}\nio run (x: U32) => return do (@effect.provider Observed (func n => return n)):\n  return prepared x\n",
+        "type Observed is effect = U32 -> U32\nfunc twice (x: U32) => return use Observed x\nfunc next (x: U32) => return x + 1\nfunc sum (a: U32) -> (b: U32) => return a + b\n{}\nio run (x: U32) => return do (@effect.provider Observed (func n => return n)):\n  return prepared x\n",
         r.source
     );
     let result = build(

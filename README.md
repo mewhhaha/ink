@@ -34,7 +34,7 @@ import * as math from "ink/math"
 
 io orbit (angle: F32) : Array F32 => return do:
   let p = math.Quat.rotate (math.axis_angle math.up angle) math.forward
-  break #[p.x, p.y, p.z]
+  return #[p.x, p.y, p.z]
 ```
 
 Clone or vendor this repository and map the `ink` alias to `lib/`. In a standalone Squid project (`squid.json`, using Ink's `squid-workspace.yaml`):

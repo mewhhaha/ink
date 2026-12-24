@@ -125,7 +125,7 @@ func aim_angle (dy: F32) -> (dx: F32) : F32 ! { numeric.Numeric } =>
 let dev_val = numeric.run_strict (func () => aim_angle y x)
 let rel_val = numeric.run_fallback (func () => aim_angle y x)
 // Playtest telemetry: recover AND record fault site tags
-let (val, sites) = numeric.run_collecting fault_log (func () => aim_angle y x)
+use (val, sites) <- numeric.run_collecting fault_log (func () => aim_angle y x)
 ```
 
 ### 4d. Zero-reflection `#for #fields` record boundary guards
@@ -163,7 +163,7 @@ if not (query.is_current entity_meta filter metas key query_meta):
   query_meta := next_qm
 
 // Commit batched edits once per phase:
-let (positions, pos_meta) = commands.apply alive positions pos_meta edits
+(positions, pos_meta) := commands.apply alive positions pos_meta edits
 ```
 
 **Avoid:** Retaining `query.source` across structural edits. Keep the query key and selected IDs, then borrow fresh sources.
@@ -225,7 +225,7 @@ import * as cache from "ink/render/cache"
 
 frame := render.begin_frame self
 let dirty = changes.borrow false (&moved_ids[0..moved_ids.length]) (&removed_ids[0..removed_ids.length])
-let (draw_cache, draw_payload) = cache.update_changes cur_poses prev_poses appearances alpha dirty draw_cache draw_payload
+(draw_cache, draw_payload) := cache.update_changes cur_poses prev_poses appearances alpha dirty draw_cache draw_payload
 ```
 
 **Avoid:** Calling `render.empty_frame ()` every frame inside a long-running loop (it drops capacity of every frame vector pool).
@@ -243,11 +243,11 @@ import * as math from "ink/math"
 ui_state := sketch.feed_events (&evs[0..evs.length]) self
 ui := sketch.reuse_into self ui_state viewport time sketch.paper_theme
 ui := sketch.panel "CONTROLS" (math.vec4 24.0 24.0 300.0 320.0) self
-let (play, ui) = sketch.button "PLAY!" ui
-let (vol, ui) = sketch.slider "VOLUME" volume 0.0 1.0 ui
-let (doodle, ui) = sketch.doodle_pad 160.0 doodle ui
+(let play, ui) := sketch.button "PLAY!" ui
+(let vol, ui) := sketch.slider "VOLUME" volume 0.0 1.0 ui
+(doodle, ui) := sketch.doodle_pad 160.0 doodle ui
 ui := sketch.end_panel self
-let (next_state, frame) = sketch.finish_into ui frame
+(let next_state, frame) := sketch.finish_into ui frame
 ```
 
 Use `sketch.finish_with_tree` instead of `finish_into` when publishing accessibility trees or asserting UI behavior in `ink/ui/testing`.
@@ -290,7 +290,7 @@ if done:
   crowd_flow := flow.directions_into self nav_grid
 
 // Single-agent Theta* / 8-way A* reusing `work` buffers:
-let (work, res) = anyangle.search_into work nav_grid start_cell goal_cell 512 true
+(work, let res) := anyangle.search_into work nav_grid start_cell goal_cell 512 true
 ```
 
 ---
@@ -302,7 +302,7 @@ let (work, res) = anyangle.search_into work nav_grid start_cell goal_cell 512 tr
 ```squid
 import * as rollback from "ink/net/rollback"
 
-let (session, ok) = rollback.receive (&packet[0..packet.length]) session
+(session, let ok) := rollback.receive (&packet[0..packet.length]) session
 let (session, state, ring, outcome) =
   rollback.advance rollback.repeat_last step save load checksum (&local_input[0..lanes]) session state ring
 let out_packet = rollback.encode session peer_id 1
@@ -344,7 +344,7 @@ import * as handles from "ink/handles"
 
 type UnitTag is data = $UnitTag
 let store: handles.Store [UnitTag, Vec3] = handles.empty $UnitTag 1 1 64
-let (maybe_h, store) = handles.insert $UnitTag (math.vec3 1.0 0.0 0.0) store
+(let maybe_h, store) := handles.insert $UnitTag (math.vec3 1.0 0.0 0.0) store
 ```
 
 ---
