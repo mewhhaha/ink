@@ -59,6 +59,12 @@ row still refers to its original storage. Collecting `#[row | row <- rows]`
 only creates a new outer array. For a stream of rows that need separate
 edits, write `#[row.copy | row <- source]`.
 
+When compacting a generic queue, use `array.retain` to filter in order or
+`queue := self.swap write read` to move an element into a gap. Assigning
+`queue[write] := queue[read]` leaves the same row in two slots. Squid can
+reject that assignment even if you truncate the queue later. See
+`net/predict.sq` and `task_queue.sq`.
+
 Keep the owner when a helper returns its input unchanged. For example,
 `(let handled, line) := ui.edit line code` gives the line back for every key.
 An ignored key returns `false` and preserves the original caret. Moving the
