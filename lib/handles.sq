@@ -23,10 +23,11 @@ pub type Handle kind is opaque = {
 }
 
 pub type Slot = { dense: U32, origin: U32, generation: U32, live: Bool }
-pub type Metadata = #[U32]
+pub type Metadata = #[3; U32]
 
 // Element payloads are fixed-layout rows; variable data uses caller-owned
 // pools plus spans/borrowed views/links, never owning array fields.
+@[invariant(values.length == owners.length)]
 pub type Store [kind, value] is data = $Store {
   kind: kind,
   values: #[value],
@@ -81,23 +82,24 @@ pub func handle_at (dense: U32) -> (store: Store [kind, value]) =>
 pub func insert (kind: kind)
   -> (value: value)
   -> (store: own Store [kind, value]): (Maybe (Handle kind), Store [kind, value]) =>
-    let slot = store.slots.length
+    let $Store { kind: skind, values, owners, slots, free, meta } = store
+    let slot = slots.length
     let generation = 0
-    if store.free.length > 0:
-      slot := store.free[store.free.length - 1]
-      generation := store.slots[slot].generation
-    else if slot >= store.meta[2]:
-      return ($Nothing, store)
-    let row = { dense: store.values.length, origin: store.meta[1], generation, live: true }
-    if store.free.length > 0:
-      store.free := self.truncate (store.free.length - 1)
-    if slot == store.slots.length:
-      store.slots := self.push row
+    if free.length > 0:
+      slot := free[free.length - 1]
+      generation := slots[slot].generation
+    else if slot >= meta[2]:
+      return ($Nothing, $Store { kind: skind, values, owners, slots, free, meta })
+    let row = { dense: values.length, origin: meta[1], generation, live: true }
+    if free.length > 0:
+      free := self.truncate (free.length - 1)
+    if slot == slots.length:
+      slots := self.push row
     else:
-      store.slots[slot] := row
-    store.owners := self.push slot
-    store.values := self.push value
-    return ($Just ($Handle { kind, region: store.meta[0], origin: store.meta[1], slot, generation }), store)
+      slots[slot] := row
+    owners := self.push slot
+    values := self.push value
+    return ($Just ($Handle { kind, region: meta[0], origin: meta[1], slot, generation }), $Store { kind: skind, values, owners, slots, free, meta })
 
 pub func set (handle: Handle kind)
   -> (value: value)
@@ -111,19 +113,20 @@ pub func remove (handle: Handle kind)
   -> (store: own Store [kind, value]): (Bool, Store [kind, value]) =>
     let $Just at = index handle store else:
       return (false, store)
-    let last = store.values.length - 1
-    let owner = store.owners[last]
-    store.slots[owner].dense := at
-    store.values[at] := store.values[last]
-    store.owners[at] := owner
-    store.values := self.truncate last
-    store.owners := self.truncate last
-    store.slots[handle.slot].live := false
-    if store.slots[handle.slot].generation < 0xFFFFFFFF:
-      store.slots[handle.slot].generation := store.slots[handle.slot].generation + 1
-      if store.slots[handle.slot].generation < 0xFFFFFFFF:
-        store.free := self.push handle.slot
-    return (true, store)
+    let $Store { kind, values, owners, slots, free, meta } = store
+    let last = values.length - 1
+    let owner = owners[last]
+    slots[owner].dense := at
+    values := @storage.swap self at last
+    owners[at] := owner
+    values := self.truncate last
+    owners := self.truncate last
+    slots[handle.slot].live := false
+    if slots[handle.slot].generation < 0xFFFFFFFF:
+      slots[handle.slot].generation := slots[handle.slot].generation + 1
+      if slots[handle.slot].generation < 0xFFFFFFFF:
+        free := self.push handle.slot
+    return (true, $Store { kind, values, owners, slots, free, meta })
 
 pub func values (store: Store [kind, value]) => &store.values[..]
 pub func count (store: Store [kind, value]) => store.values.length
@@ -222,18 +225,19 @@ pub func decode (kind: kind)
     if cursor != words.length:
       return (false, destination)
     // Publish only after validating the complete existing version-1 image.
-    destination.values := self.truncate 0
-    destination.owners := self.truncate 0
-    destination.slots := self.truncate 0
-    destination.free := self.truncate 0
+    let $Store { kind: skind, values: dst_values, owners: dst_owners, slots: dst_slots, free: dst_free, meta } = destination
+    dst_values := self.truncate 0
+    dst_owners := self.truncate 0
+    dst_slots := self.truncate 0
+    dst_free := self.truncate 0
     for value in values:
-      destination.values := self.push value
+      dst_values := self.push value
     for value in owners:
-      destination.owners := self.push value
+      dst_owners := self.push value
     for value in slots:
-      destination.slots := self.push value
+      dst_slots := self.push value
     for value in available:
-      destination.free := self.push value
+      dst_free := self.push value
     for i in 0..3:
-      destination.meta[i] := words[i + 1]
-    return (true, destination)
+      meta[i] := words[i + 1]
+    return (true, $Store { kind: skind, values: dst_values, owners: dst_owners, slots: dst_slots, free: dst_free, meta })
