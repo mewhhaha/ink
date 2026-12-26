@@ -1022,6 +1022,8 @@ func with_body_columns sources
   -> (woke: #[F32])
   -> consume =>
     let m = movers.length
+    if m > 0x2AAA_AAAA:
+      return @panic "body columns overflow"
     let pos = Array.create (m * 3) 0.0
     let rot = Array.create (m * 4) 0.0
     let vel = Array.create (m * 6) 0.0
@@ -1137,15 +1139,20 @@ func with_contact_rows (dt: F32)
       contact_starts[p + 1] := contact_rows.length
     let found: #[contact.Contact] = contact_rows
     let used = found.length
+    if used > 0x0500_0000 or row_width < 23 or row_width > 32:
+      return @panic "contact row overflow"
     let row_buf = Array.create (used * row_width) 0.0
     let imp_buf = Array.create (used * rigid.impulse_stride) 0.0
     let row_a_ids = Array.create used 0
     let row_b_ids = Array.create used 0
-    let r = 0
     let cache_at = 0
     for p in 0..pair_count:
-      if contact_starts[p] == contact_starts[p + 1]:
+      let start = contact_starts[p]
+      let stop = contact_starts[p + 1]
+      if start == stop:
         continue
+      if stop > used:
+        return @panic "contact row range mismatch"
       let ia = pairs[p * 2]
       let ib = pairs[p * 2 + 1]
       let pa = proxies[ia]
@@ -1163,23 +1170,22 @@ func with_contact_rows (dt: F32)
         if c.a > pa.id or (c.a == pa.id and c.b >= pb.id):
           break
         cache_at := j + 1
-      for at in contact_starts[p]..contact_starts[p + 1]:
+      for at in start..stop:
         let c = found[at]
         let point = c.point
         let normal = c.normal
-        let ro = r * row_width
+        let ro = at * row_width
         if row_width == rigid.compact_stride:
           row_buf := rigid.prepare_row_compact_into bodies iw0 a b normal.x normal.y normal.z point.x point.y point.z c.sep friction restitution ro self
         else:
           row_buf := rigid.prepare_row_into bodies iw0 a b normal.x normal.y normal.z point.x point.y point.z c.sep friction restitution ro self
         let (jn, jtx, jty, jtz) = cache_match_from cache cache_at pa.id pb.id point.x point.y point.z
-        row_a_ids[r] := pa.id
-        row_b_ids[r] := pb.id
-        let io = r * rigid.impulse_stride
+        row_a_ids[at] := pa.id
+        row_b_ids[at] := pb.id
+        let io = at * rigid.impulse_stride
         imp_buf[io] := jn
         imp_buf[io + 1] := jtx * row_buf[ro + 17] + jty * row_buf[ro + 18] + jtz * row_buf[ro + 19]
         imp_buf[io + 2] := jtx * row_buf[ro + 20] + jty * row_buf[ro + 21] + jtz * row_buf[ro + 22]
-        r := self + 1
     return (row_buf, imp_buf, row_a_ids, row_b_ids, iw0)
 
 // Results for the woken dynamic bodies, in mover order, gathered by index
@@ -1581,27 +1587,29 @@ func solve_walked_with_fixed (queries: scene.Queries)
     for k in 0..m:
       let i = movers[k]
       let origin_slot = if compact then k else i
-      if walk_proxies[i].kind == scene.kind_dynamic and awake[i] > 0.0 and not walk_proxies[i].trigger:
-        let body = rigid_at walk_proxies[i].source
+      let wp = walk_proxies[i]
+      if wp.kind == scene.kind_dynamic and awake[i] > 0.0 and not wp.trigger and origin_slot < origins.length:
+        let body = rigid_at wp.source
         if body.continuous:
           let delta = velocities[i] * dt
           let travel = delta.length
-          if travel > walk_proxies[i].inscribed * 0.5 and travel > 0.0001:
+          if travel > wp.inscribed * 0.5 and travel > 0.0001:
             let filter = $scene.Filter {
-              mask: walk_proxies[i].mask,
-              skip: walk_proxies[i].id,
+              mask: wp.mask,
+              skip: wp.id,
               triggers: false,
               walkers: false,
               dynamics: false,
             }
-            if let $Just h = scene.query_cast queries origins[origin_slot] origins[origin_slot] walk_proxies[i].inscribed delta filter:
+            let origin = origins[origin_slot]
+            if let $Just h = scene.query_cast queries origin origin wp.inscribed delta filter:
               if h.depth == 0.0:
                 let shift = delta * max 0.0 (h.time - 0.01 / travel)
-                let (moved_row, next_geom) = scene.shifted_row geometry walk_proxies[i] shift
+                let (moved_row, next_geom) = scene.shifted_row geometry wp shift
                 geometry := next_geom
                 walk_proxies[i] := moved_row
                 shifted := self.push i
-                origins[origin_slot] := origins[origin_slot] + shift
+                origins[origin_slot] := origin + shift
     // Broad phase and body setup need only the stored proxy rows. Resolve
     // borrowed geometry only for candidates that reach narrow phase.
     let proxies = walk_proxies

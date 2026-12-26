@@ -274,6 +274,8 @@ pub func reduce (found: own #[Contact]) -> (n: Vec3) =>
 // Contacts from clipping the incident face against the reference face.
 // `reference` owns the face; the normal leads from the reference polytope out.
 pub func face_contacts (reference: Poly) -> (incident: Poly) -> (face: U32) -> (margin: F32) =>
+  if face >= reference.planes.length:
+    return #[]
   let plane = reference.planes[face]
   let nx = plane.x
   let ny = plane.y
@@ -284,6 +286,8 @@ pub func face_contacts (reference: Poly) -> (incident: Poly) -> (face: U32) -> (
   // Sutherland-Hodgman against each side plane of the reference face, on
   // flat coordinates. A clip emits at most two points per input point.
   let size = ring.length
+  if size > 0x1555_5555:
+    return #[]
   let polygon = Array.create (size * 3) 0.0
   let clipped: #[F32] = #[]
   for k in 0..size:
@@ -295,7 +299,7 @@ pub func face_contacts (reference: Poly) -> (incident: Poly) -> (face: U32) -> (
   let centroid = reference.centers[face]
   let count = ref_ring.length
   for i in 0..count:
-    if size == 0:
+    if size == 0 or size > 0x1555_5555 or polygon.length < size * 3:
       break
     let v0 = reference.verts.at (shapes.ring_vertex reference ref_ring i)
     let v1 = reference.verts.at (shapes.ring_vertex reference ref_ring ((i + 1) % count))
@@ -326,18 +330,26 @@ pub func face_contacts (reference: Poly) -> (incident: Poly) -> (face: U32) -> (
       let dn = mx * qx + my * qy + mz * qz - e
       let behind = dc <= 0.0
       if behind:
+        if out > 0x5555_5554 or out * 3 + 2 >= clipped.length:
+          break
         clipped[out * 3] := cx
         clipped[out * 3 + 1] := cy
         clipped[out * 3 + 2] := cz
         out := self + 1
       // The edge crosses the side plane: emit the crossing too.
       if (if behind then dn > 0.0 else dn <= 0.0):
+        if out > 0x5555_5554 or out * 3 + 2 >= clipped.length:
+          break
         let f = dc / (dc - dn)
         clipped[out * 3] := cx + (qx - cx) * f
         clipped[out * 3 + 1] := cy + (qy - cy) * f
         clipped[out * 3 + 2] := cz + (qz - cz) * f
         out := self + 1
+    if out > 0x5555_5555:
+      break
     let out_floats = out * 3
+    if out_floats > clipped.length:
+      break
     let poly_common = min out_floats polygon.length
     for j in 0..poly_common:
       polygon[j] := clipped[j]
@@ -345,6 +357,8 @@ pub func face_contacts (reference: Poly) -> (incident: Poly) -> (face: U32) -> (
       polygon := self.push clipped[j]
     size := out
   let normal = shapes.face_normal plane
+  if size > 0x5555_5555 or polygon.length < size * 3:
+    return #[]
   let keep = Array.create size 0
   let kept = 0
   for k in 0..size:
@@ -723,14 +737,10 @@ pub func incident_face (poly: Poly) -> (nx: F32) -> (ny: F32) -> (nz: F32): U32 
       inc := i
   return inc
 
-// Is direction n a legitimate contact normal at the triangle's support
-// feature? Face-parallel axes always are; an edge or vertex only when its state
-// on the hull's side is active (2): across smooth or concave seams only the
-// face normal applies, so seams never push sideways.
-pub func feature_valid (m: mesh.Mesh) -> (t: U32) -> (nx: F32) -> (ny: F32) -> (nz: F32): Bool =>
-  let d0 = nx * (mesh.corner m t 0).x + ny * (mesh.corner m t 0).y + nz * (mesh.corner m t 0).z
-  let d1 = nx * (mesh.corner m t 1).x + ny * (mesh.corner m t 1).y + nz * (mesh.corner m t 1).z
-  let d2 = nx * (mesh.corner m t 2).x + ny * (mesh.corner m t 2).y + nz * (mesh.corner m t 2).z
+func feature_valid_corners (m: mesh.Mesh) -> (t: U32) -> (c0: mesh.Point3) -> (c1: mesh.Point3) -> (c2: mesh.Point3) -> (nx: F32) -> (ny: F32) -> (nz: F32): Bool =>
+  let d0 = nx * c0.x + ny * c0.y + nz * c0.z
+  let d1 = nx * c1.x + ny * c1.y + nz * c1.z
+  let d2 = nx * c2.x + ny * c2.y + nz * c2.z
   let top = max d0 (max d1 d2)
   let tolerance = 0.0005
   let on0 = d0 >= top - tolerance
@@ -739,14 +749,28 @@ pub func feature_valid (m: mesh.Mesh) -> (t: U32) -> (nx: F32) -> (ny: F32) -> (
   let count = (if on0 then 1 else 0) + (if on1 then 1 else 0) + (if on2 then 1 else 0)
   if count >= 3:
     return true
+  if t >= m.planes.length or m.planes.length > 0x2492_4924:
+    return false
   let plane = m.planes[t]
   let side = if plane.x * nx + plane.y * ny + plane.z * nz >= 0.0 then 0 else 1
-  let flags = mesh.flags_of m t
+  let flags = m.tris[t * mesh.stride + 3]
   if count == 2:
     let edge = if on0 and on1 then 0 else if on1 and on2 then 1 else 2
     return mesh.edge_state flags edge side == 2
   let vertex = if on0 then 0 else if on1 then 1 else 2
   return mesh.vertex_state flags vertex side == 2
+
+// Is direction n a legitimate contact normal at the triangle's support
+// feature? Face-parallel axes always are; an edge or vertex only when its state
+// on the hull's side is active (2): across smooth or concave seams only the
+// face normal applies, so seams never push sideways.
+pub func feature_valid (m: mesh.Mesh) -> (t: U32) -> (nx: F32) -> (ny: F32) -> (nz: F32): Bool =>
+  if t >= m.planes.length or m.planes.length > 0x2492_4924:
+    return false
+  let c0 = mesh.corner m t 0
+  let c1 = mesh.corner m t 1
+  let c2 = mesh.corner m t 2
+  return feature_valid_corners m t c0 c1 c2 nx ny nz
 
 // Capsule against a static mesh. Normals lead from the mesh to the capsule.
 pub func mesh_capsule (m: mesh.Mesh)
@@ -808,6 +832,8 @@ pub func mesh_capsule (m: mesh.Mesh)
 // One hull against one triangle by the separating axis theorem over the valid
 // axes (see `feature_valid`). Normals lead from the triangle to the hull.
 pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F32): #[Contact] =>
+  if t >= m.planes.length or m.planes.length > 0x2492_4924:
+    return #[]
   let p0 = mesh.corner m t 0
   let p1 = mesh.corner m t 1
   let p2 = mesh.corner m t 2
@@ -835,7 +861,7 @@ pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F3
   for i in 0..poly.planes.length:
     let p = poly.planes[i]
     let s = min (p.x * p0.x + p.y * p0.y + p.z * p0.z) (min (p.x * p1.x + p.y * p1.y + p.z * p1.z) (p.x * p2.x + p.y * p2.y + p.z * p2.z)) - p.w
-    if s > best_h and feature_valid m t (F32.neg p.x) (F32.neg p.y) (F32.neg p.z):
+    if s > best_h and feature_valid_corners m t p0 p1 p2 (F32.neg p.x) (F32.neg p.y) (F32.neg p.z):
       if s > margin:
         return #[]
       best_h := s
@@ -847,8 +873,8 @@ pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F3
   let axis_z = 0.0
   let edge_e = 0
   for e in 0..3:
-    let u = mesh.corner m t e
-    let w = mesh.corner m t ((e + 1) % 3)
+    let u = if e == 0 then p0 else if e == 1 then p1 else p2
+    let w = if e == 0 then p1 else if e == 1 then p2 else p0
     let ex = w.x - u.x
     let ey = w.y - u.y
     let ez = w.z - u.z
@@ -868,7 +894,7 @@ pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F3
         let hull_low = support_min poly.verts ax ay az
         let tri_high = max (ax * p0.x + ay * p0.y + az * p0.z) (max (ax * p1.x + ay * p1.y + az * p1.z) (ax * p2.x + ay * p2.y + az * p2.z))
         let s = hull_low - tri_high
-        if s > best_e and feature_valid m t ax ay az:
+        if s > best_e and feature_valid_corners m t p0 p1 p2 ax ay az:
           if s > margin:
             return #[]
           best_e := s
@@ -880,8 +906,8 @@ pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F3
   if best_e > face_best + 0.002:
     let low_b = support_min poly.verts axis_x axis_y axis_z
     let (b0, b1) = extreme_edge poly (F32.neg axis_x) (F32.neg axis_y) (F32.neg axis_z) (F32.neg low_b)
-    let u = mesh.corner m t edge_e
-    let w = mesh.corner m t ((edge_e + 1) % 3)
+    let u = if edge_e == 0 then p0 else if edge_e == 1 then p1 else p2
+    let w = if edge_e == 0 then p1 else if edge_e == 1 then p2 else p0
     let d1x = w.x - u.x
     let d1y = w.y - u.y
     let d1z = w.z - u.z
@@ -905,8 +931,8 @@ pub func triangle_poly (m: mesh.Mesh) -> (t: U32) -> (poly: Poly) -> (margin: F3
     let inc = incident_face poly rx ry rz
     let polygon = ring_points poly inc
     for e in 0..3:
-      let u = mesh.corner m t e
-      let w = mesh.corner m t ((e + 1) % 3)
+      let u = if e == 0 then p0 else if e == 1 then p1 else p2
+      let w = if e == 0 then p1 else if e == 1 then p2 else p0
       let ex = w.x - u.x
       let ey = w.y - u.y
       let ez = w.z - u.z
