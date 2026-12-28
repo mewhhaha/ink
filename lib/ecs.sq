@@ -24,6 +24,7 @@ const one64: U64 = 1u64
 const all64: U64 = 0xFFFFFFFFFFFFFFFFu64
 const all32: U32 = 0xFFFFFFFF
 const tombstone: U32 = 0xFFFFFFFF
+const direct_sparse_limit: U32 = 4096
 pub const no_entity: U32 = 4294967295
 
 pub type Metadata = #[3; U32]
@@ -34,7 +35,10 @@ pub type Entities is data = $Entities { count: U32, words: #[U64] }
 // 6-word flat Pool (PoolRead is 10 flat words):
 // - flags == 0: dense, hole-free (`extent == values.length`, `meta` empty)
 // - flags == 2: dense with holes (`extent == values.length`, `meta[0]` = live_count, `meta[1..]` = U32 presence words)
-// - flags == 1 (sparse sorted) or 3 (sparse unsorted):
+// - flags == 4 (direct sparse sorted) or 6 (direct sparse unsorted):
+//   `meta[0]` = live_count, `meta[1]` = cap, `meta[2]` = 0,
+//   `meta[3 .. 3 + cap]` = direct ID -> (dense_idx + 1) table, `meta[3 + cap .. 3 + cap + live_count]` = entity IDs.
+// - flags == 1 (hash sparse sorted) or 3 (hash sparse unsorted):
 //   `meta[0]` = live_count, `meta[1]` = cap, `meta[2]` = used,
 //   `meta[3 .. 3 + cap]` = open-addressing buckets, `meta[3 + cap .. 3 + cap + live_count]` = entity IDs.
 pub type Pool a is data = $Pool { extent: U32, flags: U32, meta: #[U32], values: #[a] }
@@ -129,6 +133,9 @@ func next_bucket_cap (wanted: U32): U32 =>
     return 0x80000000
   return 1 << (32 - U32.leading_zeros (wanted - 1))
 
+func use_direct_sparse (id: U32) -> (live_count: U32): Bool =>
+  return id < direct_sparse_limit or (id < 0x10000000 and id < (live_count + 1) * 8)
+
 // Polymorphic over #[U32] and &[U32] so `contains` and `read` stay tiny and
 // inline their dense fast path without any loop in the caller.
 pub func sparse_find meta -> (id: U32): U32 =>
@@ -209,9 +216,38 @@ func rehash_sparse_meta (meta: own #[U32]) -> (next_cap: U32): #[U32] =>
   return build_sparse_meta meta saved_ids next_cap
 
 @[cold]
-func promote_sparse (pool: own Pool a): Pool a =>
+func build_direct_sparse_meta (meta: own #[U32]) -> (ids: #[U32]) -> (cap: U32): #[U32] =>
+  let n = ids.length
+  let total = 3 + cap + n
+  meta := self.truncate 0
+  meta := self.reserve total
+  meta := self.push n
+  meta := self.push cap
+  meta := self.push 0
+  meta := array.extend_zero_u32 cap self
+  meta := self.extend_view (&ids[..n])
+  for k in 0..n:
+    meta[3 + ids[k]] := k + 1
+  return meta
+
+@[cold]
+func grow_direct_sparse_meta (meta: own #[U32]) -> (next_cap: U32): #[U32] =>
+  let n = meta[0]
+  let old_cap = meta[1]
+  let old_base = 3 + old_cap
+  let new_base = 3 + next_cap
+  let extra = next_cap - old_cap
+  meta := array.extend_zero_u32 extra self
+  for k in 0..n:
+    meta[new_base + k] := meta[old_base + k]
+    meta[old_base + k] := 0
+  meta[1] := next_cap
+  return meta
+
+@[cold]
+func promote_sparse (pool: own Pool a) -> (target_id: U32): Pool a =>
   let $Pool { extent, flags, meta, values } = pool
-  if (flags & 1) != 0:
+  if (flags & 5) != 0:
     return $Pool { extent, flags, meta, values }
   let live_count = if flags == 0 then extent else meta[0]
   let kept_ids: #[U32] = Array.with_capacity live_count
@@ -241,6 +277,11 @@ func promote_sparse (pool: own Pool a): Pool a =>
           values := Array.swap self write id
         write := self + 1
     values := self.truncate write
+  let max_id = max target_id (if kept_ids.length > 0 then kept_ids[kept_ids.length - 1] else 0)
+  if use_direct_sparse max_id kept_ids.length:
+    let cap = next_bucket_cap (max 8 (max_id + 1))
+    let next_meta = build_direct_sparse_meta meta kept_ids cap
+    return $Pool { extent, flags: 4, meta: next_meta, values }
   let cap = next_bucket_cap (max 8 ((kept_ids.length + 1) * 2))
   let next_meta = build_sparse_meta meta kept_ids cap
   return $Pool { extent, flags: 1, meta: next_meta, values }
@@ -250,6 +291,8 @@ pub func contains pool -> (id: U32): Bool =>
     return false
   if pool.flags == 0u32:
     return true
+  if (pool.flags & 4u32) != 0u32:
+    return id < pool.meta.at 1u32 and pool.meta.at (3u32 + id) != 0u32
   if pool.flags == 2u32:
     return ((pool.meta.at (1 + (id >> 5)) >> (id & 31)) & 1) != 0u32
   return sparse_find pool.meta id != tombstone
@@ -268,6 +311,13 @@ pub func read pool -> (id: U32): Maybe a =>
     return $Nothing
   if pool.flags == 0u32:
     return $Just (pool.values.at id)
+  if (pool.flags & 4u32) != 0u32:
+    if id >= pool.meta.at 1u32:
+      return $Nothing
+    let entry: U32 = pool.meta.at (3u32 + id)
+    if entry == 0u32:
+      return $Nothing
+    return $Just (pool.values.at (entry - 1u32))
   if pool.flags == 2u32:
     if ((pool.meta.at (1 + (id >> 5)) >> (id & 31)) & 1) != 0u32:
       return $Just (pool.values.at id)
@@ -339,12 +389,49 @@ pub func write_row (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
   if pool.flags == 0:
     pool.values[id] := value
     return pool
+  if (pool.flags & 4) != 0:
+    if id >= pool.meta[1]:
+      return @panic "write requires an existing component"
+    let entry = pool.meta[3 + id]
+    if entry == 0:
+      return @panic "write requires an existing component"
+    pool.values[entry - 1] := value
+    return pool
   if pool.flags == 2:
     if ((pool.meta[1 + (id >> 5)] >> (id & 31)) & 1) == 0:
       return @panic "write requires an existing component"
     pool.values[id] := value
     return pool
   return write_sparse_row pool id value
+
+@[noinline]
+func put_direct_sparse_row (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
+  let $Pool { extent, flags, meta, values } = pool
+  let cap = meta[1]
+  if id < cap:
+    let entry = meta[3 + id]
+    if entry != 0:
+      values[entry - 1] := value
+      return $Pool { extent, flags, meta, values }
+  else:
+    let n = meta[0]
+    if not (use_direct_sparse id n):
+      let hash_cap = next_bucket_cap (max 8 ((n + 1) * 2))
+      meta := rehash_sparse_meta self hash_cap
+      let hash_flags = if flags == 4 then 1 else 3
+      return put_sparse_row ($Pool { extent, flags: hash_flags, meta, values }) id value
+    let next_cap = next_bucket_cap (max 8 (id + 1))
+    meta := grow_direct_sparse_meta self next_cap
+    cap := next_cap
+  let idx = values.length
+  let id_base = 3 + cap
+  let next_flags = if flags == 4 and idx > 0 and id <= meta[id_base + idx - 1] then 6 else flags
+  meta := self.push id
+  values := self.push value
+  meta[3 + id] := idx + 1
+  meta[0] := idx + 1
+  let next_extent = if id + 1 > extent then id + 1 else extent
+  return $Pool { extent: next_extent, flags: next_flags, meta, values }
 
 func put_sparse_row (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
   let $Pool { extent, flags, meta, values } = pool
@@ -391,6 +478,7 @@ func put_sparse_row (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
   let next_extent = if id + 1 > extent then id + 1 else extent
   return $Pool { extent: next_extent, flags: next_flags, meta, values }
 
+@[cold]
 func put_raw_slow (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
   let $Pool { extent, flags, meta, values } = pool
   if flags == 0:
@@ -401,6 +489,17 @@ func put_raw_slow (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
       values := self.push value
       return $Pool { extent: extent + 1, flags: 0, meta, values }
     if extent == 0:
+      if use_direct_sparse id 0:
+        let cap = next_bucket_cap (max 8 (id + 1))
+        meta := self.reserve (3 + cap + 1)
+        meta := self.push 1
+        meta := self.push cap
+        meta := self.push 0
+        meta := array.extend_zero_u32 cap self
+        meta := self.push id
+        meta[3 + id] := 1
+        values := self.push value
+        return $Pool { extent: id + 1, flags: 4, meta, values }
       let cap: U32 = 8
       meta := self.reserve (3 + cap + 1)
       meta := self.push 1
@@ -411,7 +510,9 @@ func put_raw_slow (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
       meta[3 + (hash_id id & (cap - 1))] := 1
       values := self.push value
       return $Pool { extent: id + 1, flags: 1, meta, values }
-    let promoted = promote_sparse ($Pool { extent, flags: 0, meta, values })
+    let promoted = promote_sparse ($Pool { extent, flags: 0, meta, values }) id
+    if (promoted.flags & 4) != 0:
+      return put_direct_sparse_row promoted id value
     return put_sparse_row promoted id value
   if flags == 2:
     if id < extent:
@@ -436,8 +537,12 @@ func put_raw_slow (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
         meta[1 + (id >> 5)] := self | (1 << bit_idx)
       meta[0] := meta[0] + 1
       return $Pool { extent: extent + 1, flags: 2, meta, values }
-    let promoted = promote_sparse ($Pool { extent, flags: 2, meta, values })
+    let promoted = promote_sparse ($Pool { extent, flags: 2, meta, values }) id
+    if (promoted.flags & 4) != 0:
+      return put_direct_sparse_row promoted id value
     return put_sparse_row promoted id value
+  if (flags & 4) != 0:
+    return put_direct_sparse_row ($Pool { extent, flags, meta, values }) id value
   return put_sparse_row ($Pool { extent, flags, meta, values }) id value
 
 // Internal/persistence insert that skips the live-entity check (historical
@@ -451,6 +556,8 @@ pub func put_raw_row (pool: own Pool a) -> (id: U32) -> (value: a): Pool a =>
       let $Pool { extent, flags, meta, values } = pool
       values := self.push value
       return $Pool { extent: extent + 1, flags, meta, values }
+  if (pool.flags & 4) != 0:
+    return put_direct_sparse_row pool id value
   if (pool.flags & 1) != 0:
     return put_sparse_row pool id value
   return put_raw_slow pool id value
@@ -466,6 +573,8 @@ pub func put_row (alive: Entities) -> (pool: own Pool a) -> (id: U32) -> (value:
       let $Pool { extent, flags, meta, values } = pool
       values := self.push value
       return $Pool { extent: extent + 1, flags, meta, values }
+  if (pool.flags & 4) != 0:
+    return put_direct_sparse_row pool id value
   if (pool.flags & 1) != 0:
     return put_sparse_row pool id value
   return put_raw_slow pool id value
@@ -474,8 +583,16 @@ pub func set_extent (pool: own Pool a) -> (target: U32): Pool a =>
   let $Pool { extent, flags, meta, values } = pool
   if target <= extent:
     return $Pool { extent, flags, meta, values }
-  if (flags & 1) == 0:
+  if (flags & 5) == 0:
     if extent == 0:
+      if use_direct_sparse (target - 1) 0:
+        let cap = next_bucket_cap (max 8 target)
+        meta := self.reserve (3 + cap)
+        meta := self.push 0
+        meta := self.push cap
+        meta := self.push 0
+        meta := array.extend_zero_u32 cap self
+        return $Pool { extent: target, flags: 4, meta, values }
       let cap: U32 = 8
       meta := self.reserve (3 + cap)
       meta := self.push 0
@@ -483,7 +600,7 @@ pub func set_extent (pool: own Pool a) -> (target: U32): Pool a =>
       meta := self.push 0
       meta := array.extend_zero_u32 8 self
       return $Pool { extent: target, flags: 1, meta, values }
-    let promoted = promote_sparse ($Pool { extent, flags, meta, values })
+    let promoted = promote_sparse ($Pool { extent, flags, meta, values }) (target - 1)
     let $Pool { extent: _, flags: p_flags, meta: p_meta, values: p_vals } = promoted
     return $Pool { extent: target, flags: p_flags, meta: p_meta, values: p_vals }
   return $Pool { extent: target, flags, meta, values }
@@ -543,9 +660,36 @@ func remove_sparse_row (pool: own Pool a) -> (id: U32): Pool a =>
   values := self.truncate last
   return $Pool { extent, flags: next_flags, meta, values }
 
+@[noinline]
+func remove_direct_sparse_row (pool: own Pool a) -> (id: U32): Pool a =>
+  let $Pool { extent, flags, meta, values } = pool
+  let cap = meta[1]
+  if id >= cap:
+    return $Pool { extent, flags, meta, values }
+  let entry = meta[3 + id]
+  if entry == 0:
+    return $Pool { extent, flags, meta, values }
+  let existing = entry - 1
+  let id_base = 3 + cap
+  let last = values.length - 1
+  meta[3 + id] := 0
+  meta[0] := meta[0] - 1
+  let next_flags = flags
+  if existing != last:
+    let moved_id = meta[id_base + last]
+    meta[id_base + existing] := moved_id
+    values[existing] := values[last]
+    meta[3 + moved_id] := existing + 1
+    next_flags := 6
+  meta := self.truncate (id_base + last)
+  values := self.truncate last
+  return $Pool { extent, flags: next_flags, meta, values }
+
 pub func remove_row (pool: own Pool a) -> (id: U32): Pool a =>
   if id >= pool.extent:
     return pool
+  if (pool.flags & 4) != 0:
+    return remove_direct_sparse_row pool id
   if pool.flags == 2:
     let w = 1 + (id >> 5)
     let bit = 1 << (id & 31)
@@ -772,7 +916,7 @@ pub func copy_into copy_value -> (destination: own Pool a) -> (source: Pool a): 
     return clear_pool destination
   let $Pool { extent: _, flags: _, meta: d_meta, values: d_vals } = destination
   let flags = source.flags
-  if flags == 0 or (flags & 1) != 0:
+  if flags == 0 or (flags & 5) != 0:
     let n = source.values.length
     let common = min n d_vals.length
     for i in 0..common:
@@ -809,6 +953,11 @@ pub func copy_into copy_value -> (destination: own Pool a) -> (source: Pool a): 
       let id = base + bit
       kept_ids := self.push id
       d_vals := self.push (copy_value source.values[id])
+  let max_id = if kept_ids.length > 0 then kept_ids[kept_ids.length - 1] else 0
+  if use_direct_sparse max_id kept_ids.length:
+    let cap = next_bucket_cap (max 8 (max_id + 1))
+    let next_meta = build_direct_sparse_meta d_meta kept_ids cap
+    return $Pool { extent, flags: 4, meta: next_meta, values: d_vals }
   let cap = next_bucket_cap (max 8 ((kept_ids.length + 1) * 2))
   let next_meta = build_sparse_meta d_meta kept_ids cap
   return $Pool { extent, flags: 1, meta: next_meta, values: d_vals }
@@ -901,7 +1050,7 @@ func collect_indexed (alive: Entities) -> pool -> (limit: U32) -> (selected: own
     let id = pool.meta.at (id_base + k)
     if id < a_count and U64.ne (U64.bit_and (U64.shr a_words[id >> 6] (U32.to_u64 (id & 63))) one64) zero64:
       selected := self.push id
-  if flags == 1 or selected.length <= 1:
+  if flags == 1 or flags == 4 or selected.length <= 1:
     return selected
   let order = sort.order_u32 selected
   let out: #[U32] = Array.with_capacity selected.length
@@ -919,7 +1068,7 @@ pub func live_ranges (alive: Entities) -> pool: LiveRanges =>
     return { count: 0, ranges }
   let first: U32 = 0
   let end: U32 = 0
-  if (pool.flags & 1) != 0:
+  if (pool.flags & 5) != 0:
     let ids = indices alive pool
     for id in ids:
       if id != end:

@@ -302,3 +302,42 @@ test "derived views coalesce packed changes and independent branch tails":
   (reset, ids) := journal.affected_packed %[$journal.Updated 3, $journal.Replaced] ids
   use test.eq "no partial invalidation after replacement" true (reset and ids.length == 0)
   return ()
+
+@[test.suite]
+test "direct sparse pools support growth removal copy and hash fallback":
+  let alive = ecs.entities ()
+  let em = ecs.metadata 1
+  (_, alive, em) := ecs.spawn_many alive em 10050
+  let p: ecs.Pool U32 = ecs.pool ()
+  let pm = ecs.metadata 1
+  // Non-contiguous start stays in direct sparse mode (flags == 4).
+  (p, pm) := ecs.insert alive p pm 5 50
+  use test.eq "direct sparse sorted flag" 4 p.flags
+  (p, pm) := ecs.insert alive p pm 20 200
+  use test.eq "stays sorted after growing direct table" 4 p.flags
+  (p, pm) := ecs.insert alive p pm 12 120
+  use test.eq "unsorted direct sparse flag" 6 p.flags
+  (p, pm) := ecs.write p pm 12 125
+  use test.eq "direct read hit" ($Just 125) (ecs.read p 12)
+  use test.eq "direct read miss" $Nothing (ecs.read p 13)
+  use test.eq "direct contains hit" true (ecs.contains p 20)
+  use test.eq "direct contains beyond cap" false (ecs.contains p 9000)
+  use test.eq "direct sorted indices" #[5, 12, 20] (ecs.indices alive p)
+  // Swap-remove preserves remaining entries and live ranges.
+  (p, pm) := ecs.remove p pm 5
+  use test.eq "removed absent" $Nothing (ecs.read p 5)
+  use test.eq "moved entry readable" ($Just 125) (ecs.read p 12)
+  use test.eq "direct indices after remove" #[12, 20] (ecs.indices alive p)
+  let ranges = ecs.live_ranges alive p
+  use test.eq "direct live_ranges count" 2 ranges.count
+  // Copy preserves direct sparse representation and contents.
+  let copied: ecs.Pool U32 = ecs.copy_into identity (ecs.pool ()) p
+  use test.eq "copied direct flag" p.flags copied.flags
+  use test.eq "copied direct read" ($Just 200) (ecs.read copied 20)
+  // Inserting a very sparse high ID promotes cleanly to hash sparse mode (flags == 3).
+  (p, pm) := ecs.insert alive p pm 10000 999
+  use test.eq "promoted to hash sparse" 3 p.flags
+  use test.eq "hash read old" ($Just 125) (ecs.read p 12)
+  use test.eq "hash read new" ($Just 999) (ecs.read p 10000)
+  use test.eq "hash indices" #[12, 20, 10000] (ecs.indices alive p)
+  return ()
