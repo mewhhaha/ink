@@ -117,6 +117,7 @@ pub func extra_count (draw: render.Draw) => vector_count draw.extra
 func checked_extra_count context -> (draw: render.Draw): U32 =>
   return checked_span context draw.extra
 
+@[inline]
 func checked_span context -> (extra: render.Span): U32 =>
   let count = vector_count extra
   let length: U32 = context.vectors.length
@@ -133,6 +134,8 @@ func project_extra context -> (draw: render.Draw) -> (output: own #[F32]): #[F32
 
 func append_vectors context -> (start: U32) -> (count: U32) -> (encoded: own #[F32]): #[F32] =>
   let vectors: &[Vec4] = context.vectors
+  if start > vectors.length or count > vectors.length - start:
+    return @panic "invalid vector span"
   for i in 0..count:
     let value = vectors[start + i]
     encoded := self.push value.x
@@ -507,6 +510,7 @@ func pad_lanes (length: U32) -> (rows: own #[F32]): #[F32] =>
     rows := self.extend_view (&draw_padding[..tail])
   return rows
 
+@[inline]
 func write_matrix (m: math.Mat4) -> (first: U32) -> (rows: own #[F32]): #[F32] =>
   rows := @simd.store self first (m.xx, m.xy, m.xz, m.xw)
   rows := @simd.store self (first + 4) (m.yx, m.yy, m.yz, m.yw)
@@ -561,12 +565,10 @@ func insert_bones (skins: &[render.Skin]) -> (bones: &[math.Mat4])
         at := self + protocol.bone_matrix_floats
     return rows
 
-// Both borrowed rows and packed streams keep their source order. The
-// extra vectors follow all fixed sections in that same order.
-func write_mesh (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
-  -> (parameters: Maybe Vec4) -> (extra: render.Span) -> (at: U32) -> context
+@[inline]
+func write_mesh_fixed (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
+  -> (parameters: Maybe Vec4) -> (extra_count: U32) -> (at: U32)
   -> (rows: own #[F32]): #[F32] =>
-    let count = checked_span context extra
     rows[at + protocol.draw_mesh_lane] := U32.to_f32 mesh
     rows[at + protocol.draw_material_lane] := U32.to_f32 material
     rows := write_matrix matrix (at + protocol.draw_transform_lane) self
@@ -574,8 +576,20 @@ func write_mesh (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
       let lane = at + protocol.draw_parameters_lane
       rows[lane] := 4.0
       rows := @simd.store self (lane + 1) (p.x, p.y, p.z, p.w)
+    if extra_count != 0:
+      rows[at + protocol.draw_extra_lane] := U32.to_f32 extra_count
+    return rows
+
+// Both borrowed rows and packed streams keep their source order. The
+// extra vectors follow all fixed sections in that same order.
+func write_mesh (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
+  -> (parameters: Maybe Vec4) -> (extra: render.Span) -> (at: U32) -> context
+  -> (rows: own #[F32]): #[F32] =>
+    let count = checked_span context extra
+    if rows.length < protocol.draw_floats or at > rows.length - protocol.draw_floats:
+      return @panic "invalid draw span"
+    rows := write_mesh_fixed mesh material matrix parameters count at self
     if count != 0:
-      rows[at + protocol.draw_extra_lane] := U32.to_f32 count
       rows := append_vectors context extra.start count self
     return rows
 
@@ -859,10 +873,19 @@ pub func append_frame_with_streams (schema: U32)
       if joints > 0:
         destination := insert_bones frame.skins frame.bone_matrices joints (after_bones collections) base self
       let at = base + protocol.packet_header_floats
+      let draw_count = frame.draws.length
+      if at > destination.length or draw_count > (destination.length - at) / protocol.draw_floats:
+        return @panic "invalid draw block"
+      for i in 0..draw_count:
+        let draw = frame.draws[i]
+        let extra = checked_span context draw.extra
+        destination := write_mesh_fixed draw.mesh draw.material draw.matrix
+          draw.parameters extra (at + i * protocol.draw_floats) self
       for draw in frame.draws:
-        destination := write_mesh draw.mesh draw.material draw.matrix
-          draw.parameters draw.extra at context self
-        at := self + protocol.draw_floats
+        let extra = vector_count draw.extra
+        if extra != 0:
+          destination := append_vectors context draw.extra.start extra self
+      at := self + draw_count * protocol.draw_floats
       for d in draws:
         destination := write_mesh d.mesh d.material d.matrix d.parameters d.extra at context self
         at := self + protocol.draw_floats
