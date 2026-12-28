@@ -153,13 +153,9 @@ func unit_scale (x: F32) -> (y: F32) -> (z: F32) =>
     return 0.0
   return max (max (abs x) (abs y)) (abs z)
 
-// A finite nonzero vector's unit parts and true, scaled first so that the
-// squares cannot overflow; false for zero or nonfinite vectors.
-func unit_parts (x: F32) -> (y: F32) -> (z: F32) =>
-  let squared = x * x + y * y + z * z
-  if squared >= 1.17549435e-38 and is_finite squared:
-    let inv = 1.0 / sqrt squared
-    return (x * inv, y * inv, z * inv, true)
+// Slow path for subnormal or overflowing vectors; kept out of line so unit_parts stays small.
+@[noinline]
+func unit_parts_scaled (x: F32) -> (y: F32) -> (z: F32) =>
   let scale = unit_scale x y z
   if scale == 0.0:
     return (0.0, 0.0, 0.0, false)
@@ -168,6 +164,17 @@ func unit_parts (x: F32) -> (y: F32) -> (z: F32) =>
   let sz = z / scale
   let length = sqrt (sx * sx + sy * sy + sz * sz)
   return (sx / length, sy / length, sz / length, true)
+
+// A finite nonzero vector's unit parts and true, scaled first so that the
+// squares cannot overflow; false for zero or nonfinite vectors.
+func unit_parts (x: F32) -> (y: F32) -> (z: F32) =>
+  let squared = x * x + y * y + z * z
+  if squared == 1.0:
+    return (x, y, z, true)
+  if squared >= 1.17549435e-38 and is_finite squared:
+    let inv = 1.0 / sqrt squared
+    return (x * inv, y * inv, z * inv, true)
+  return unit_parts_scaled x y z
 
 // Checked vector normalization rejects zero and nonfinite inputs.
 pub func normalize3 (v: Vec3): Maybe Vec3 =>
@@ -279,6 +286,10 @@ pub func Quat.slerp (a: Quat) -> (b: Quat) -> (t: F32) =>
 // Rotations tween by slerp; see tween.sq.
 pub func Quat.lerp (a: Quat) -> (b: Quat) -> (t: F32) => Quat.slerp a b t
 
+@[noinline]
+func wrap_half_angle (raw_half: F32): F32 =>
+  if abs raw_half > 1.0e7 then 0.0 else wrap tau raw_half
+
 // Normalizes the axis exactly as normalize3 does.
 pub func axis_angle (axis: Vec3) -> (angle: F32) =>
   if not (is_finite angle):
@@ -287,9 +298,7 @@ pub func axis_angle (axis: Vec3) -> (angle: F32) =>
   if not unit:
     return $Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
   let raw_half = angle * 0.5
-  let half = if abs raw_half > 4096.0
-    then (if abs raw_half > 1.0e7 then 0.0 else wrap tau raw_half)
-    else raw_half
+  let half = if abs raw_half > 4096.0 then wrap_half_angle raw_half else raw_half
   let (s, c) = sin_cos half
   return $Quat { x: x * s, y: y * s, z: z * s, w: c }
 
@@ -525,8 +534,15 @@ pub func Quat.about (axis: Vec3) -> (source: Vec3) -> (target: Vec3) =>
   return unit_quat (sy * tz - sz * ty) (sz * tx - sx * tz) (sx * ty - sy * tx) (1.0 + cosine)
 
 // A turn of `angle` about the vertical. A quarter turn takes +x to -z, and
-// so a model's +z front to +x.
-pub func Quat.yaw (angle: F32) => axis_angle up angle
+// so a model's +z front to +x. Preserves the exact signed zero of `axis_angle up angle`.
+pub func Quat.yaw (angle: F32) =>
+  if not (is_finite angle):
+    return $Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+  let raw_half = angle * 0.5
+  let half = if abs raw_half > 4096.0 then wrap_half_angle raw_half else raw_half
+  let (s, c) = sin_cos half
+  let zero = 0.0 * s
+  return $Quat { x: zero, y: s, z: zero, w: c }
 
 // The turn about the vertical that faces -z the way `rotation` faces, level:
 // what is left of it with its pitch and roll taken off.
