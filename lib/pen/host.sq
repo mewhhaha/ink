@@ -98,12 +98,15 @@ pub func wire_draw (draw: render.Draw) =>
 
 // Scalar projections keep the frame encoder independent of Ink's nominal
 // math types, without copying a matrix and its vectors into wire records.
+@[inline]
 pub func draw_metadata (draw: render.Draw) => (draw.mesh, draw.material)
 
+@[inline]
 pub func draw_transform (draw: render.Draw) =>
   let m = draw.matrix
   return (m.xx, m.xy, m.xz, m.xw, m.yx, m.yy, m.yz, m.yw, m.zx, m.zy, m.zz, m.zw, m.wx, m.wy, m.wz, m.ww)
 
+@[inline]
 pub func draw_parameters (draw: render.Draw) => case draw.parameters of
   $Just p => (4.0, p.x, p.y, p.z, p.w)
   $Nothing => (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -138,13 +141,11 @@ func append_vectors context -> (start: U32) -> (count: U32) -> (encoded: own #[F
     return @panic "invalid vector span"
   if count == 0:
     return encoded
-  encoded := self.reserve (count * 4)
+  let base = encoded.length
+  encoded := array.extend_zero_f32 (count * 4) self
   for i in 0..count:
     let value = vectors[start + i]
-    encoded := self.push value.x
-    encoded := self.push value.y
-    encoded := self.push value.z
-    encoded := self.push value.w
+    encoded := @simd.store self (base + i * 4) (value.x, value.y, value.z, value.w)
   return encoded
 
 pub func wire_face (face: render.Face) => $wire.SolidFace {
@@ -471,22 +472,28 @@ pub func wire_header (schema: U32)
       packet.retained_after := frame.retained_after
     return packet
 
+@[inline]
 pub func sprite_rect (sprite: render.Sprite) => return
   (sprite.x, sprite.y, sprite.width, sprite.height, sprite.u0, sprite.v0, sprite.u1, sprite.v1, sprite.material)
 
+@[inline]
 pub func sprite_color (sprite: render.Sprite) =>
   let c = sprite.color
   return (c.x, c.y, c.z, c.w)
 
+@[inline]
 pub func sprite_parameters (sprite: render.Sprite) =>
   let p = sprite.parameters
   return (p.x, p.y, p.z, p.w)
 
+@[inline]
 pub func instance_metadata (value: render.Instance) =>
   lanes.require (value.draw.extra.count == 0 and value.order <= lanes.max_integer)
   return (value.id & 65535, value.id >> 16, value.order, value.draw.mesh, value.draw.material)
 
+@[inline]
 pub func instance_transform (value: render.Instance) => draw_transform value.draw
+@[inline]
 pub func instance_parameters (value: render.Instance) => draw_parameters value.draw
 
 pub func measure_node context -> (index: U32) =>
@@ -500,18 +507,10 @@ pub func inset_draws_of context -> (inset: render.Inset): &[render.Draw] =>
   let all: &[render.Draw] = context.inset_draws
   return &all[inset.draws.start..inset.draws.start + inset.draws.count]
 
-// Reserve complete rows before asking the generated encoder for the header
-// and remaining sections. Empty parameters and zero counts keep their zeros.
-const block_lanes = 16 * protocol.draw_floats
-const draw_padding: #[F32] = #run (Array.create block_lanes 0.0)
-
 func pad_lanes (length: U32) -> (rows: own #[F32]): #[F32] =>
-  for 0..length / block_lanes:
-    rows := @storage.extend self draw_padding
-  let tail = length % block_lanes
-  if tail > 0:
-    rows := self.extend_view (&draw_padding[..tail])
-  return rows
+  if length == 0:
+    return rows
+  return array.extend_zero_f32 length rows
 
 @[inline]
 func write_matrix (m: math.Mat4) -> (first: U32) -> (rows: own #[F32]): #[F32] =>
@@ -575,12 +574,12 @@ func write_mesh_fixed (mesh: U32) -> (material: U32) -> (matrix: math.Mat4)
     rows[at + protocol.draw_mesh_lane] := U32.to_f32 mesh
     rows[at + protocol.draw_material_lane] := U32.to_f32 material
     rows := write_matrix matrix (at + protocol.draw_transform_lane) self
+    if extra_count != 0:
+      rows[at + protocol.draw_extra_lane] := U32.to_f32 extra_count
     if let $Just p = parameters:
       let lane = at + protocol.draw_parameters_lane
       rows[lane] := 4.0
       rows := @simd.store self (lane + 1) (p.x, p.y, p.z, p.w)
-    if extra_count != 0:
-      rows[at + protocol.draw_extra_lane] := U32.to_f32 extra_count
     return rows
 
 // Both borrowed rows and packed streams keep their source order. The
@@ -879,15 +878,32 @@ pub func append_frame_with_streams (schema: U32)
       let draw_count = frame.draws.length
       if at > destination.length or draw_count > (destination.length - at) / protocol.draw_floats:
         return @panic "invalid draw block"
+      let total_extra: U32 = 0
+      let first_extra: U32 = draw_count
+      let last_extra: U32 = 0
       for i in 0..draw_count:
         let draw = frame.draws[i]
         let extra = checked_span context draw.extra
+        if extra != 0:
+          total_extra := self + extra
+          if first_extra == draw_count:
+            first_extra := i
+          last_extra := i + 1
         destination := write_mesh_fixed draw.mesh draw.material draw.matrix
           draw.parameters extra (at + i * protocol.draw_floats) self
-      for draw in frame.draws:
-        let extra = vector_count draw.extra
-        if extra != 0:
-          destination := append_vectors context draw.extra.start extra self
+      if total_extra != 0:
+        let vec_base = destination.length
+        destination := array.extend_zero_f32 (total_extra * 4) self
+        let vectors: &[Vec4] = context.vectors
+        let cursor = vec_base
+        for i in first_extra..last_extra:
+          let span = frame.draws[i].extra
+          let extra = vector_count span
+          if extra != 0:
+            for j in 0..extra:
+              let value = vectors[span.start + j]
+              destination := @simd.store self cursor (value.x, value.y, value.z, value.w)
+              cursor := self + 4
       at := self + draw_count * protocol.draw_floats
       for d in draws:
         destination := write_mesh d.mesh d.material d.matrix d.parameters d.extra at context self
