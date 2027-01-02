@@ -85,12 +85,159 @@ func lead_residual (dp: Vec3)
     let req = dp + target_vel * t - gravity * (0.5 * t * t)
     return vector.Vec3.length req - speed * t
 
+// Evaluate squared residual P(t) = |dp + v*t - 0.5*g*t^2|^2 - (s*t)^2 in F64.
+// For t > 0 and s > 0, P(t) <= 0 iff |dp + v*t - 0.5*g*t^2| - s*t <= 0 (zero sqrts).
+@[inline]
+func lead_poly (dpx: F64)
+  -> (dpy: F64)
+  -> (dpz: F64)
+  -> (vx: F64)
+  -> (vy: F64)
+  -> (vz: F64)
+  -> (hgx: F64)
+  -> (hgy: F64)
+  -> (hgz: F64)
+  -> (sf: F64)
+  -> (t: F64): F64 =>
+    let rx = dpx + t * (vx - hgx * t)
+    let ry = dpy + t * (vy - hgy * t)
+    let rz = dpz + t * (vz - hgz * t)
+    let st = sf * t
+    return (rx * rx + ry * ry + rz * rz) - st * st
+
+// Derivative P'(t) = 2 * ((dp + v*t - 0.5*g*t^2) · (v - g*t) - s^2 * t) in F64.
+@[inline]
+func lead_dpoly (dpx: F64)
+  -> (dpy: F64)
+  -> (dpz: F64)
+  -> (vx: F64)
+  -> (vy: F64)
+  -> (vz: F64)
+  -> (gx: F64)
+  -> (gy: F64)
+  -> (gz: F64)
+  -> (hgx: F64)
+  -> (hgy: F64)
+  -> (hgz: F64)
+  -> (s2: F64)
+  -> (t: F64): F64 =>
+    let rx = dpx + t * (vx - hgx * t)
+    let ry = dpy + t * (vy - hgy * t)
+    let rz = dpz + t * (vz - hgz * t)
+    let dx = vx - gx * t
+    let dy = vy - gy * t
+    let dz = vz - gz * t
+    return 2.0f64 * ((rx * dx + ry * dy + rz * dz) - s2 * t)
+
+// Find either a point x in [lo, hi] where P(x) <= 0 (early exit for root
+// bracketing) or the unique minimum where strictly increasing P'(t) = 0.
+func find_lead_min_or_neg (dpx: F64)
+  -> (dpy: F64)
+  -> (dpz: F64)
+  -> (vx: F64)
+  -> (vy: F64)
+  -> (vz: F64)
+  -> (gx: F64)
+  -> (gy: F64)
+  -> (gz: F64)
+  -> (hgx: F64)
+  -> (hgy: F64)
+  -> (hgz: F64)
+  -> (sf: F64)
+  -> (s2: F64)
+  -> (c4: F64)
+  -> (c3: F64)
+  -> (c2: F64)
+  -> (lo: F64)
+  -> (hi: F64): (F64, Bool) =>
+    let x = 0.5f64 * (lo + hi)
+    for _ in 0..32:
+      let rx = dpx + x * (vx - hgx * x)
+      let ry = dpy + x * (vy - hgy * x)
+      let rz = dpz + x * (vz - hgz * x)
+      let st = sf * x
+      if (rx * rx + ry * ry + rz * rz) - st * st <= 0.0f64:
+        return (x, true)
+      let dx = vx - gx * x
+      let dy = vy - gy * x
+      let dz = vz - gz * x
+      let f = 2.0f64 * ((rx * dx + ry * dy + rz * dz) - s2 * x)
+      if f < 0.0f64:
+        lo := x
+      else:
+        hi := x
+      let tol = F64.max 1.0e-7f64 (x * 1.0e-7f64)
+      if hi - lo <= tol:
+        return (x, lead_poly dpx dpy dpz vx vy vz hgx hgy hgz sf x <= 0.0f64)
+      let df = (12.0f64 * c4 * x + 6.0f64 * c3) * x + 2.0f64 * c2
+      if df > 0.0f64:
+        let step = f / df
+        let nx = x - step
+        if nx > lo and nx < hi:
+          if F64.abs step <= tol:
+            return (nx, lead_poly dpx dpy dpz vx vy vz hgx hgy hgz sf nx <= 0.0f64)
+          x := nx
+        else:
+          x := 0.5f64 * (lo + hi)
+      else:
+        x := 0.5f64 * (lo + hi)
+    return (x, lead_poly dpx dpy dpz vx vy vz hgx hgy hgz sf x <= 0.0f64)
+
+// Solve P(t) = 0 on [lo, hi] where P(lo) > 0, P(hi) <= 0, and P has a unique
+// sign change in [lo, hi] via safeguarded Newton-Raphson (zero sqrts).
+func find_lead_root (dpx: F64)
+  -> (dpy: F64)
+  -> (dpz: F64)
+  -> (vx: F64)
+  -> (vy: F64)
+  -> (vz: F64)
+  -> (gx: F64)
+  -> (gy: F64)
+  -> (gz: F64)
+  -> (hgx: F64)
+  -> (hgy: F64)
+  -> (hgz: F64)
+  -> (sf: F64)
+  -> (s2: F64)
+  -> (lo: F64)
+  -> (hi: F64): F64 =>
+    let x = 0.5f64 * (lo + hi)
+    for _ in 0..32:
+      let rx = dpx + x * (vx - hgx * x)
+      let ry = dpy + x * (vy - hgy * x)
+      let rz = dpz + x * (vz - hgz * x)
+      let st = sf * x
+      let f = (rx * rx + ry * ry + rz * rz) - st * st
+      if f <= 0.0f64:
+        hi := x
+      else:
+        lo := x
+      let tol = F64.max 1.0e-7f64 (x * 1.0e-7f64)
+      if hi - lo <= tol:
+        return 0.5f64 * (lo + hi)
+      let dx = vx - gx * x
+      let dy = vy - gy * x
+      let dz = vz - gz * x
+      let df = 2.0f64 * ((rx * dx + ry * dy + rz * dz) - s2 * x)
+      if df < 0.0f64:
+        let step = f / df
+        let nx = x - step
+        if nx > lo and nx < hi:
+          if F64.abs step <= tol:
+            return nx
+          x := nx
+        else:
+          x := 0.5f64 * (lo + hi)
+      else:
+        x := 0.5f64 * (lo + hi)
+    return 0.5f64 * (lo + hi)
+
 // Compute ballistic intercept velocity & time of flight from `origin` with
 // launch `speed` against a target moving linearly from `target_pos` with
 // `target_vel` under constant `gravity`. Solves the exact quadratic when gravity
-// is zero, and performs a gravity-aware positive-root bracket search + bisection
-// refinement when gravity is nonzero (finding reachable gravity-assisted shots
-// and rejecting unreachable overspeed targets cleanly).
+// is zero, and analytically brackets the smallest positive root of the squared
+// quartic residual P(t) = |dp + v*t - 0.5*g*t^2|^2 - (s*t)^2 via its inflection
+// intervals and safeguarded Newton-Raphson when gravity is nonzero.
 pub func solve_lead (origin: Vec3)
   -> (speed: F32)
   -> (target_pos: Vec3)
@@ -104,18 +251,24 @@ pub func solve_lead (origin: Vec3)
         launch_velocity: math.zero3,
       }
     let dp = target_pos - origin
-    let dist = vector.Vec3.length dp
-    if dist <= 0.0001:
+    let dpx = F32.to_f64 dp.x
+    let dpy = F32.to_f64 dp.y
+    let dpz = F32.to_f64 dp.z
+    let dist_sq = dpx * dpx + dpy * dpy + dpz * dpz
+    if dist_sq <= 1.0e-8f64:
       return $LeadSolution {
         valid: true,
         time: 0.0,
         aim_point: target_pos,
         launch_velocity: $Vec3 { x: 0.0, y: 0.0, z: 0.0 - speed },
       }
-    let g_len = vector.Vec3.length gravity
+    let gx = F32.to_f64 gravity.x
+    let gy = F32.to_f64 gravity.y
+    let gz = F32.to_f64 gravity.z
+    let g_sq = gx * gx + gy * gy + gz * gz
     let found = false
     let t = 0.0
-    if g_len <= 0.00001:
+    if g_sq <= 1.0e-10f64:
       // Exact zero-gravity quadratic: (v·v - s^2) t^2 + 2(dp·v) t + dp·dp = 0.
       let a = vector.Vec3.dot target_vel target_vel - speed * speed
       let b = 2.0 * vector.Vec3.dot dp target_vel
@@ -142,63 +295,92 @@ pub func solve_lead (origin: Vec3)
             t := t2
             found := true
     else:
-      // Gravity-aware search for the smallest positive root of
-      // F(t) = |dp + target_vel * t - 0.5 * g * t^2| - speed * t = 0.
-      // F(0) = |dp| > 0; scan up to an upper horizon that bounds every real positive root.
-      let v_len = vector.Vec3.length target_vel
-      let t_max = max 1.0 (2.0 * (speed + v_len) / g_len + 2.0 * sqrt (2.0 * dist / g_len) + 2.0 * dist / speed)
-      let samples = 256
-      let prev_t = 0.0001
-      let prev_f = lead_residual dp target_vel gravity speed prev_t
-      let lo = 0.0
-      let hi = 0.0
-      let bracketed = false
-      let best_t = prev_t
-      let best_f = prev_f
-      for i in 1..(samples + 1):
-        let frac = U32.to_f32 i / U32.to_f32 samples
-        // Quadratic spacing gives dense coverage near small t and full reach to t_max.
-        let cur_t = 0.0001 + (t_max - 0.0001) * frac * frac
-        let cur_f = lead_residual dp target_vel gravity speed cur_t
-        if is_finite cur_f and cur_f < best_f:
-          best_f := cur_f
-          best_t := cur_t
-        if is_finite cur_f and cur_f <= 0.0:
-          lo := prev_t
-          hi := cur_t
-          bracketed := true
+      // Analytic quartic bracketing on P(t) = |dp + v*t - 0.5*g*t^2|^2 - (s*t)^2
+      // in F64. Inflection points of P''(t) = 12*c4*t^2 + 6*c3*t + 2*c2 split
+      // (0, t_hi) into at most two intervals where P'(t) increases monotonically
+      // (the only intervals that can contain local minima of P).
+      let vx = F32.to_f64 target_vel.x
+      let vy = F32.to_f64 target_vel.y
+      let vz = F32.to_f64 target_vel.z
+      let sf = F32.to_f64 speed
+      let s2 = sf * sf
+      let hgx = 0.5f64 * gx
+      let hgy = 0.5f64 * gy
+      let hgz = 0.5f64 * gz
+      let c4 = 0.25f64 * g_sq
+      let c3 = 0.0f64 - (vx * gx + vy * gy + vz * gz)
+      let c2 = (vx * vx + vy * vy + vz * vz) - (dpx * gx + dpy * gy + dpz * gz) - s2
+      let c1 = 2.0f64 * (dpx * vx + dpy * vy + dpz * vz)
+      let a3 = 4.0f64 * c4
+      let b2 = F64.abs (3.0f64 * c3) / a3
+      let b1 = F64.abs (2.0f64 * c2) / a3
+      let b0 = F64.abs c1 / a3
+      let t_hi = F64.max 1.0f64 (2.0f64 * F64.max b2 (F64.max (F64.sqrt b1) (F64.sqrt (F64.sqrt b0))))
+      for _ in 0..16:
+        if not (F64.is_finite t_hi) or lead_dpoly dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz s2 t_hi > 0.0f64:
           break
-        prev_t := cur_t
-        prev_f := cur_f
-      if bracketed:
-        for _ in 0..32:
-          let mid = (lo + hi) * 0.5
-          let fm = lead_residual dp target_vel gravity speed mid
-          if fm <= 0.0:
-            hi := mid
-          else:
-            lo := mid
-        t := (lo + hi) * 0.5
-        found := true
-      else:
-        // Check for a tangent/grazing root near `best_t` via golden-section search.
-        let step_r = max 0.01 (best_t * 0.15)
-        let ga = max 0.0001 (best_t - step_r)
-        let gb = best_t + step_r
-        for _ in 0..28:
-          let m1 = ga + (gb - ga) * 0.381966
-          let m2 = ga + (gb - ga) * 0.618034
-          let f1 = lead_residual dp target_vel gravity speed m1
-          let f2 = lead_residual dp target_vel gravity speed m2
-          if f1 < f2:
-            gb := m2
-          else:
-            ga := m1
-        let cand = (ga + gb) * 0.5
-        let fc = lead_residual dp target_vel gravity speed cand
-        if is_finite fc and abs fc <= speed * 0.001 + 0.0001:
-          t := cand
+        t_hi := self * 2.0f64
+      if F64.is_finite t_hi:
+        let disc = 9.0f64 * c3 * c3 - 24.0f64 * c4 * c2
+        let has_inflect = disc > 0.0f64
+        let q1 = -1.0f64
+        let q2 = -1.0f64
+        if has_inflect:
+          let sd = F64.sqrt disc
+          let inv = 1.0f64 / (12.0f64 * c4)
+          q1 := ((0.0f64 - 3.0f64 * c3) - sd) * inv
+          q2 := ((0.0f64 - 3.0f64 * c3) + sd) * inv
+        let t64 = 0.0f64
+        let has_cand = false
+        let best_cand = 0.0f64
+        let best_res = 3.0e38
+        if q1 > 0.0f64:
+          let hi1 = F64.min q1 t_hi
+          if lead_poly dpx dpy dpz vx vy vz hgx hgy hgz sf hi1 <= 0.0f64:
+            t64 := find_lead_root dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 0.0f64 hi1
+            found := true
+          else if c1 < 0.0f64:
+            let m1 = hi1
+            let is_neg = false
+            if lead_dpoly dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz s2 hi1 >= 0.0f64:
+              (m1, is_neg) := find_lead_min_or_neg dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 c4 c3 c2 0.0f64 hi1
+            if is_neg:
+              t64 := find_lead_root dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 0.0f64 m1
+              found := true
+            else:
+              let r = lead_residual dp target_vel gravity speed (F64.to_f32 m1)
+              if is_finite r and r < best_res:
+                best_res := r
+                best_cand := m1
+                has_cand := true
+        if not found:
+          let lo2 = if has_inflect then F64.max 0.0f64 q2 else 0.0f64
+          if lo2 > 0.0f64 and lead_poly dpx dpy dpz vx vy vz hgx hgy hgz sf lo2 <= 0.0f64:
+            let bracket_lo = F64.max 0.0f64 q1
+            t64 := find_lead_root dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 bracket_lo lo2
+            found := true
+          else if lead_dpoly dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz s2 lo2 < 0.0f64:
+            let (m2, is_neg) = find_lead_min_or_neg dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 c4 c3 c2 lo2 t_hi
+            if is_neg:
+              t64 := find_lead_root dpx dpy dpz vx vy vz gx gy gz hgx hgy hgz sf s2 lo2 m2
+              found := true
+            else:
+              let r = lead_residual dp target_vel gravity speed (F64.to_f32 m2)
+              if is_finite r and r < best_res:
+                best_res := r
+                best_cand := m2
+                has_cand := true
+          else if lo2 > 0.0f64:
+            let r = lead_residual dp target_vel gravity speed (F64.to_f32 lo2)
+            if is_finite r and r < best_res:
+              best_res := r
+              best_cand := lo2
+              has_cand := true
+        if not found and has_cand and abs best_res <= speed * 0.001 + 0.0001:
+          t64 := best_cand
           found := true
+        if found:
+          t := F64.to_f32 t64
     if not found or not (is_finite t) or t <= 0.0001:
       return $LeadSolution {
         valid: false,

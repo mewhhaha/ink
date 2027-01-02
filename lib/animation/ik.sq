@@ -3,7 +3,7 @@
 //! are world vectors (a pole is `pole_position - root`). Angles are radians.
 //! Nonfinite inputs yield Nothing.
 //!
-//! Key items: [`Chain`], [`Axes`], [`CcdResult`], [`limit_rotation`], [`fraction`].
+//! Key items: [`Chain`], [`Positions`], [`Axes`], [`CcdResult`], [`limit_rotation`], [`fraction`].
 
 import { Vec3 } from "std/vector"
 import * as vector from "std/vector"
@@ -18,6 +18,9 @@ pub type Chain is data = $Chain {
   root_delta: math.Quat,
   mid_delta: math.Quat,
 }
+
+// World-space mid and end joint positions produced by a position-only two-bone solve.
+pub type Positions is data = $Positions { mid: Vec3, end: Vec3 }
 
 // Local bone axes the constraint points at the target (and, optionally, keeps
 // upright). A zero `up` selects a swing-only aim with no twist control.
@@ -94,7 +97,9 @@ pub func two_bone (root: Vec3)
     let w = clamp 0.0 1.0 weight
     if w == 0.0:
       return $Just ($Chain { mid, end, root_delta: math.identity_quat, mid_delta: math.identity_quat })
-    let axis = math.unit_or to_target (math.unit_or (end - root) (math.unit_or upper math.up))
+    let axis = if distance > 1.0e-30 and distance < 1.0e37
+      then to_target * (1.0 / distance)
+      else math.unit_or to_target (math.unit_or (end - root) (math.unit_or upper math.up))
     let reach = soft_reach (abs (l1 - l2)) (l1 + l2) soft distance
     let scale = max l1 l2
     let along = 0.0
@@ -110,7 +115,8 @@ pub func two_bone (root: Vec3)
     // where l1²-along² would lose all precision. Scale only at extreme lengths so
     // ordinary chains preserve exact cancellation at full extension.
     let height = l1
-    if reach > 0.000001 * (l1 + l2):
+    let full_tri = reach > 0.000001 * (l1 + l2)
+    if full_tri:
       if reach >= l1 + l2 or reach <= abs (l1 - l2):
         height := 0.0
       else if scale > 1.0e6 or (scale > 0.0 and scale < 1.0e-6):
@@ -122,25 +128,102 @@ pub func two_bone (root: Vec3)
         height := sqrt (max 0.0 ((l1 + l2 + reach) * (l2 - l1 + reach) * (l1 - l2 + reach) * (l1 + l2 - reach))) / (2.0 * reach)
     // Bend side: the pole, else the present bend, else any perpendicular.
     let side = pole - axis * vector.Vec3.dot pole axis
-    let present = upper - axis * vector.Vec3.dot upper axis
-    let normal = math.perpendicular axis
-    if vector.Vec3.length_squared side > 0.00000001 * vector.Vec3.length_squared pole:
-      normal := vector.Vec3.normalized side
-    else:
-      normal := math.unit_or present normal
-    let solved_mid = root + axis * along + normal * height
-    let solved_end = root + axis * reach
-    let d1 = math.unit_or (solved_mid - root) axis
-    let d2 = math.unit_or (solved_end - solved_mid) d1
-    let o1 = math.unit_or upper d1
-    let o2 = math.unit_or lower d2
-    let b1 = blend_direction o1 d1 w
-    let b2 = blend_direction o2 d2 w
-    let new_mid = root + b1 * l1
-    let new_end = new_mid + b2 * l2
+    let side_sq = vector.Vec3.length_squared side
+    let normal = if side_sq > 0.00000001 * vector.Vec3.length_squared pole
+      then if side_sq > 1.0e-30 and is_finite side_sq
+        then side * (1.0 / sqrt side_sq)
+        else vector.Vec3.normalized side
+      else math.unit_or (upper - axis * vector.Vec3.dot upper axis) (math.perpendicular axis)
+    let off1 = axis * along + normal * height
+    let d1 = if full_tri and l1 > 1.0e-30 and l1 < 1.0e37
+      then off1 * (1.0 / l1)
+      else math.unit_or off1 axis
+    let d2 = if full_tri and l2 > 1.0e-30 and l2 < 1.0e37
+      then (axis * reach - off1) * (1.0 / l2)
+      else math.unit_or (axis * reach - off1) d1
+    let o1 = if l1 > 1.0e-30 and l1 < 1.0e37 then upper * (1.0 / l1) else math.unit_or upper d1
+    let o2 = if l2 > 1.0e-30 and l2 < 1.0e37 then lower * (1.0 / l2) else math.unit_or lower d2
+    let b1 = if w >= 1.0 then d1 else blend_direction o1 d1 w
+    let b2 = if w >= 1.0 then d2 else blend_direction o2 d2 w
+    let new_mid = if w >= 1.0 and full_tri then root + off1 else root + b1 * l1
+    let new_end = if w >= 1.0 and full_tri then root + axis * reach else new_mid + b2 * l2
     let root_delta = math.Quat.from_to o1 b1
     let turned = math.Quat.rotate root_delta o2
     return $Just ($Chain { mid: new_mid, end: new_end, root_delta, mid_delta: math.Quat.from_to turned b2 })
+
+// Position-only two-bone IK solver matching `two_bone` mid/end positions while
+// skipping quaternion delta construction (`root_delta`, `mid_delta`).
+pub func two_bone_positions (root: Vec3)
+  -> (mid: Vec3)
+  -> (end: Vec3)
+  -> (target: Vec3)
+  -> (pole: Vec3)
+  -> (soft: F32)
+  -> (weight: F32): Maybe Positions =>
+    if not (math.finite3 root and math.finite3 mid and math.finite3 end and math.finite3 target and math.finite3 pole and is_finite soft and is_finite weight):
+      return $Nothing
+    let upper = mid - root
+    let lower = end - mid
+    let to_target = target - root
+    let l1 = vector.Vec3.length upper
+    let l2 = vector.Vec3.length lower
+    let distance = vector.Vec3.length to_target
+    if not (is_finite l1 and is_finite l2 and is_finite distance):
+      return $Nothing
+    let w = clamp 0.0 1.0 weight
+    if w == 0.0:
+      return $Just ($Positions { mid, end })
+    let axis = if distance > 1.0e-30 and distance < 1.0e37
+      then to_target * (1.0 / distance)
+      else math.unit_or to_target (math.unit_or (end - root) (math.unit_or upper math.up))
+    let reach = soft_reach (abs (l1 - l2)) (l1 + l2) soft distance
+    let scale = max l1 l2
+    let along = 0.0
+    if reach > 0.0:
+      if scale > 1.0e6 or (scale > 0.0 and scale < 1.0e-6):
+        let a = l1 / scale
+        let b = l2 / scale
+        let c = reach / scale
+        along := clamp (F32.neg l1) l1 (scale * ((c * c + a * a - b * b) / (2.0 * c)))
+      else:
+        along := clamp (F32.neg l1) l1 ((reach * reach + l1 * l1 - l2 * l2) / (2.0 * reach))
+    let height = l1
+    let full_tri = reach > 0.000001 * (l1 + l2)
+    if full_tri:
+      if reach >= l1 + l2 or reach <= abs (l1 - l2):
+        height := 0.0
+      else if scale > 1.0e6 or (scale > 0.0 and scale < 1.0e-6):
+        let a = l1 / scale
+        let b = l2 / scale
+        let c = reach / scale
+        height := scale * sqrt (max 0.0 ((a + b + c) * (b - a + c) * (a - b + c) * (a + b - c))) / (2.0 * c)
+      else:
+        height := sqrt (max 0.0 ((l1 + l2 + reach) * (l2 - l1 + reach) * (l1 - l2 + reach) * (l1 + l2 - reach))) / (2.0 * reach)
+    let side = pole - axis * vector.Vec3.dot pole axis
+    let side_sq = vector.Vec3.length_squared side
+    let normal = if side_sq > 0.00000001 * vector.Vec3.length_squared pole
+      then if side_sq > 1.0e-30 and is_finite side_sq
+        then side * (1.0 / sqrt side_sq)
+        else vector.Vec3.normalized side
+      else math.unit_or (upper - axis * vector.Vec3.dot upper axis) (math.perpendicular axis)
+    let off1 = axis * along + normal * height
+    if w >= 1.0 and full_tri:
+      return $Just ($Positions { mid: root + off1, end: root + axis * reach })
+    let d1 = if full_tri and l1 > 1.0e-30 and l1 < 1.0e37
+      then off1 * (1.0 / l1)
+      else math.unit_or off1 axis
+    let d2 = if full_tri and l2 > 1.0e-30 and l2 < 1.0e37
+      then (axis * reach - off1) * (1.0 / l2)
+      else math.unit_or (axis * reach - off1) d1
+    if w >= 1.0:
+      let new_mid = root + d1 * l1
+      return $Just ($Positions { mid: new_mid, end: new_mid + d2 * l2 })
+    let o1 = if l1 > 1.0e-30 and l1 < 1.0e37 then upper * (1.0 / l1) else math.unit_or upper d1
+    let o2 = if l2 > 1.0e-30 and l2 < 1.0e37 then lower * (1.0 / l2) else math.unit_or lower d2
+    let b1 = blend_direction o1 d1 w
+    let b2 = blend_direction o2 d2 w
+    let new_mid = root + b1 * l1
+    return $Just ($Positions { mid: new_mid, end: new_mid + b2 * l2 })
 
 // Rotation of `rotation` after turning its `axes` toward `direction`, with at
 // most `limit` radians of total turn and `weight` of that turn applied. A zero

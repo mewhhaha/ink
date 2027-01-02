@@ -64,6 +64,101 @@ test "visibility and flow smoke":
   use test.holds "check 4" (anyangle.visible g 0 0 0 2)
   return ()
 
+@[test.suite]
+test "anyangle epoch reuse, wraparound, non-POT widths, and theta parity":
+  // Build deterministic non-POT grids (widths 3, 7, 13, 19, 37) with walls and weights.
+  let w = anyangle.work ()
+  let all_match = true
+  let saw_theta_shorter = false
+  for (gw, gh) in #[(3u32, 3u32), (7u32, 5u32), (13u32, 9u32), (19u32, 11u32), (37u32, 17u32), (7u32, 5u32)]:
+    let n = gw * gh
+    let costs = @array.generate n (func (i: U32) =>
+      let x = i % gw
+      let y = i / gw
+      if i == 0 or i == n - 1:
+        return 1.0
+      if x == gw / 2 and y != gh / 2:
+        return 0.0
+      if (x * 7 + y * 11) % 13 == 0:
+        return 0.0
+      return 1.0 + U32.to_f32 ((x + y) % 3) * 0.5)
+    let $Just g = navigation.grid gw gh (&costs[..]) else:
+      use test.holds "grid valid" false
+      return ()
+    let $Just g_fast = navigation.grid_unchecked gw gh (&costs[..]) g.minimum g.units else:
+      use test.holds "grid_unchecked valid" false
+      return ()
+    // Reuse `w` across A*8 and compare against a fresh workspace.
+    (w, let r_reused) := anyangle.astar8_into w g 0 (n - 1) n
+    let (fresh_a, r_fresh) = anyangle.astar8_into (anyangle.work ()) g_fast 0 (n - 1) n
+    if r_reused.status != r_fresh.status or r_reused.cost != r_fresh.cost or r_reused.expanded != r_fresh.expanded or w.cells.length != fresh_a.cells.length:
+      all_match := false
+    for k in 0..(min w.cells.length fresh_a.cells.length):
+      if w.cells[k] != fresh_a.cells[k]:
+        all_match := false
+    // Uniform grid for Theta* parity & LOS verification, still reusing `w`.
+    let unit_costs = @array.generate n (func (i: U32) => if costs[i] > 0.0 then 1.0 else 0.0)
+    let $Just ug = navigation.grid gw gh (&unit_costs[..]) else:
+      use test.holds "unit grid valid" false
+      return ()
+    (w, let rt) := anyangle.theta_into w ug 0 (n - 1) n
+    let (fresh_t, rt_fresh) = anyangle.search_into (anyangle.work ()) ug 0 (n - 1) n true
+    if rt.status != rt_fresh.status or rt.cost != rt_fresh.cost or rt.expanded != rt_fresh.expanded or w.cells.length != fresh_t.cells.length:
+      all_match := false
+    if rt.status == anyangle.found:
+      let (_, ra_unit) = anyangle.astar8_into (anyangle.work ()) ug 0 (n - 1) n
+      if rt.cost > ra_unit.cost + 0.0001:
+        all_match := false
+      if rt.cost + 0.001 < ra_unit.cost:
+        saw_theta_shorter := true
+      // Verify every consecutive Theta* waypoint pair has exact line of sight.
+      let seg_sum = 0.0
+      for k in 0..(w.cells.length - 1):
+        let a = w.cells[k]
+        let b = w.cells[k + 1]
+        let ax = a % gw
+        let ay = a / gw
+        let bx = b % gw
+        let by = b / gw
+        if not (anyangle.visible ug ax ay bx by):
+          all_match := false
+        let dx = U32.to_f32 bx - U32.to_f32 ax
+        let dy = U32.to_f32 by - U32.to_f32 ay
+        seg_sum := self + sqrt (dx * dx + dy * dy)
+      if abs (seg_sum - rt.cost) > 0.001 * max 1.0 rt.cost:
+        all_match := false
+    // Interleave invalid and zero-budget calls to verify clean recovery on reuse.
+    (w, let r_inv) := anyangle.astar8_into w g 0 (n + 5) n
+    (w, let r_exh) := anyangle.theta_into w ug 0 (n - 1) 0
+    if r_inv.status != anyangle.invalid or r_exh.status != anyangle.exhausted or not w.cells.is_empty:
+      all_match := false
+  // Epoch wraparound test: force epoch right before 0xFFFFFFFC, shrink, wrap, then grow again.
+  let small_costs = #[1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+  let $Just sg = navigation.grid 3 3 (&small_costs[..]) else:
+    use test.holds "small grid" false
+    return ()
+  let big_costs = @array.generate 143 (func (i: U32) => if i % 13 == 6 and i / 13 != 5 then 0.0 else 1.0)
+  let $Just bg = navigation.grid 13 11 (&big_costs[..]) else:
+    use test.holds "big grid" false
+    return ()
+  w.epoch := 0xFFFFFFFA
+  (w, let r_pre) := anyangle.astar8_into w bg 0 142 143
+  let ep_pre = w.epoch
+  // Next call hits epoch >= 0xFFFFFFFC on a smaller grid, resetting ALL states and wrapping epoch to 2.
+  (w, let r_wrap) := anyangle.astar8_into w sg 0 8 9
+  let ep_wrap = w.epoch
+  // Following call on the larger grid must NOT see stale 0xFFFFFFFC/0xFFFFFFFD marks in tail cells.
+  (w, let r_post) := anyangle.astar8_into w bg 0 142 143
+  let (fresh_bg, r_bg_ref) = anyangle.astar8_into (anyangle.work ()) bg 0 142 143
+  let wrap_ok = ep_pre == 0xFFFFFFFC and ep_wrap == 2 and w.epoch == 4
+    and r_pre.status == anyangle.found and r_wrap.status == anyangle.found
+    and r_post.status == r_bg_ref.status and r_post.cost == r_bg_ref.cost
+    and r_post.expanded == r_bg_ref.expanded and w.cells.length == fresh_bg.cells.length
+  use test.holds "reuse and non-POT parity" all_match
+  use test.holds "theta beat grid on non-POT maps" saw_theta_shorter
+  use test.holds "epoch wraparound clean across resize" wrap_ok
+  return ()
+
 // [width, height, count, costs..., (x0, y0, x1, y1) * count] -> 0/1 per query.
 io sight (input: #[F32]): #[F32] =>
   let width = F32.to_u32 input[0]

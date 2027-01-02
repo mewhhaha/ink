@@ -32,8 +32,10 @@ pub func read (storage: Storage) -> (stored: Stored) => $Grid {
   points: &storage.points[stored.points.start..stored.points.start + stored.points.count]
 }
 
+@[inline]
 pub func word (cell: F32) => F32.to_u32 (abs cell) * 2 + (if cell < 0.0 then 1 else 0)
 
+@[inline]
 pub func bucket (mask: U32) -> (x: F32) -> (z: F32) =>
   ((word x * 73856093) ^ (word z * 19349663)) & mask
 
@@ -87,12 +89,11 @@ pub func build_into (storage: own Storage)
           buckets := self * 2
         let mask = buckets - 1
         let $Storage { heads, points } = storage
-        // Buckets are powers of two, so the zero block divides the table.
+        // Buckets are powers of two, so .rodata zero slabs fill the table without temporary allocation.
         heads := self.reserve buckets
-        let chunk: U32 = 4096
-        let zeros: #[U32] = Array.create (min chunk buckets) 0
-        for _ in 0..(buckets + chunk - 1) / chunk:
-          heads := self.extend zeros
+        heads := array.extend_zero_u32 buckets self
+        if heads.length < buckets:
+          return @panic "point grid heads allocation mismatch"
         let n = positions.length
         let p_cap = if n == 0 then 0 else max n 16
         points := self.reserve p_cap
@@ -137,19 +138,66 @@ pub func rebuild (size: F32)
         break
       buckets := self * 2
     let mask = buckets - 1
-    storage.heads := pages.truncate 0 self
-    for _ in 0..buckets:
-      storage.heads := pages.push 0 self
-    storage.points := pages.truncate 0 self
-    for index in 0..positions.length:
-      let p = point size positions[index] 0
-      let key = bucket mask p.cx p.cz
-      p.next := storage.heads[key]
-      storage.heads[key] := index + 1
-      storage.points := pages.push p self
-    let heads = $array.Span { start: 0, count: buckets, capacity: buckets }
-    let points = $array.Span { start: 0, count: positions.length, capacity: positions.length }
-    return ($Stored { size, mask, heads, points }, storage)
+    let $Storage { heads, points } = storage
+    heads := self.truncate 0
+    heads := self.reserve buckets
+    heads := array.extend_zero_u32 buckets self
+    if heads.length < buckets:
+      return @panic "point grid heads allocation mismatch"
+    let n = positions.length
+    let unit = size == 1.0
+    if points.length >= n:
+      points := self.truncate n
+      if points.length < n:
+        return @panic "point grid points allocation mismatch"
+      for index in 0..n:
+        let at = positions[index]
+        let x = at.x
+        let z = at.z
+        let cx = if unit then x else x / size
+        let cz = if unit then z else z / size
+        cx := floor self
+        cz := floor self
+        if not (abs cx < 1073741824.0 and abs cz < 1073741824.0):
+          return @panic "point grid coordinate exceeds its integer range"
+        let key = bucket mask cx cz
+        let prev = heads[key]
+        heads[key] := index + 1
+        points[index] := $Point { x, z, cx, cz, next: prev }
+    else:
+      let old_len = points.length
+      points := self.reserve (n - old_len)
+      for index in 0..old_len:
+        let at = positions[index]
+        let x = at.x
+        let z = at.z
+        let cx = if unit then x else x / size
+        let cz = if unit then z else z / size
+        cx := floor self
+        cz := floor self
+        if not (abs cx < 1073741824.0 and abs cz < 1073741824.0):
+          return @panic "point grid coordinate exceeds its integer range"
+        let key = bucket mask cx cz
+        let prev = heads[key]
+        heads[key] := index + 1
+        points[index] := $Point { x, z, cx, cz, next: prev }
+      for index in old_len..n:
+        let at = positions[index]
+        let x = at.x
+        let z = at.z
+        let cx = if unit then x else x / size
+        let cz = if unit then z else z / size
+        cx := floor self
+        cz := floor self
+        if not (abs cx < 1073741824.0 and abs cz < 1073741824.0):
+          return @panic "point grid coordinate exceeds its integer range"
+        let key = bucket mask cx cz
+        let prev = heads[key]
+        heads[key] := index + 1
+        points := self.push ($Point { x, z, cx, cz, next: prev })
+    let h_span = $array.Span { start: 0, count: buckets, capacity: buckets }
+    let p_span = $array.Span { start: 0, count: n, capacity: n }
+    return ($Stored { size, mask, heads: h_span, points: p_span }, $Storage { heads, points })
 
 // Old grid descriptors may start partway into either pool. Only the current
 // grid is live here, so its point range can extend at its own end.

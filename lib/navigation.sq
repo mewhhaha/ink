@@ -28,12 +28,37 @@ pub func grid (width: U32) -> (height: U32) -> (costs: &[F32]): Maybe Grid =>
   if width == 0 or height == 0 or costs.length != total:
     return $Nothing
   // Costs must lie in [0, unreachable), which also refuses NaN and
-  // infinities. Returning #Nothing from inside the loop would slow every
-  // iteration, so it breaks.
-  let units = costs.length < 16777216
+  // infinities. Scan 4 lanes at a time with SIMD, then finish the tail.
+  let n = costs.length
+  let units = n < 16777216
   let minimum = unreachable
   let valid = true
-  for cost in costs:
+  let groups = n >> 2
+  if groups > 0:
+    let zero = simd.f32_splat 0.0
+    let one = simd.f32_splat 1.0
+    let unr = simd.f32_splat unreachable
+    let min_v = unr
+    let ok_v = simd.u32_splat 0xFFFFFFFF
+    let unit_v = simd.u32_splat 0xFFFFFFFF
+    for i in 0..groups:
+      let v = simd.load (i << 2) costs
+      let in_range = simd.u32_and (simd.f32_ge v zero) (simd.f32_lt v unr)
+      ok_v := simd.u32_and self in_range
+      let is_unit = simd.u32_or (simd.f32_eq v zero) (simd.f32_eq v one)
+      unit_v := simd.u32_and self is_unit
+      let pos = simd.f32_gt v zero
+      min_v := simd.f32_min self (simd.f32_select pos v unr)
+    let (ok0, ok1, ok2, ok3) = ok_v
+    if (ok0 & ok1 & ok2 & ok3) == 0:
+      return $Nothing
+    let (u0, u1, u2, u3) = unit_v
+    if (u0 & u1 & u2 & u3) == 0:
+      units := false
+    let (m0, m1, m2, m3) = min_v
+    minimum := min (min m0 m1) (min m2 m3)
+  for i in (groups << 2)..n:
+    let cost = costs[i]
     if cost != 0.0 and cost != 1.0:
       units := false
     if cost >= 0.0 and cost < unreachable:
@@ -45,6 +70,21 @@ pub func grid (width: U32) -> (height: U32) -> (costs: &[F32]): Maybe Grid =>
   if not valid:
     return $Nothing
   return $Just ($Grid { width, height, costs, minimum, units })
+
+// Construct a Grid without rescanning `costs` when the caller already
+// guarantees every cost lies in [0, unreachable), `minimum` is a positive
+// lower bound on walkable cells (or `unreachable` if all walls), and `units`
+// is only true when every cost is 0.0 or 1.0.
+pub func grid_unchecked (width: U32)
+  -> (height: U32)
+  -> (costs: &[F32])
+  -> (minimum: F32)
+  -> (units: Bool): Maybe Grid =>
+    let $Just total = width.checked_mul height else:
+      return $Nothing
+    if width == 0 or height == 0 or costs.length != total or not (minimum > 0.0 and minimum <= unreachable):
+      return $Nothing
+    return $Just ($Grid { width, height, costs, minimum, units: units and costs.length < 16777216 })
 
 // An indexed binary heap bounds storage to one entry per cell. Each heap slot
 // keeps its cell's score beside it (`ranks`), so sifting reads neighbouring

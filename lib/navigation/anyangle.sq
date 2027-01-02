@@ -26,15 +26,22 @@
 //! res.status == found and w.cells.length == 2 // => true
 //! ```
 
-import * as heap from "./heap"
+import * as arrays from "../arrays"
 import * as navigation from "../navigation"
 
+// Epoch-stamped indexed 4-ary min-heap workspace. For an active search with even
+// `epoch >= 2`, `states[c] < epoch` is unseen, `states[c] == epoch` is open
+// (living at `slots[c]` in the heap), and `states[c] == epoch + 1` is closed.
+@[invariant(costs.length == states.length, parents.length == states.length, slots.length == states.length, heap_keys.length == states.length, heap_ids.length == states.length)]
 pub type Work is data = $Work {
   costs: #[F32],
   parents: #[U32],
   states: #[U32],
-  heap: heap.Heap,
+  slots: #[U32],
+  heap_keys: #[F32],
+  heap_ids: #[U32],
   cells: #[U32],
+  epoch: U32,
 }
 
 pub type Result is data = $Result { status: U32, cost: F32, expanded: U32 }
@@ -48,14 +55,17 @@ pub func work (): Work =>
   let costs: #[F32] = #[]
   let parents: #[U32] = #[]
   let states: #[U32] = #[]
-  let keys: #[F32] = #[]
-  let ties: #[F32] = #[]
-  let ids: #[U32] = #[]
+  let slots: #[U32] = #[]
+  let heap_keys: #[F32] = #[]
+  let heap_ids: #[U32] = #[]
   let cells: #[U32] = #[]
-  return $Work { costs, parents, states, heap: $heap.Heap { keys, ties, ids }, cells }
+  return $Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch: 0 }
 
 pub func walkable (g: navigation.Grid) -> (x: U32) -> (y: U32): Bool =>
-  g.costs[y * g.width + x] > 0.0
+  if x >= g.width or y >= g.height:
+    return false
+  let idx = y * g.width + x
+  return idx < g.costs.length and g.costs[idx] > 0.0
 
 // Whether the segment between the centres of cells (x0, y0) and (x1, y1) crosses
 // only walkable cells. Both endpoints must be in range.
@@ -66,7 +76,7 @@ pub func visible (g: navigation.Grid) -> (x0: U32) -> (y0: U32) -> (x1: U32) -> 
     return false
   let g_costs = g.costs
   let idx = y0 * width + x0
-  if g_costs[idx] <= 0.0:
+  if idx >= g_costs.length or g_costs[idx] <= 0.0:
     return false
   return visible_between g_costs width idx x0 y0 x1 y1
 
@@ -117,6 +127,636 @@ func visible_between (g_costs: &[F32])
         return false
     return true
 
+@[inline]
+func octile (weight: F32) -> (dx: F32) -> (dy: F32): F32 =>
+  weight * (max dx dy + 0.41421356 * min dx dy)
+
+// Prepare epoch-stamped workspace arrays for a grid of `n` cells.
+func prepare_work (work: own Work) -> (n: U32): Work =>
+  let $Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch } = work
+  cells := self.truncate 0
+  if states.length < n:
+    let extra = n - states.length
+    costs := self.reserve extra
+    costs := arrays.extend_zero_f32 extra self
+    parents := self.reserve extra
+    parents := arrays.extend_zero_u32 extra self
+    states := self.reserve extra
+    states := arrays.extend_zero_u32 extra self
+    slots := self.reserve extra
+    slots := arrays.extend_zero_u32 extra self
+    heap_keys := self.reserve extra
+    heap_keys := arrays.extend_zero_f32 extra self
+    heap_ids := self.reserve extra
+    heap_ids := arrays.extend_zero_u32 extra self
+  if epoch >= 0xFFFFFFFC:
+    for i in 0..states.length:
+      states[i] := 0
+    epoch := 2
+  else:
+    epoch := self + 2
+  return $Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }
+
+// Reconstruct start-to-goal waypoint path into `cells`.
+func trace_path (cells: own #[U32]) -> (parents: &[U32]) -> (n: U32) -> (start: U32) -> (goal: U32): #[U32] =>
+  let length: U32 = 1
+  let cell = goal
+  for 0..n:
+    if cell == start or cell >= parents.length:
+      break
+    cell := parents[cell]
+    length := self + 1
+  cells := self.reserve length
+  cells := arrays.extend_zero_u32 length self
+  if cells.length == length:
+    cell := goal
+    for k in 0..length:
+      cells[length - 1 - k] := cell
+      if cell < parents.length:
+        cell := parents[cell]
+  return cells
+
+// Eight-neighbour A* from `start` to `goal`, at most `limit` expansions.
+pub func astar8_into (work: own Work)
+  -> (g: navigation.Grid)
+  -> (start: U32)
+  -> (goal: U32)
+  -> (limit: U32): (Work, Result) =>
+    let weights = g.costs
+    let n = weights.length
+    let width = g.width
+    let height = g.height
+    if width == 0 or height == 0 or width > 4294967295 / height or width * height != n or n > 1073741824 or start >= n or goal >= n or weights[start] <= 0.0 or weights[goal] <= 0.0:
+      work.cells := self.truncate 0
+      return (work, $Result { status: invalid, cost: 0.0, expanded: 0 })
+    work := prepare_work self n
+    let $Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch } = work
+    if costs.length < n or parents.length < n or states.length < n or slots.length < n or heap_keys.length < n or heap_ids.length < n:
+      return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status: invalid, cost: 0.0, expanded: 0 })
+    let open_mark = epoch
+    let closed_mark = epoch + 1
+    // Exact branchless division by `width` for all cell < n <= 2^30.
+    let col_mask = width - 1
+    let power_of_two = (width & col_mask) == 0
+    let div_shift: U32 = if power_of_two
+      then 32 + U32.trailing_zeros width
+      else 32 + (31 - U32.leading_zeros width)
+    let div_mul: U64 = if power_of_two
+      then 1u64 << 32u32
+      else (1u64 << div_shift) / U32.to_u64 width + 1u64
+    let gy_u = U64.to_u32 ((U32.to_u64 goal * div_mul) >> div_shift)
+    let gx_u = goal - gy_u * width
+    let gx = U32.to_f32 gx_u
+    let gy = U32.to_f32 gy_u
+    let sy_u = U64.to_u32 ((U32.to_u64 start * div_mul) >> div_shift)
+    let sx_u = start - sy_u * width
+    let weight = g.minimum
+    let h0 = octile weight (abs (U32.to_f32 sx_u - gx)) (abs (U32.to_f32 sy_u - gy))
+    costs[start] := 0.0
+    parents[start] := start
+    states[start] := open_mark
+    slots[start] := 0
+    heap_keys[0] := h0
+    heap_ids[0] := start
+    let count: U32 = 1
+    let expanded: U32 = 0
+    let status = unreachable
+    let lower = n - width
+    let pending_cells: #[8; U32] = #[0, 0, 0, 0, 0, 0, 0, 0]
+    let pending_keys: #[8; F32] = #[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    while count > 0:
+      if count > n:
+        break
+      let cell = heap_ids[0]
+      if cell >= n:
+        break
+      if expanded >= limit:
+        status := exhausted
+        break
+      count := self - 1
+      states[cell] := closed_mark
+      expanded := self + 1
+      if cell == goal:
+        status := found
+        break
+      if count > 0:
+        let moved = heap_ids[count]
+        if moved >= n:
+          break
+        let moved_key = heap_keys[count]
+        let moved_cost = costs[moved]
+        let k: U32 = 0
+        for 0..16:
+          let first = (k << 2) + 1
+          if first >= count:
+            break
+          let child = first
+          let best_key = heap_keys[first]
+          let c1 = first + 1
+          if c1 < count:
+            let ck = heap_keys[c1]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c1]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c1
+              best_key := ck
+          let c2 = first + 2
+          if c2 < count:
+            let ck = heap_keys[c2]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c2]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c2
+              best_key := ck
+          let c3 = first + 3
+          if c3 < count:
+            let ck = heap_keys[c3]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c3]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c3
+              best_key := ck
+          let other = heap_ids[child]
+          if other >= n:
+            break
+          let stays = moved_key < best_key
+          if moved_key == best_key:
+            let other_cost = costs[other]
+            stays := moved_cost > other_cost or (moved_cost == other_cost and moved < other)
+          if stays:
+            break
+          heap_keys[k] := best_key
+          heap_ids[k] := other
+          slots[other] := k
+          k := child
+        heap_keys[k] := moved_key
+        heap_ids[k] := moved
+        slots[moved] := k
+      let y = U64.to_u32 ((U32.to_u64 cell * div_mul) >> div_shift)
+      let x = cell - y * width
+      let base = costs[cell]
+      let w_l = if x > 0 then weights[cell - 1] else 0.0
+      let w_r = if x + 1 < width then weights[cell + 1] else 0.0
+      let w_u = if cell >= width then weights[cell - width] else 0.0
+      let w_d = if cell < lower then weights[cell + width] else 0.0
+      let left = w_l > 0.0
+      let right = w_r > 0.0
+      let up = w_u > 0.0
+      let down = w_d > 0.0
+      let xf = U32.to_f32 x
+      let yf = U32.to_f32 y
+      let dx_c = abs (xf - gx)
+      let dy_c = abs (yf - gy)
+      let pending: U32 = 0
+      if left:
+        let next = cell - 1
+        let st = states[next]
+        if st != closed_mark:
+          let cost = base + w_l
+          let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+          if cost < cur_best:
+            costs[next] := cost
+            parents[next] := cell
+            pending_cells[pending] := next
+            pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x - 1) - gx)) dy_c
+            pending := self + 1
+      if right:
+        let next = cell + 1
+        let st = states[next]
+        if st != closed_mark:
+          let cost = base + w_r
+          let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+          if cost < cur_best:
+            costs[next] := cost
+            parents[next] := cell
+            pending_cells[pending] := next
+            pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x + 1) - gx)) dy_c
+            pending := self + 1
+      if up:
+        let next = cell - width
+        let st = states[next]
+        if st != closed_mark:
+          let cost = base + w_u
+          let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+          if cost < cur_best:
+            costs[next] := cost
+            parents[next] := cell
+            pending_cells[pending] := next
+            pending_keys[pending] := cost + octile weight dx_c (abs (U32.to_f32 (y - 1) - gy))
+            pending := self + 1
+      if down:
+        let next = cell + width
+        let st = states[next]
+        if st != closed_mark:
+          let cost = base + w_d
+          let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+          if cost < cur_best:
+            costs[next] := cost
+            parents[next] := cell
+            pending_cells[pending] := next
+            pending_keys[pending] := cost + octile weight dx_c (abs (U32.to_f32 (y + 1) - gy))
+            pending := self + 1
+      if left and up:
+        let next = cell - width - 1
+        let st = states[next]
+        if st != closed_mark:
+          let entering = weights[next]
+          if entering > 0.0:
+            let cost = base + 1.41421356 * entering
+            let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+            if cost < cur_best:
+              costs[next] := cost
+              parents[next] := cell
+              pending_cells[pending] := next
+              pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x - 1) - gx)) (abs (U32.to_f32 (y - 1) - gy))
+              pending := self + 1
+      if right and up:
+        let next = cell - width + 1
+        let st = states[next]
+        if st != closed_mark:
+          let entering = weights[next]
+          if entering > 0.0:
+            let cost = base + 1.41421356 * entering
+            let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+            if cost < cur_best:
+              costs[next] := cost
+              parents[next] := cell
+              pending_cells[pending] := next
+              pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x + 1) - gx)) (abs (U32.to_f32 (y - 1) - gy))
+              pending := self + 1
+      if left and down:
+        let next = cell + width - 1
+        let st = states[next]
+        if st != closed_mark:
+          let entering = weights[next]
+          if entering > 0.0:
+            let cost = base + 1.41421356 * entering
+            let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+            if cost < cur_best:
+              costs[next] := cost
+              parents[next] := cell
+              pending_cells[pending] := next
+              pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x - 1) - gx)) (abs (U32.to_f32 (y + 1) - gy))
+              pending := self + 1
+      if right and down:
+        let next = cell + width + 1
+        let st = states[next]
+        if st != closed_mark:
+          let entering = weights[next]
+          if entering > 0.0:
+            let cost = base + 1.41421356 * entering
+            let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+            if cost < cur_best:
+              costs[next] := cost
+              parents[next] := cell
+              pending_cells[pending] := next
+              pending_keys[pending] := cost + octile weight (abs (U32.to_f32 (x + 1) - gx)) (abs (U32.to_f32 (y + 1) - gy))
+              pending := self + 1
+      for p in 0..pending:
+        let next = pending_cells[p]
+        if next >= n:
+          continue
+        let next_key = pending_keys[p]
+        let next_cost = costs[next]
+        let k: U32 = 0
+        if states[next] == open_mark:
+          k := slots[next]
+        else:
+          if count >= n:
+            break
+          states[next] := open_mark
+          k := count
+          count := self + 1
+        if k >= n:
+          break
+        for 0..16:
+          if k == 0:
+            break
+          let parent_slot = (k - 1) >> 2
+          let other_key = heap_keys[parent_slot]
+          let other = heap_ids[parent_slot]
+          if other >= n:
+            break
+          let first = other_key < next_key
+          if other_key == next_key:
+            let other_cost = costs[other]
+            first := other_cost > next_cost or (other_cost == next_cost and other < next)
+          if first:
+            break
+          heap_keys[k] := other_key
+          heap_ids[k] := other
+          slots[other] := k
+          k := parent_slot
+        heap_keys[k] := next_key
+        heap_ids[k] := next
+        slots[next] := k
+    if status != found:
+      return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status, cost: 0.0, expanded })
+    cells := trace_path self (&parents[..]) n start goal
+    let total = costs[goal]
+    return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status: found, cost: total, expanded })
+
+// Theta* (any-angle) from `start` to `goal`, at most `limit` expansions.
+pub func theta_into (work: own Work)
+  -> (g: navigation.Grid)
+  -> (start: U32)
+  -> (goal: U32)
+  -> (limit: U32): (Work, Result) =>
+    let weights = g.costs
+    let n = weights.length
+    let width = g.width
+    let height = g.height
+    if width == 0 or height == 0 or width > 4294967295 / height or width * height != n or n > 1073741824 or start >= n or goal >= n or weights[start] <= 0.0 or weights[goal] <= 0.0:
+      work.cells := self.truncate 0
+      return (work, $Result { status: invalid, cost: 0.0, expanded: 0 })
+    work := prepare_work self n
+    let $Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch } = work
+    if costs.length < n or parents.length < n or states.length < n or slots.length < n or heap_keys.length < n or heap_ids.length < n:
+      return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status: invalid, cost: 0.0, expanded: 0 })
+    let open_mark = epoch
+    let closed_mark = epoch + 1
+    let col_mask = width - 1
+    let power_of_two = (width & col_mask) == 0
+    let div_shift: U32 = if power_of_two
+      then 32 + U32.trailing_zeros width
+      else 32 + (31 - U32.leading_zeros width)
+    let div_mul: U64 = if power_of_two
+      then 1u64 << 32u32
+      else (1u64 << div_shift) / U32.to_u64 width + 1u64
+    let gy_u = U64.to_u32 ((U32.to_u64 goal * div_mul) >> div_shift)
+    let gx_u = goal - gy_u * width
+    let gx = U32.to_f32 gx_u
+    let gy = U32.to_f32 gy_u
+    let sy_u = U64.to_u32 ((U32.to_u64 start * div_mul) >> div_shift)
+    let sx_u = start - sy_u * width
+    let sx0 = U32.to_f32 sx_u
+    let sy0 = U32.to_f32 sy_u
+    let h0 = sqrt ((sx0 - gx) * (sx0 - gx) + (sy0 - gy) * (sy0 - gy))
+    costs[start] := 0.0
+    parents[start] := start
+    states[start] := open_mark
+    slots[start] := 0
+    heap_keys[0] := h0
+    heap_ids[0] := start
+    let count: U32 = 1
+    let expanded: U32 = 0
+    let status = unreachable
+    let lower = n - width
+    let cand_cell: #[8; U32] = #[0, 0, 0, 0, 0, 0, 0, 0]
+    let cand_x: #[8; U32] = #[0, 0, 0, 0, 0, 0, 0, 0]
+    let cand_y: #[8; U32] = #[0, 0, 0, 0, 0, 0, 0, 0]
+    let cand_step: #[8; F32] = #[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    while count > 0:
+      if count > n:
+        break
+      let cell = heap_ids[0]
+      if cell >= n:
+        break
+      if expanded >= limit:
+        status := exhausted
+        break
+      count := self - 1
+      states[cell] := closed_mark
+      expanded := self + 1
+      if cell == goal:
+        status := found
+        break
+      if count > 0:
+        let moved = heap_ids[count]
+        if moved >= n:
+          break
+        let moved_key = heap_keys[count]
+        let moved_cost = costs[moved]
+        let k: U32 = 0
+        for 0..16:
+          let first = (k << 2) + 1
+          if first >= count:
+            break
+          let child = first
+          let best_key = heap_keys[first]
+          let c1 = first + 1
+          if c1 < count:
+            let ck = heap_keys[c1]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c1]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c1
+              best_key := ck
+          let c2 = first + 2
+          if c2 < count:
+            let ck = heap_keys[c2]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c2]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c2
+              best_key := ck
+          let c3 = first + 3
+          if c3 < count:
+            let ck = heap_keys[c3]
+            let better = ck < best_key
+            if ck == best_key:
+              let a = heap_ids[child]
+              let b = heap_ids[c3]
+              if a < n and b < n:
+                let ca = costs[a]
+                let cb = costs[b]
+                better := cb > ca or (cb == ca and b < a)
+            if better:
+              child := c3
+              best_key := ck
+          let other = heap_ids[child]
+          if other >= n:
+            break
+          let stays = moved_key < best_key
+          if moved_key == best_key:
+            let other_cost = costs[other]
+            stays := moved_cost > other_cost or (moved_cost == other_cost and moved < other)
+          if stays:
+            break
+          heap_keys[k] := best_key
+          heap_ids[k] := other
+          slots[other] := k
+          k := child
+        heap_keys[k] := moved_key
+        heap_ids[k] := moved
+        slots[moved] := k
+      let y = U64.to_u32 ((U32.to_u64 cell * div_mul) >> div_shift)
+      let x = cell - y * width
+      let base = costs[cell]
+      let parent = parents[cell]
+      if parent >= n:
+        break
+      let py = U64.to_u32 ((U32.to_u64 parent * div_mul) >> div_shift)
+      let px = parent - py * width
+      let pxf = U32.to_f32 px
+      let pyf = U32.to_f32 py
+      let parent_cost = costs[parent]
+      let left = x > 0 and weights[cell - 1] > 0.0
+      let right = x + 1 < width and weights[cell + 1] > 0.0
+      let up = cell >= width and weights[cell - width] > 0.0
+      let down = cell < lower and weights[cell + width] > 0.0
+      let nc: U32 = 0
+      if left:
+        let d = cell - 1
+        if states[d] != closed_mark:
+          cand_cell[nc] := d
+          cand_x[nc] := x - 1
+          cand_y[nc] := y
+          cand_step[nc] := 1.0
+          nc := self + 1
+      if right:
+        let d = cell + 1
+        if states[d] != closed_mark:
+          cand_cell[nc] := d
+          cand_x[nc] := x + 1
+          cand_y[nc] := y
+          cand_step[nc] := 1.0
+          nc := self + 1
+      if up:
+        let d = cell - width
+        if states[d] != closed_mark:
+          cand_cell[nc] := d
+          cand_x[nc] := x
+          cand_y[nc] := y - 1
+          cand_step[nc] := 1.0
+          nc := self + 1
+      if down:
+        let d = cell + width
+        if states[d] != closed_mark:
+          cand_cell[nc] := d
+          cand_x[nc] := x
+          cand_y[nc] := y + 1
+          cand_step[nc] := 1.0
+          nc := self + 1
+      if left and up:
+        let d = cell - width - 1
+        if states[d] != closed_mark and weights[d] > 0.0:
+          cand_cell[nc] := d
+          cand_x[nc] := x - 1
+          cand_y[nc] := y - 1
+          cand_step[nc] := 1.4142135623730951
+          nc := self + 1
+      if right and up:
+        let d = cell - width + 1
+        if states[d] != closed_mark and weights[d] > 0.0:
+          cand_cell[nc] := d
+          cand_x[nc] := x + 1
+          cand_y[nc] := y - 1
+          cand_step[nc] := 1.4142135623730951
+          nc := self + 1
+      if left and down:
+        let d = cell + width - 1
+        if states[d] != closed_mark and weights[d] > 0.0:
+          cand_cell[nc] := d
+          cand_x[nc] := x - 1
+          cand_y[nc] := y + 1
+          cand_step[nc] := 1.4142135623730951
+          nc := self + 1
+      if right and down:
+        let d = cell + width + 1
+        if states[d] != closed_mark and weights[d] > 0.0:
+          cand_cell[nc] := d
+          cand_x[nc] := x + 1
+          cand_y[nc] := y + 1
+          cand_step[nc] := 1.4142135623730951
+          nc := self + 1
+      for idx in 0..nc:
+        let next = cand_cell[idx]
+        if next >= n:
+          continue
+        let st = states[next]
+        let cur_best = if st == open_mark then costs[next] else navigation.unreachable
+        let nx = cand_x[idx]
+        let ny = cand_y[idx]
+        let nxf = U32.to_f32 nx
+        let nyf = U32.to_f32 ny
+        let cost = 0.0
+        let from = cell
+        if parent != cell:
+          let dx = nxf - pxf
+          let dy = nyf - pyf
+          let los_cost = parent_cost + sqrt (dx * dx + dy * dy)
+          if los_cost < cur_best and visible_between weights width parent px py nx ny:
+            cost := los_cost
+            from := parent
+          else:
+            cost := base + cand_step[idx]
+        else:
+          cost := base + cand_step[idx]
+        if cost < cur_best:
+          costs[next] := cost
+          parents[next] := from
+          let gdx = nxf - gx
+          let gdy = nyf - gy
+          let next_key = cost + sqrt (gdx * gdx + gdy * gdy)
+          let k: U32 = 0
+          if st == open_mark:
+            k := slots[next]
+          else:
+            if count >= n:
+              break
+            states[next] := open_mark
+            k := count
+            count := self + 1
+          if k >= n:
+            break
+          for 0..16:
+            if k == 0:
+              break
+            let parent_slot = (k - 1) >> 2
+            let other_key = heap_keys[parent_slot]
+            let other = heap_ids[parent_slot]
+            if other >= n:
+              break
+            let first = other_key < next_key
+            if other_key == next_key:
+              let other_cost = costs[other]
+              first := other_cost > cost or (other_cost == cost and other < next)
+            if first:
+              break
+            heap_keys[k] := other_key
+            heap_ids[k] := other
+            slots[other] := k
+            k := parent_slot
+          heap_keys[k] := next_key
+          heap_ids[k] := next
+          slots[next] := k
+    if status != found:
+      return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status, cost: 0.0, expanded })
+    cells := trace_path self (&parents[..]) n start goal
+    let total = costs[goal]
+    return ($Work { costs, parents, states, slots, heap_keys, heap_ids, cells, epoch }, $Result { status: found, cost: total, expanded })
+
 // A* (any_angle = false) or Theta* (true) from `start` to `goal`, at most
 // `limit` expansions. Returns the work and a Result: `found`, `unreachable`,
 // `exhausted` (budget spent) or `invalid` (cell out of range or a wall).
@@ -126,187 +766,4 @@ pub func search_into (work: own Work)
   -> (goal: U32)
   -> (limit: U32)
   -> (any_angle: Bool): (Work, Result) =>
-    let $Work { costs, parents, states, heap: h, cells } = work
-    cells := self.truncate 0
-    let n = g.costs.length
-    if start >= n or goal >= n or g.costs[start] <= 0.0 or g.costs[goal] <= 0.0:
-      return ($Work { costs, parents, states, heap: h, cells }, $Result { status: invalid, cost: 0.0, expanded: 0 })
-    if costs.length == n and parents.length == n and states.length == n:
-      for i in 0..n:
-        costs[i] := navigation.unreachable
-        parents[i] := unset
-        states[i] := 0
-    else:
-      costs := self.truncate 0
-      parents := self.truncate 0
-      states := self.truncate 0
-      costs := self.reserve n
-      parents := self.reserve n
-      states := self.reserve n
-      for _ in 0..n:
-        costs := self.push navigation.unreachable
-        parents := self.push unset
-        states := self.push 0
-    let $heap.Heap { keys, ties, ids } = h
-    keys := self.truncate 0
-    ties := self.truncate 0
-    ids := self.truncate 0
-    let width = g.width
-    let col_mask = width - 1
-    let power_of_two = width > 0 and (width & col_mask) == 0
-    let width_shift: U32 = if power_of_two then U32.trailing_zeros width else 0
-    let weights = g.costs
-    let gx = U32.to_f32 (if power_of_two then goal & col_mask else goal % width)
-    let gy = U32.to_f32 (if power_of_two then goal >> width_shift else goal / width)
-    let weight = if any_angle then 1.0 else g.minimum
-    costs[start] := 0.0
-    parents[start] := start
-    let sx0 = U32.to_f32 (if power_of_two then start & col_mask else start % width)
-    let sy0 = U32.to_f32 (if power_of_two then start >> width_shift else start / width)
-    let h0 = 0.0
-    if any_angle:
-      h0 := sqrt ((sx0 - gx) * (sx0 - gx) + (sy0 - gy) * (sy0 - gy))
-    else:
-      let dx = abs (sx0 - gx)
-      let dy = abs (sy0 - gy)
-      h0 := weight * (max dx dy + 0.41421356 * min dx dy)
-    keys := self.push h0
-    ties := self.push 0.0
-    ids := self.push start
-    let expanded = 0
-    let status = unreachable
-    while ids.length > 0:
-      let cell = ids[0]
-      let (nk, nt, ni) = heap.pop_lanes keys ties ids
-      keys := nk
-      ties := nt
-      ids := ni
-      if states[cell] == 1:
-        continue
-      if expanded >= limit:
-        status := exhausted
-        break
-      states[cell] := 1
-      expanded := self + 1
-      if cell == goal:
-        status := found
-        break
-      let x = if power_of_two then cell & col_mask else cell % width
-      let y = if power_of_two then cell >> width_shift else cell / width
-      let base = costs[cell]
-      let parent = parents[cell]
-      let px = if any_angle then (if power_of_two then parent & col_mask else parent % width) else 0
-      let py = if any_angle
-        then (if power_of_two then parent >> width_shift else parent / width)
-        else 0
-      let pxf = U32.to_f32 px
-      let pyf = U32.to_f32 py
-      let parent_cost = if any_angle then costs[parent] else 0.0
-      let left = x > 0 and weights[cell - 1] > 0.0
-      let right = x + 1 < width and weights[cell + 1] > 0.0
-      let up = cell >= width and weights[cell - width] > 0.0
-      let down = cell < n - width and weights[cell + width] > 0.0
-      for direction in 0..8:
-        let valid = if direction == 0 then left
-          else if direction == 1 then right
-          else if direction == 2 then up
-          else if direction == 3 then down
-          else if direction == 4 then left and up
-          else if direction == 5 then right and up
-          else if direction == 6 then left and down
-          else right and down
-        if not valid:
-          continue
-        let nx = if direction == 0 or direction == 4 or direction == 6
-          then x - 1
-          else if direction == 1 or direction == 5 or direction == 7
-          then x + 1
-          else x
-        let ny = if direction == 2 or direction == 4 or direction == 5
-          then y - 1
-          else if direction == 3 or direction == 6 or direction == 7
-          then y + 1
-          else y
-        let next = if direction == 0 then cell - 1
-          else if direction == 1 then cell + 1
-          else if direction == 2 then cell - width
-          else if direction == 3 then cell + width
-          else if direction == 4 then cell - width - 1
-          else if direction == 5 then cell - width + 1
-          else if direction == 6 then cell + width - 1
-          else cell + width + 1
-        let diagonal = direction >= 4
-        if states[next] == 1:
-          continue
-        let entering = weights[next]
-        if entering <= 0.0:
-          continue
-        let cur_best = costs[next]
-        let cost = 0.0
-        let from = cell
-        let nxf = U32.to_f32 nx
-        let nyf = U32.to_f32 ny
-        if any_angle:
-          if parent != cell:
-            let dx = nxf - pxf
-            let dy = nyf - pyf
-            let los_cost = parent_cost + sqrt (dx * dx + dy * dy)
-            if los_cost < cur_best and visible_between weights width parent px py nx ny:
-              cost := los_cost
-              from := parent
-            else:
-              cost := base + (if diagonal then 1.4142135623730951 else 1.0)
-          else:
-            cost := base + (if diagonal then 1.4142135623730951 else 1.0)
-        else:
-          let length = if diagonal then 1.41421356 else 1.0
-          cost := base + length * entering
-        if cost < cur_best:
-          costs[next] := cost
-          parents[next] := from
-          let h_val = 0.0
-          if any_angle:
-            let dx = nxf - gx
-            let dy = nyf - gy
-            h_val := sqrt (dx * dx + dy * dy)
-          else:
-            let dx = abs (nxf - gx)
-            let dy = abs (nyf - gy)
-            h_val := weight * (max dx dy + 0.41421356 * min dx dy)
-          let key = cost + h_val
-          let (new_nk, new_nt, new_ni) = heap.push_lanes key cost next keys ties ids
-          keys := new_nk
-          ties := new_nt
-          ids := new_ni
-    if status != found:
-      return ($Work { costs, parents, states, heap: $heap.Heap { keys, ties, ids }, cells }, $Result { status, cost: 0.0, expanded })
-    let length = 1
-    let cell = goal
-    for 0..n:
-      if cell == start:
-        break
-      cell := parents[cell]
-      length := self + 1
-    cells := self.reserve length
-    for _ in 0..length:
-      cells := self.push 0
-    cell := goal
-    for k in 0..length:
-      cells[length - 1 - k] := cell
-      cell := parents[cell]
-    let total = costs[goal]
-    return ($Work { costs, parents, states, heap: $heap.Heap { keys, ties, ids }, cells }, $Result { status: found, cost: total, expanded })
-
-pub func astar8_into (work: own Work)
-  -> (g: navigation.Grid)
-  -> (start: U32)
-  -> (goal: U32)
-  -> (limit: U32): (Work, Result) =>
-    search_into work g start goal limit false
-
-pub func theta_into (work: own Work)
-  -> (g: navigation.Grid)
-  -> (start: U32)
-  -> (goal: U32)
-  -> (limit: U32): (Work, Result) =>
-    search_into work g start goal limit true
+    if any_angle then theta_into work g start goal limit else astar8_into work g start goal limit
