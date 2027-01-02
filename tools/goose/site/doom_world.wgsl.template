@@ -1,0 +1,200 @@
+struct Scene {
+  view: mat4x4f,
+  projection: mat4x4f,
+  ambient: vec4f,
+  light_direction: vec4f,
+  light_color: vec4f,
+  light_view_projection: mat4x4f,
+  shadow: vec4f,
+  zenith: vec4f,
+  horizon: vec4f,
+  ground: vec4f,
+  eye: vec4f,
+};
+struct Draw {
+  model: mat4x4f,
+  normal: mat4x4f,
+  color: vec4f,
+  settings: vec4f,
+  parameters: vec4f,
+  extra: array<vec4f, 32>,
+  surface: array<vec4f, 5>,
+};
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(1) @binding(0) var<uniform> draw: Draw;
+@group(1) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(1) @binding(2) var atlas_sampler: sampler;
+@group(1) @binding(3) var world_field: texture_2d<f32>;
+
+const SKY1_RECT: vec4f = {sky};
+const NUKAGE_RECTS = array<vec4f, 3>({n0}, {n1}, {n2});
+const FWATER_RECTS = array<vec4f, 4>({f0}, {f1}, {f2}, {f3});
+const SWITCH_ON_RECTS = array<vec4f, {sw_len}>({sw_entries});
+
+struct VsOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) @interpolate(flat) rect: vec4f,
+  @location(2) @interpolate(flat) light: f32,
+  @location(3) dir: vec3f,
+};
+
+fn has_field() -> bool {
+  let d = textureDimensions(world_field, 0);
+  return d.x >= 256u && d.y >= 4u;
+}
+
+fn sec_floor(s: i32) -> f32 {
+  return textureLoad(world_field, vec2i(clamp(s, 0, 255), 0), 0).r;
+}
+
+fn sec_ceil(s: i32) -> f32 {
+  return textureLoad(world_field, vec2i(clamp(s, 0, 255), 1), 0).r;
+}
+
+fn sec_light(s: i32) -> f32 {
+  return textureLoad(world_field, vec2i(clamp(s, 0, 255), 2), 0).r;
+}
+
+fn sw_active(slot: i32) -> bool {
+  return textureLoad(world_field, vec2i(clamp(slot, 0, 255), 3), 0).r > 0.5;
+}
+
+fn decode_rect(pxy: f32, pwh: f32) -> vec4f {
+  let xy = u32(max(pxy, 0.0) + 0.5);
+  let wh = u32(max(pwh, 0.0) + 0.5);
+  return vec4f(
+    f32(xy & 2047u),
+    f32((xy >> 11u) & 2047u),
+    max(f32(wh & 2047u), 1.0),
+    max(f32((wh >> 11u) & 2047u), 1.0),
+  );
+}
+
+@vertex fn vertex(
+  @location(0) position: vec3f,
+  @location(2) uv: vec2f,
+  @location(8) attrs: vec2f,
+  @location(11) tang: vec4f,
+) -> VsOut {
+  let sec_pack = u32(max(attrs.x, 0.0) + 0.5);
+  let v_flags = u32(max(attrs.y, 0.0) + 0.5);
+  let sec_a = i32(sec_pack & 255u);
+  let sec_b_p1 = i32((sec_pack >> 8u) & 255u);
+  let sec_b = sec_b_p1 - 1;
+  let upper_unpegged = (v_flags & 1u) != 0u;
+  let lower_unpegged = (v_flags & 2u) != 0u;
+  let sw_plus1 = i32((v_flags >> 2u) & 63u);
+  let anim = (v_flags >> 8u) & 3u;
+  let kind = (v_flags >> 10u) & 7u;
+  let shade_mul = select(1.0, 0.88, ((v_flags >> 13u) & 1u) != 0u);
+  let rect = decode_rect(tang.x, tang.y);
+  let offset_y = tang.z;
+  let game_time = draw.parameters.x;
+  let field_ok = has_field();
+
+  var y = position.y;
+  var out_uv = uv;
+  var out_rect = rect;
+  var out_light = 0.7;
+
+  let s_floor = select(position.y, sec_floor(sec_a), field_ok);
+  let s_ceil = select(position.y, sec_ceil(sec_a), field_ok);
+  let s_light = select(0.7, sec_light(sec_a), field_ok);
+
+  if (kind == 0u || kind == 1u) {
+    y = select(s_ceil, s_floor, kind == 0u);
+    if (anim == 3u) {
+      out_rect = SKY1_RECT;
+      out_light = -1.0;
+    } else if (anim == 1u) {
+      var nuk = NUKAGE_RECTS;
+      out_rect = nuk[u32(floor(max(game_time, 0.0) * 4.0)) % 3u];
+      out_light = s_light;
+    } else if (anim == 2u) {
+      var fw = FWATER_RECTS;
+      out_rect = fw[u32(floor(max(game_time, 0.0) * 4.0)) % 4u];
+      out_light = s_light;
+    } else {
+      out_rect = rect;
+      out_light = s_light;
+    }
+  } else {
+    if (sw_plus1 > 0 && field_ok && sw_active(sw_plus1 - 1)) {
+      var sw_rects = SWITCH_ON_RECTS;
+      out_rect = sw_rects[clamp(sw_plus1 - 1, 0, {sw_max})];
+    }
+    let pic_h = max(out_rect.w, 1.0);
+    let is_top = uv.y > 0.5;
+    let o_floor = select(s_floor, sec_floor(sec_b), field_ok && sec_b >= 0);
+    let o_ceil = select(s_ceil, sec_ceil(sec_b), field_ok && sec_b >= 0);
+
+    var bottom = s_floor;
+    var top = s_ceil;
+    var anchor = s_ceil;
+    if (kind == 2u) {
+      bottom = s_floor;
+      top = s_ceil;
+      anchor = select(s_ceil, s_floor + pic_h, lower_unpegged);
+    } else if (kind == 3u) {
+      bottom = max(s_floor, o_ceil);
+      top = s_ceil;
+      anchor = select(o_ceil + pic_h, s_ceil, upper_unpegged);
+    } else if (kind == 4u) {
+      bottom = s_floor;
+      top = min(s_ceil, o_floor);
+      anchor = select(o_floor, s_ceil, lower_unpegged);
+    } else {
+      let span_b = max(s_floor, o_floor);
+      let span_t = min(s_ceil, o_ceil);
+      anchor = select(span_t, span_b + pic_h, lower_unpegged);
+      bottom = max(span_b, anchor + offset_y - pic_h);
+      top = min(span_t, anchor + offset_y);
+    }
+
+    if (top <= bottom) {
+      y = bottom;
+      out_uv = vec2f(uv.x, 0.0);
+    } else {
+      y = select(bottom, top, is_top);
+      let v = (anchor - y + offset_y) / pic_h;
+      out_uv = vec2f(uv.x, v);
+    }
+    out_light = s_light * shade_mul;
+  }
+
+  let world = vec3f(position.x, y, position.z);
+  let eye = select(scene.eye.xyz, draw.extra[0].xyz, draw.extra[0].w > 0.5);
+  var out: VsOut;
+  out.pos = scene.projection * scene.view * vec4f(world, 1.0);
+  out.uv = out_uv;
+  out.rect = out_rect;
+  out.light = out_light;
+  out.dir = world - eye;
+  return out;
+}
+
+fn srgb_encode(light: vec3f) -> vec3f {
+  let l = max(light, vec3f(0.0));
+  return select(1.055 * pow(l, vec3f(1.0 / 2.4)) - 0.055, l * 12.92, l <= vec3f(0.0031308));
+}
+
+@fragment fn fragment(in: VsOut) -> @location(0) vec4f {
+  var local = fract(in.uv);
+  var shade = in.light;
+  if (in.light < 0.0) {
+    let angle = atan2(-in.dir.z, in.dir.x);
+    local.x = fract(-angle * 2.0 / 3.14159265);
+    local.y = clamp(0.55 - atan2(in.dir.y, length(in.dir.xz)) * 0.8, 0.0, 0.99);
+    shade = 1.0;
+  } else {
+    shade *= max(0.38, 1.0 - length(in.dir) / 1800.0);
+    shade = floor((0.10 + shade * 0.90) * 24.0) / 24.0;
+  }
+  let texel = in.rect.xy + clamp(floor(local * in.rect.zw), vec2f(0.0), in.rect.zw - vec2f(1.0));
+  let sample_color = textureLoad(atlas_tex, vec2i(texel), 0);
+  if (sample_color.a < 0.5) {
+    discard;
+  }
+  return vec4f(srgb_encode(sample_color.rgb) * shade, 1.0);
+}

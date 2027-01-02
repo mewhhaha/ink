@@ -183,7 +183,7 @@ behind `surface_response` and `shade_surface` (the whole response to one light,
 parallax occlusion mapping is `parallax_uv`, `parallax_shadow` and `parallax`
 over any height function (`grid_height` reads a texture's red channel). Pen's
 WGSL surface library follows these formulas and its tests compare it with them
-and with an independent f64 reference; `tools/native/src/surface.rs` is Ink's.
+and with an independent f64 reference; Ink retains the resulting reference cases in `tools/goose/witnesses/`.
 The exact rules (rounding, clamps, the sheen table) are in the Surface lobes
 section of [squid.md](squid.md). The core `shaders/mesh.wgsl` keeps its
 glTF-default `f0` and is unchanged.
@@ -200,12 +200,8 @@ GPU checks run headlessly. Generators own their outputs: change the model or
 template, then regenerate. Consumers can export the library, shaders, examples,
 documentation and content inventory with `pen tool ink -- pack DIR`.
 
-Regenerate the protocol fixtures from the Pen checkout using
-`cargo run -p pen-codegen -- --project ../ink/tests/fixtures`. This fixture
-has no game entry point. The generator leaves `provenance.json` for you to update by
-hand after regenerating: `pen_base_commit` is the Pen commit used, `schema_sha256`
-is the plain SHA-256 of Pen's `protocol/schema.json`, `generator_sha256` is the
-SHA-256 over the sorted `crates/pen-codegen/src/*.{rs,sq}` files each hashed as
-basename, a NUL byte and contents, and `files` has the SHA-256 of each fixture.
-A Rust test checks the fixtures' hashes; the other hashes are only as fresh as
-that update.
+Regenerate protocol fixtures with `pen codegen --project tests/fixtures` from
+Ink. Update the snapshot provenance in `tests/fixtures/pen/provenance.json`
+when adopting a new contract. Record the Pen revision, schema, binding
+templates and generator sources used. The native test checks the fixture
+configuration and the hash of each generated file against that snapshot.

@@ -62,7 +62,7 @@ The tool checks the complete model with Pen's native compiler, extracts opted-in
 data declaration shapes and checks the emitted source again. Its small structural
 scanner handles records, products, scalar and nullary variants, comments and
 balanced delimiters; it does not replace the compiler's syntax/type checking.
-Unsupported shapes fail rather than inferring a layout. The Rust emitter
+Unsupported shapes fail rather than inferring a layout. The Goose emitter
 allocates each record's output once and uses a bounded decoding cursor. Scalar
 specialization preserves exact U32 values, strict booleans and finite IEEE bits.
 Metadata explicitly assigns section keys, type versions, variant tags and

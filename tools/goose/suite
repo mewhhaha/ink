@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Compile once per selected module. Isolated directories keep concurrent
+# invocations and different guest libraries from sharing state.
+set -euo pipefail
+source tools/goose/toolchain
+src=tools/goose
+refs=$src/witnesses
+inventory() {
+  find lib tests tools ../squid-lang/std -name target -prune -o -type f \( -name '*.sq' -o -name '*.json' -o -name '*.wgsl' -o -name '*.goose' \) ! -path '*/target/*' -print0 |
+  sort -z | xargs -0 sha256sum | jq -Rn '[inputs|{key:.[66:],value:.[0:64]}]|from_entries'
+}
+
+mode=$1
+shift
+if [[ $mode == module ]]; then
+  file=$1
+  key=${file//\//_}
+  dir=$work/$key
+  mkdir "$dir"
+  cp "$host" "$dir/host"
+  start=$(date +%s%N)
+  "$src/generate.sh" "$generator" compile "$file" "$dir/guest.wasm"
+  compiled=$(date +%s%N)
+  "${WTIME_AOT:-wtime-aot}" "$dir/guest.wasm" --cdylib -o "$dir/guest.so"
+  ready=$(date +%s%N)
+  if [[ -n $config ]]; then
+    jq -n --arg name "${file#tools/}" --arg sha "$(sha256sum <"$dir/guest.wasm" | cut -d' ' -f1)" \
+      --argjson bytes "$(stat -c%s "$dir/guest.wasm")" --argjson first "$((compiled-start))" --argjson second "$((ready-compiled))" \
+      '{key:(if ($name|startswith("tests/")) then "../"+$name else "./"+$name end),value:{compileMs:($first/1e6),hostCompileMs:($second/1e6),wasmBytes:$bytes,wasmSha256:$sha}}' >"$dir/module.json"
+  fi
+  gzip -dc "$refs/$key.gz" | (cd "$dir"; timeout "$seconds" ./host --replay "$filter" "$config") >"$dir/results"
+  exit
+fi
+export filter= config= seconds=${PEN_TEST_DEADLINE_SECONDS:-180}
+host=$("$src/build" fixture)
+generator=$("$src/build" generate)
+work=$(mktemp -d "$PWD/.cache/goose/run.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+export host generator work
+if [[ $mode == test ]]; then
+  filter=$1
+  if [[ benchmark::statistics_preserve_spread_and_reject_invalid_samples == *"$filter"* ]]; then
+    "$host" --statistics
+  fi
+  if [[ benchmark::inventory_includes_fixture_helpers_and_standard_library_sources == *"$filter"* ]]; then
+    inventory | jq -e 'has("tests/codec.sq") and has("tests/fixtures/derived/model_derived.sq")
+        and has("../squid-lang/std/prelude.sq") and has("../squid-lang/std/array.sq")
+        and all(.[];test("^[a-f0-9]{64}$"))' >/dev/null
+  fi
+  if [[ benchmark::every_workload_has_a_reference == *"$filter"* ]]; then
+    jq -r '.[] | [.fixture,"bench::"+.name,(.sizes|length)] | @tsv' tools/native/workloads.json |
+      sed -e 's|^\.\./||' -e 's|^\./|tools/|' | LC_ALL=C sort >"$work/catalog"
+    awk -F '\t' '$2~/^bench::/' "$refs/index.tsv" | LC_ALL=C sort >"$work/bench"
+    diff -u "$work/catalog" "$work/bench"
+    if [[ -n $filter ]]; then filter=bench::; fi
+  fi
+  awk -F '\t' -v s="$filter" 'index($2,s) {print $1}' "$refs/index.tsv" | sort -u >"$work/files"
+  if [[ ! -s $work/files && -n $filter ]]; then exit; fi
+  test -s "$work/files"
+  xargs -P "${PEN_TEST_JOBS:-2}" -n1 "$0" module <"$work/files"
+  expected=$(awk -F '\t' -v s="$filter" 'index($2,s) {n+=$3} END{print n}' "$refs/index.tsv")
+  actual=$(awk '{n+=$1} END{print n}' "$work"/*/results)
+  [[ $expected == "$actual" ]] || { echo "Expected $expected reference records, ran $actual" >&2; exit 1; }
+  echo "Goose reference records passed: $actual"
+  exit
+fi
+config=$work/selected.json
+jq --args '[.[] | select(.name as $n | ($ARGS.positional|length)==0 or any($ARGS.positional[]; . as $s|$n|contains($s)))]' "$@" <tools/native/workloads.json >"$config"
+jq -e 'length>0' "$config" >/dev/null || { echo "No matching workload" >&2; exit 1; }
+jq -r '.[].fixture | if startswith("../") then .[3:] else "tools/"+ltrimstr("./") end' "$config" | sort -u >"$work/files"
+while IFS= read -r file; do "$0" module "$file"; done <"$work/files"
+inventory >"$work/sources"
+jq -sn --slurpfile cases "$config" --slurpfile sources "$work/sources" --slurpfile modules <(cat "$work"/*/module.json) \
+  --slurpfile runs <(cat "$work"/*/results) --arg cpu "$(uname -m)" --arg os "$(uname -s)" --argjson cpus "$(nproc)" \
+  --arg compiler "$(sha256sum <"${SQUIDC:-../squid-lang/compiler-goose/build/squidc-goose}"|cut -d" " -f1)" \
+  --arg runner "$(sha256sum <"$host"|cut -d" " -f1)" --arg project "$(sha256sum <pen.json|cut -d" " -f1)" '
+  INDEX($runs[];.name) as $by_name |
+  {format:2,runtime:"Goose / wtime-aot",unixSeconds:(now|floor),cpus:$cpus,arch:$cpu,os:$os,
+   toolchain:{compilerSha256:$compiler,nativeRunnerSha256:$runner,penConfigSha256:$project},
+   dependencies:$sources[0],modules:($modules|from_entries),
+   workloads:[$cases[0][] as $w | ($by_name[$w.name] // error("missing "+$w.name)) | del(.name) | .workload=$w]}' >"$work/report"
+mv "$work/report" .cache/bench-library-native.json
+echo "Wrote .cache/bench-library-native.json"

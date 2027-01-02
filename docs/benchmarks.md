@@ -6,6 +6,11 @@ Run `pen tool ink -- bench`, optionally selecting workloads such as
 `pen tool ink -- bench physics terrain`. The workload catalog is
 `tools/native/workloads.json`; the report is `.cache/bench-library-native.json`.
 
+Format 2 stores shared source hashes once in `dependencies`. Each module
+records its Wasm hash and compile times. The recorded witnesses are fixed
+at the catalog sizes. Recheck new cases independently before adding them.
+The historical results below identify the runtimes used when measured.
+
 Keep numerical witnesses, compiler/runner/source identities, workload sizes,
 warmup and repeated samples. Separate compile time, warmed guest execution,
 packet/presentation work, committed memory and host RSS. Do not infer

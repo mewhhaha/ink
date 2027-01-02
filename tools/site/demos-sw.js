@@ -9,8 +9,9 @@ function isAllowedDemoPath(rel) {
   return (
     rel.startsWith('pen/') ||
     rel.endsWith('/game.wasm') ||
-    rel.endsWith('/catalog.json') ||
-    rel.endsWith('/game.json') ||
+    rel.endsWith('/files.json') ||
+    rel.endsWith('/game.tar') ||
+    rel.endsWith('/scene.bin') ||
     rel.endsWith('/source.sq') ||
     rel.includes('/shaders/') ||
     rel.includes('/assets/')

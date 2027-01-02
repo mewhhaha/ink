@@ -4,7 +4,7 @@ Squid test suites in `tests/` use first-class `@[test.suite]` + `test "..." :` /
 `test expect_trap "..." :` declarations with `std/test` assertions (plus
 `tests/support/bits.sq` for bit-exact float comparisons). You can run them
 standalone via `squid test` (configured by `squid.json`) or together with Ink's
-Rust reference and headless GPU suite via `pen test-squid` (configured by
+Goose reference and headless GPU suite via `pen test-squid` (configured by
 `pen.json`):
 
 - `squid test` runs every Squid test module and `tests/rejected/` compile-rejection
@@ -12,23 +12,32 @@ Rust reference and headless GPU suite via `pen test-squid` (configured by
   `--filter TEXT` or explicit `.sq` paths to narrow the run; pass
   `--std-root ../squid-lang/std` if a sibling `../squid-lang` checkout's `std/flat` needs
   `--std-root` intrinsic privilege rather than a package alias.
-- `pen test-squid` runs the configured Squid modules, then the Rust suite declared
-  by `tests.rust` in `pen.json`. `--filter TEXT` selects names in both suites;
-  explicit `.sq` operands select only Squid modules. Pen shares compiler
-  sessions per worker. Rust caches compiled modules and creates a fresh guest
-  for each fixture. Every guest call has a deadline; `--deadline SECONDS` sets
-  it for both suites. GPU tests use offscreen textures, never a window.
+- `pen test-squid --aot` runs the configured Squid modules, then the
+  `tests.native` executable in `pen.json`. Use `--filter TEXT` for names or
+  pass a Squid file to run just that guest. `--jobs N` controls concurrent
+  modules. The replay deadline applies to each module process.
 
-The Rust suite lives in `tools/native`. It keeps independent arithmetic/search/
-physics references, exact word and floating-point boundaries, randomized seeds,
-replay/memory checks, shader pixels, generated-code equivalence, source
-packaging and runnable documentation examples. `workloads.json` retains
-benchmark sizes and coverage; a test runs every workload's smallest witness. The
-benchmark command runs every size and its replay/memory checks.
+Build the sibling Pen checkout with `bash pen-goose/build.sh --guest-aot --gpu`.
+Use a current goosew, Pen’s bundled wtime-aot and the compiler and standard
+library named in `pen.json`. Run tools from Ink's root. The command scripts
+use Bash, jq, GNU coreutils, gzip and a system C compiler. Goose builds the
+library loader and callback workers via its C backend for dynamic linking.
+The generators, site builder, GPU checks and Squid modules use wtime-aot.
 
-`pen tool ink -- fmt --check` checks Rust formatting.
+The runner compiles each selected module once, starts a new instance per
+case and compares every returned lane with a fixed reference or expected
+unreachable trap. The stored cases cover the original seeded inputs. They
+cannot compute a reference for a new input. The [case format](../tools/goose/witnesses/README.md)
+describes how to inspect and extend them. Live tests additionally exercise
+worker callbacks, tower stability, numerical quadrature, code generation,
+packaging and headless shader pixels. The suite runs all fixed sizes of
+each benchmark. `pen tool ink -- bench` times every size and checks rotating replays.
+`pen tool ink -- qualify` checks worker session reuse and writes
+`.cache/simd-five/worker-results.json`.
+
+`pen tool ink -- fmt --check` checks trailing whitespace and Goose types.
 `squid doc lib --html --out DIR` exports the HTML API reference.
-The Rust distribution tests check links and run examples from the README and
+The distribution tests check links and run examples from the README and
 the architecture, Squid and shader guides.
 `pen tool ink -- generate tools/generate.json` checks generated fixtures without
 changing them; append `--write` to regenerate. Generation config has a `jobs`
@@ -59,7 +68,7 @@ in-browser execution, and runs `squid doc lib --html` into `DIR/docs`.
 `.github/workflows/pages.yml` builds and publishes this site to GitHub Pages.
 
 Pen owns compiler caching and deadlines. Runtime correctness assertions live in
-Squid (`tests/`) and independent Rust references (`tools/native/src/`); shader
+Squid (`tests/`) and Goose checks (`tools/goose/`); shader
 checks execute WGSL headlessly. Rejected fixtures in `tests/rejected/` verify
 compile-time contracts (pure derived callbacks, Unit-returning fixed updates,
 distinct handle kinds, and non-escaping scene query storage).

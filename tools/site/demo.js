@@ -41,7 +41,7 @@ console.error = (...args) => {
   recordDiagnostic(text);
 };
 
-// Capture WebGPU GPUInternalError messages before wgpu-30.0.1 panics in Error::from_js.
+// Keep WebGPU pipeline diagnostics alongside the loading indicator.
 let lastPipeline = '';
 if (typeof GPUDevice !== 'undefined') {
   for (const method of ['createRenderPipeline', 'createComputePipeline']) {
@@ -178,10 +178,10 @@ async function waitForScopedWorker(reg) {
 }
 
 async function ensureJspiOrIsolation() {
-  const hasJspi = Boolean(WebAssembly.Suspending && WebAssembly.promising);
+  const { needsIsolation } = await import(new URL('device.js', runtimeBase).href);
   const key = `ink.iso:${location.pathname}`;
 
-  if (hasJspi) {
+  if (!needsIsolation) {
     sessionStorage.removeItem(key);
     retireLegacyRootWorkers().catch(() => {});
     return true;
@@ -198,7 +198,7 @@ async function ensureJspiOrIsolation() {
 
   if (!('serviceWorker' in navigator)) {
     throw new Error(
-      'This browser needs WebAssembly JSPI (Chrome 137+, Firefox 153+, Safari 27+) or a cross-origin isolated page.'
+      'This browser needs a cross-origin isolated page to run Pen.'
     );
   }
 
@@ -286,26 +286,6 @@ if (fpsMode === 'minecraft') {
   });
 }
 
-async function fetchPenWasm(suffix) {
-  const runtime = 'pen_web_bg.wasm';
-  let brotli;
-  try {
-    brotli = new DecompressionStream('brotli');
-  } catch {
-    // Browsers without Brotli streaming use the server's Wasm response.
-  }
-  if (brotli) {
-    const response = await fetch(new URL(`${runtime}.br${suffix}`, runtimeBase));
-    if (response.ok && response.body) {
-      const body = response.headers.get('Content-Encoding') === 'br'
-        ? response.body
-        : response.body.pipeThrough(brotli);
-      return new Response(body, { headers: { 'Content-Type': 'application/wasm' } });
-    }
-  }
-  return fetch(new URL(`${runtime}${suffix}`, runtimeBase));
-}
-
 async function bootDemo() {
   statusEl.textContent = '';
   setLoading('Loading WebGPU runtime…');
@@ -317,10 +297,8 @@ async function bootDemo() {
   }
   await ensureJspiOrIsolation();
   const suffix = RUNTIME_VERSION ? `?v=${encodeURIComponent(RUNTIME_VERSION)}` : '';
-  const penModuleUrl = new URL(`pen_web.js${suffix}`, runtimeBase).href;
-  const [{ default: init, start }, wasm] = await Promise.all([import(penModuleUrl), fetchPenWasm(suffix)]);
-  await init({ module_or_path: wasm });
-
+  const penModuleUrl = new URL(`player.js${suffix}`, runtimeBase).href;
+  const { play } = await import(penModuleUrl);
   let timedOut = false;
   const markReady = () => {
     clearStartupTimer();
@@ -356,14 +334,9 @@ async function bootDemo() {
     }
   }, 25000);
 
-  await start(canvasEl, {
-    game: './game.wasm',
-    catalog: './catalog.json',
-    manifest: './game.json',
-    assets: './assets',
-    development: false,
-    qualify: false,
-  });
+  // The packaged Goose player reads files.json and game.tar relative to
+  // the page. Its JS and player.wasm are shared across demos of this tier.
+  await play(canvasEl, { autoplay: true }, statusEl, markReady);
   if (canvasEl.dataset.ready === 'true') {
     markReady();
   }

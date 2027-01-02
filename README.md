@@ -196,18 +196,18 @@ Five standalone WGSL shaders ship under `shaders/` with [documented bindings and
 | [docs/architecture.md](docs/architecture.md) | Package boundaries, host/library separation, and ABI invariants |
 | [docs/state.md](docs/state.md) | Handles, caching, saveable behaviors, and opt-in codec generation |
 | [docs/shaders.md](docs/shaders.md) | Core WGSL binding layouts, uniforms, and vertex attributes |
-| [docs/testing.md](docs/testing.md) | Squid fixtures, Rust reference oracles, and headless GPU shader tests |
+| [docs/testing.md](docs/testing.md) | Squid fixtures, Goose reference checks, and headless GPU shader tests |
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark methodology, numerical witnesses, and memory plateau measurements |
 
 ## Develop & Verify
 
-Requires a locally built Pen binary, Rust/Cargo, and sibling `../squid-lang` checkout (`pen.json` wires compiler paths and aliases). Shader tests run headlessly (Mesa's software Vulkan adapter works in CI) and the full suite requires no JS/TS tooling.
+Requires the sibling Goose Pen build with `--guest-aot --gpu`, `goosew`, `wtime-aot`, a C compiler for library bindings, Bash, jq, gzip, and a sibling `../squid-lang` checkout (`pen.json` wires compiler paths and aliases). Shader tests run headlessly (Mesa's software Vulkan adapter works in CI) and the full suite requires no JS/TS tooling.
 
 ```sh
 squid test                                  # All Squid test suites + rejected fixtures (via squid.json)
 squid test --filter navigation              # Filter Squid test suites by name
-pen test-squid                              # All Squid suites + Rust reference & headless GPU tests
-pen test-squid --filter navigation          # Filter both Squid and Rust suites
+pen test-squid                              # All Squid suites + Goose reference & headless GPU tests
+pen test-squid --filter navigation          # Filter both Squid and Goose suites
 pen test-squid tests/dialogs.sq           # Run one Squid fixture file
 squid doc lib/numeric.sq                    # Print the module API and its dependencies
 squid doc lib --search Quat                 # Search symbols, signatures, and doc comments

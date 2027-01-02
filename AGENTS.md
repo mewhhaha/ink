@@ -12,11 +12,11 @@ their own state format, host boundary and presentation.
 - Consumers map an import alias to `lib/`; the source package needs no
   installer.
 - `tests/` contains small handwritten Squid fixtures run by Pen.
-- `tools/native/` holds Rust numerical references, GPU checks and developer
+- `tools/goose/` holds Goose numerical references, GPU checks and developer
   tools.
 - `examples/` shows library use without schemas or generated code.
-- `pen.json` names the native compiler and standard library; tools use Pen's
-  compiler plugin and guest host.
+- `pen.json` names the native compiler and standard library; tools use the
+  Squid project protocol and wtime-aot guest libraries.
 
 Keep this boundary small. Calculations and simulation belong in Squid.
 Applications supply assets, fonts, input mappings, defaults and policy. Platform

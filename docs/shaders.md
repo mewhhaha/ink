@@ -82,5 +82,5 @@ attachment, where hardware supplies the transfer function, or to retain linear
 output. Apply the transfer function once.
 
 `pen test-squid --filter shaders` compiles the sources, creates pipelines and checks
-offscreen pixels using Rust/wgpu. It needs a WebGPU adapter; a Vulkan
+offscreen pixels using the Goose runner and Pen’s WebGPU device. It needs a WebGPU adapter; a Vulkan
 software adapter suffices. The test tooling stays outside the package.
